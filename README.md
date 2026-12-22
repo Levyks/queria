@@ -249,6 +249,9 @@ On MySQL the network decides: a read by key took 0.50 ms through Queria, and 0.4
   subquery of the same statement reads.
 - A table in another module needs its path: `#[belongs_to(crate::stock::Meter)]`.
 - MariaDB and Postgres aren't supported.
+- With `queria-trixdb`, your whole app gets `serde_json`'s features `arbitrary_precision` and `preserve_order`,
+  because TrixDB turns them on. JSON objects then keep their order, and code that reads JSON numbers in
+  its own way can fail. For `rust_decimal`, use `serde::arbitrary_precision` instead of `serde::float`.
 
 ## Working on it
 
