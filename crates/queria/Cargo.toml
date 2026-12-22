@@ -16,7 +16,7 @@ decimal = ["dep:rust_decimal"]
 
 [dependencies]
 queria-macros.workspace = true
-jiff = { version = "0.2", optional = true, default-features = false, features = ["std"] }
+jiff = { version = "1", optional = true, default-features = false, features = ["std"] }
 chrono = { version = "0.4", optional = true, default-features = false }
 rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
 uuid = { version = "1", optional = true }
