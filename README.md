@@ -232,8 +232,8 @@ fn claims_once(db: Db) { ... }               // its own database in memory
 ## Speed
 
 One read by key with `.first(db)` takes 7.3 µs through Queria and 0.8 µs directly on the engine, without a
-`LIMIT`. About 5 µs of the difference is TrixDB planning a statement with `LIMIT ?` again on every run,
-which is to be fixed there. Writing the SQL text takes 0.7 µs. It isn't cached. The same query
+`LIMIT`. About 5 µs of the difference is because TrixDB is slower when the limit is a parameter, which
+is to be fixed there. Writing the SQL text takes 0.7 µs. It isn't cached. The same query
 always gives the same text, so the database can reuse its plan.
 `cargo run --release -p queria-trixdb --example speed` measures it.
 
