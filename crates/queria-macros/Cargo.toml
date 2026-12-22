@@ -5,7 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+readme.workspace = true
+keywords = ["query", "sql", "linq", "mysql", "trixdb"]
+categories = ["database"]
+include = ["src/**", "LICENSE"]
 
 [lib]
 proc-macro = true

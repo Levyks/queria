@@ -40,6 +40,14 @@ That sends one SQL statement. `MeterSummary` is a struct made from the `select`.
 a wrong type or a function the database lacks doesn't compile. There is no change tracking and
 no lazy loading: only methods that take `db` talk to the database.
 
+## Install
+
+```sh
+cargo add queria-trixdb   # or queria-mysql
+```
+
+Add only the adapter. It has everything an app needs, including the types from `queria`.
+
 ## Tables come from SQL
 
 Your migrations are the only description of the schema. `queria generate` runs them on a real
@@ -71,8 +79,8 @@ Commit that file and run `queria check` in CI, which fails when it is out of dat
 only a tool; your app doesn't depend on it.
 
 ```sh
-cargo install --path crates/queria-cli                    # TrixDB, inside the program
-cargo install --path crates/queria-cli --features mysql   # and MySQL
+cargo install queria-cli                    # TrixDB, inside the program
+cargo install queria-cli --features mysql   # and MySQL
 queria generate
 ```
 
@@ -251,12 +259,13 @@ On MySQL the network decides: a read by key took 0.50 ms through Queria, and 0.4
 ## Working on it
 
 ```sh
-python fetch-deps.py    # TrixDB and its wire libraries, into .deps
 cargo test --workspace --features queria-cli/mysql
 ```
 
 The MySQL tests use TrixDB's MySQL server. To use a real one, set `QUERIA_MYSQL_URL`; the tests make and
 drop their own databases. `cargo test -p queria-cli --features mysql -- --ignored` needs Docker.
+
+`python publish.py` checks that every crate can be published.
 
 | Crate | Contents |
 |---|---|

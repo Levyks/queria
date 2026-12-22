@@ -963,6 +963,8 @@ dependencies = [
 [[package]]
 name = "mysqlwire"
 version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87d2a6a404e1827eac8b5b013f91598b31a22bf67449e2e760663b3de6282f83"
 dependencies = [
  "futures-util",
 ]
@@ -1308,13 +1310,6 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
-
-[[package]]
-name = "redb"
-version = "5.0.1"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "regex"
@@ -1850,7 +1845,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trixdb"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae78df87543b262aebdf473b62275be512838cfde283487c02a188a8fcd0226b"
 dependencies = [
  "trixdb-core",
  "trixdb-engine",
@@ -1860,7 +1857,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-catalog"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102462c037c4f085fb6045a62e3daf75f114dc5c068994dd784d07cc1ed4b8b0"
 dependencies = [
  "serde",
  "trixdb-core",
@@ -1869,7 +1868,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-compiler-port"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "141f9d4096e573a083e0f986603fcf18456b82ccad625f89953e25b9c16229d8"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -1880,7 +1881,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-core"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c864aa2c74e61e25e5a49946aa44d8c0db377a8fa71ed21308ffad1e6bfc812b"
 dependencies = [
  "chrono",
  "serde",
@@ -1891,7 +1894,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-engine"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c05815e4d2e908d1458a3070d23c9eaef703a39b195c6735ab0561695ad1cab"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -1914,7 +1919,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-executor"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "505a0624c5a592080e357a47887c3eebb8a75ebbdd155e9808cde543a6508d25"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -1925,7 +1932,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-ir"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fa06e2c872d763c24d392f55c42517a33819b6f53c4aca128af00fbe8bf8ad6"
 dependencies = [
  "aes",
  "chrono",
@@ -1944,7 +1953,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-planner"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92257c70a95d3cd3f95cadcdc7ae695572e2d3d6d75b9634b767f3caf0c06823"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -1952,8 +1963,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "trixdb-redb"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f304874a3d2dabf58311f8dbb58584d45e64fbd88eb7d8e23d363b300b75039"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "trixdb-rowstore"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56596ced36cd68c5ed613583724456fc34993a2d9290fe9581036ea746ed4202"
 dependencies = [
  "chrono",
  "trixdb-catalog",
@@ -1964,7 +1986,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-mysql"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "313c6f0d4b6ee8796a6dc5f36d7735d986e01d4fefb74fd820f1692047bc2754"
 dependencies = [
  "futures-util",
  "mysqlwire",
@@ -1979,7 +2003,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-sql"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef3a7e339424ee3964a1a6592dcddf995086c27143b3ffe7260c1550c1ad2bac"
 dependencies = [
  "stacker",
  "trixdb-catalog",
@@ -1996,20 +2022,24 @@ dependencies = [
 
 [[package]]
 name = "trixdb-storage"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4800b2ea9adc326c557be7d1f43acce814aa0e5ff3a57f98e2bb6a69cfa1791e"
 dependencies = [
  "bytes",
  "foldhash",
  "postcard",
- "redb",
  "serde",
  "tracing",
  "trixdb-core",
+ "trixdb-redb",
 ]
 
 [[package]]
 name = "trixdb-syntax"
-version = "0.2.0-rc.1"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c98b7181462e28cd6d0cf9b62e8d2a9f5fd040ad5c155cb8416c63ad7c2219b"
 dependencies = [
  "smallvec",
  "smol_str",
