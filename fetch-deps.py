@@ -11,8 +11,8 @@ import subprocess
 import sys
 
 COMMITS = {
-    "trixdb": "2cfbab96e2ea4c3bc02c87943d7490731f46dcb6",
-    "tnswire": "c2b50e17e46781d7728335782c862b29243315dc",
+    "trixdb": "a830b12f9208bfa64310ac9547b88a61f219f9d7",
+    "tnswire": "a8e8eea325ef0b87feec63f2c532728532861089",
     "mysqlwire": "bf1b292c0999ff07e573782fee2cdb21b08c4ada",
 }
 

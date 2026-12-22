@@ -359,10 +359,7 @@ async fn connections_come_back_clean() {
     assert!(add("c").run(&db).await.unwrap_err().is_unique_violation());
     let count = db.read(async |tx| settings().count(&tx).await).await.unwrap();
     assert_eq!(count, 1);
-    if server.made.is_some() {
-        // TrixDB's server can't reset a connection, so there it was replaced.
-        assert_eq!(id().await, before);
-    }
+    assert_eq!(id().await, before);
     db.close().await.unwrap();
     server.end().await;
 }
