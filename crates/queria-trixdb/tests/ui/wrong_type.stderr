@@ -1,0 +1,28 @@
+error[E0277]: this column holds `i64`, which can't be compared with `&str`
+  --> tests/ui/wrong_type.rs:15:34
+   |
+15 |     meters().filter(|m| m.phases == "three").to_vec(db)
+   |                                  ^ expected something like `i64`
+   |
+   = help: the trait `queria::expr::Comparable<i64, TrixDb>` is not implemented for `&str`
+   = note: an `Option` is ambiguous: use `if let` to skip a filter, or `.is_null()` to find NULL
+help: the following other types implement trait `queria::expr::Comparable<T, B>`
+  --> $WORKSPACE/crates/queria/src/expr.rs
+   |
+   | impl<B> Comparable<String, B> for &str {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&str`
+...
+   | impl<B> Comparable<String, B> for &&str {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&&str`
+note: required by a bound in `queria_trixdb::__private::Col::<T, B>::q_eq`
+  --> $WORKSPACE/crates/queria/src/expr.rs
+   |
+   |             eq q_eq " = " "Equal. Never true for NULL.",
+   |                ---- required by a bound in this associated function
+...
+   |             pub fn $hidden<R: Comparable<T::Base, B> + Clone>(&self, other: &R) -> Cond<B> {
+   |                               ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Col::<T, B>::q_eq`
+...
+   | both!(Col Expr);
+   | --------------- in this macro invocation
+   = note: this error originates in the macro `both` (in Nightly builds, run with -Z macro-backtrace for more info)

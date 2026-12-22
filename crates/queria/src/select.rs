@@ -76,8 +76,13 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
         // A comparison with NULL is NULL. A filter treats that as false, and so does this.
         let condition = matches!(
             *self.tree,
-            Node::Compare(..) | Node::Like(..) | Node::All(_) | Node::Any(_) | Node::Not(_)
-                | Node::InList(..) | Node::InQuery(..)
+            Node::Compare(..)
+                | Node::Like(..)
+                | Node::All(_)
+                | Node::Any(_)
+                | Node::Not(_)
+                | Node::InList(..)
+                | Node::InQuery(..)
         );
         columns.push(if condition {
             Tree::new(Node::Function(Function::IsTrue, vec![self.tree]))

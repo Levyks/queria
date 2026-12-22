@@ -31,8 +31,8 @@ mod convert;
 mod db;
 mod schema;
 
-pub use db::{Db, ReadTx, WriteTx};
 pub use db::MySql;
+pub use db::{Db, ReadTx, WriteTx};
 pub use queria::{
     Assign, Case, Constraint, DatabaseError, Error, ErrorKind, FromRow, Insert, Kind, Mismatch,
     Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert, Value, function, insert,

@@ -87,6 +87,8 @@ fn main() -> Result<()> {
     time("queria, update by key", || {
         by_id(5).update_one(&db, |m| [m.phases.set(m.phases + 1)]).unwrap();
     });
-    time("queria, 10 000 rows", || drop(black_box(meters().filter(|m| m.id < 10_000).to_vec(&db).unwrap())));
+    time("queria, 10 000 rows", || {
+        drop(black_box(meters().filter(|m| m.id < 10_000).to_vec(&db).unwrap()))
+    });
     Ok(())
 }

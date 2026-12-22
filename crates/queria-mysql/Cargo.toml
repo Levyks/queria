@@ -23,6 +23,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 
 [dev-dependencies]
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 trixdb = { path = "../../.deps/trixdb/crates/trixdb", default-features = false, features = ["mysql"] }

@@ -75,10 +75,11 @@ impl Source {
         type Key = (usize, usize, &'static str, &'static str);
         static PATHS: OnceLock<Mutex<HashMap<Key, &'static Path>>> = OnceLock::new();
         let address = |p: Option<&'static Path>| p.map_or(0, |p| std::ptr::from_ref(p) as usize);
-        let key =
-            (address(self.path), std::ptr::from_ref(link.table) as usize, link.from, link.to);
-        let mut paths =
-            PATHS.get_or_init(Mutex::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (address(self.path), std::ptr::from_ref(link.table) as usize, link.from, link.to);
+        let mut paths = PATHS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = *paths
             .entry(key)
             .or_insert_with(|| Box::leak(Box::new(Path { parent: self.path, link })));

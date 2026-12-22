@@ -1,0 +1,7 @@
+error[E0609]: no field `fases` on type `Meters`
+  --> tests/ui/unknown_column.rs:15:27
+   |
+15 |     meters().filter(|m| m.fases == 3).to_vec(db)
+   |                           ^^^^^ unknown field
+   |
+   = note: available fields are: `id`, `model`, `phases`, `active`

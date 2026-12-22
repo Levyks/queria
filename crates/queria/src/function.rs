@@ -75,7 +75,9 @@ fn call2<T, B>(function: Function, operand: &impl Operand, other: Tree) -> Expr<
 /// A pattern for `LIKE`, when the text is known now. That lets the database use an index
 /// for a prefix.
 fn pattern(text: &Tree, before: &str, after: &str) -> Option<Tree> {
-    let Node::Param(Value::Text(text), _) = &**text else { return None };
+    let Node::Param(Value::Text(text), _) = &**text else {
+        return None;
+    };
     let mut pattern = String::with_capacity(text.len() + 2);
     pattern.push_str(before);
     for c in text.chars() {

@@ -1,0 +1,25 @@
+error[E0277]: `&ReadTx` can't write
+  --> tests/ui/write_in_read.rs:14:61
+   |
+14 |     db.read(|tx| insert!(Meter { id: "m1", phases: 3 }).run(tx))
+   |                                                         --- ^^ the trait `queria::task::Writer<TrixDb>` is not implemented for `&ReadTx`
+   |                                                         |
+   |                                                         required by a bound introduced by this call
+   |
+   = note: use `db.write(|tx| ...)` for a transaction that writes
+help: the following other types implement trait `queria::task::Writer<B>`
+  --> src/db.rs
+   |
+   | impl Writer<TrixDb> for &Db {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&queria_trixdb::Db`
+...
+   | impl Writer<TrixDb> for &WriteTx<'_> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&WriteTx<'_>`
+note: required by a bound in `Insert::<T>::run`
+  --> $WORKSPACE/crates/queria/src/write.rs
+   |
+   |     pub fn run<'a, D>(self, db: D) -> <T::Backend as Backend>::Output<'a, u64>
+   |            --- required by a bound in this associated function
+   |     where
+   |         D: Writer<T::Backend> + 'a,
+   |            ^^^^^^^^^^^^^^^^^^ required by this bound in `Insert::<T>::run`

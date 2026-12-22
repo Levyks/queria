@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::Error;
 use crate::error::Result;
 use crate::expr::{Assign, Cond, Expr, IntoCond, Operand, Order, OrderBy};
 use crate::group::{Group, GroupKey, Totals};
@@ -12,7 +13,6 @@ use crate::task::{
     self, Change, Collect, Each, ExactlyOne, Fetch, First, Optional, Reader, Statement, Writer,
 };
 use crate::value::{Number, SqlType};
-use crate::Error;
 
 /// A query that hasn't run. It is a value: clone it, return it, or extend it in an `if`.
 ///
@@ -181,11 +181,7 @@ impl<C: Cols> Query<C> {
     ///
     /// `changes().join(meters(), |c, m| c.meter_id == m.id)`. Filters on the other table's
     /// query become part of the condition.
-    pub fn join<T, R>(
-        self,
-        other: Query<T>,
-        on: impl FnOnce(C, T) -> R,
-    ) -> Query<C::Out>
+    pub fn join<T, R>(self, other: Query<T>, on: impl FnOnce(C, T) -> R) -> Query<C::Out>
     where
         T: Table<Backend = C::Backend>,
         C: JoinWith<T>,
@@ -197,11 +193,7 @@ impl<C: Cols> Query<C> {
 
     /// Like `join`, but keeps rows without a match. The other table's columns become
     /// `Option`.
-    pub fn left_join<T, R>(
-        self,
-        other: Query<T>,
-        on: impl FnOnce(C, T) -> R,
-    ) -> Query<C::Out>
+    pub fn left_join<T, R>(self, other: Query<T>, on: impl FnOnce(C, T) -> R) -> Query<C::Out>
     where
         T: Table<Backend = C::Backend>,
         C: JoinWith<<T as Table>::Null>,

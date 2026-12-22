@@ -9,8 +9,8 @@ use syn::punctuated::Punctuated;
 use syn::visit_mut::{self, VisitMut};
 use syn::{
     BinOp, Block, Error, Expr, ExprClosure, ExprMethodCall, FnArg, Ident, ImplItemFn, Item, ItemFn,
-    ItemMod, Local, Macro, Pat, Path, Result, ReturnType, Signature, Stmt, Token, Type, parse_quote,
-    parse_quote_spanned, spanned::Spanned,
+    ItemMod, Local, Macro, Pat, Path, Result, ReturnType, Signature, Stmt, Token, Type,
+    parse_quote, parse_quote_spanned, spanned::Spanned,
 };
 
 use crate::row::{Named, Source};
@@ -18,9 +18,25 @@ use crate::row::{Named, Source};
 /// Methods whose closures describe SQL. Some also exist on iterators; there the operators
 /// fall back to their normal meaning.
 const METHODS: &[&str] = &[
-    "filter", "having", "select", "order_by", "order_by_desc", "join", "left_join", "group_by",
-    "any", "count_where", "count_distinct", "min", "max", "sum", "avg", "first", "with_many",
-    "update", "update_one",
+    "filter",
+    "having",
+    "select",
+    "order_by",
+    "order_by_desc",
+    "join",
+    "left_join",
+    "group_by",
+    "any",
+    "count_where",
+    "count_distinct",
+    "min",
+    "max",
+    "sum",
+    "avg",
+    "first",
+    "with_many",
+    "update",
+    "update_one",
 ];
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
@@ -45,10 +61,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             Err(Error::new(module.span(), "`#[queries]` needs the module's contents in this file"))
         }
         Item::Fn(_) | Item::Impl(_) => Ok(quote!(#item #generated)),
-        other => Err(Error::new(
-            other.span(),
-            "`#[queries]` goes on a module, a function or an `impl`",
-        )),
+        other => {
+            Err(Error::new(other.span(), "`#[queries]` goes on a module, a function or an `impl`"))
+        }
     }
 }
 
@@ -93,10 +108,10 @@ impl Queries {
                 items.iter().for_each(|item| self.learn(item));
             }
             Item::Fn(f) => {
-                if let ReturnType::Type(_, ty) = &f.sig.output {
-                    if let Some(sources) = query_type(ty) {
-                        self.functions.insert(f.sig.ident.to_string(), sources);
-                    }
+                if let ReturnType::Type(_, ty) = &f.sig.output
+                    && let Some(sources) = query_type(ty)
+                {
+                    self.functions.insert(f.sig.ident.to_string(), sources);
                 }
             }
             _ => {}
@@ -107,7 +122,9 @@ impl Queries {
     pub fn sources(&self, expr: &Expr) -> Vec<Source> {
         match expr {
             Expr::Call(call) => {
-                let Expr::Path(function) = &*call.func else { return Vec::new() };
+                let Expr::Path(function) = &*call.func else {
+                    return Vec::new();
+                };
                 let known = function.path.get_ident().map(ToString::to_string);
                 match known.and_then(|name| self.functions.get(&name)) {
                     Some(sources) => sources.clone(),
@@ -217,8 +234,12 @@ impl Queries {
         }
         impl Assignments<'_> {
             fn is_column(&self, target: &Expr) -> bool {
-                let Expr::Field(field) = target else { return false };
-                let Expr::Path(base) = &*field.base else { return false };
+                let Expr::Field(field) = target else {
+                    return false;
+                };
+                let Expr::Path(base) = &*field.base else {
+                    return false;
+                };
                 base.path.get_ident().is_some_and(|name| self.names.contains(name))
             }
         }
@@ -273,9 +294,11 @@ impl Queries {
                 let members: Vec<_> = literal.fields.iter().map(|f| f.member.clone()).collect();
                 let mut values: Vec<_> = literal.fields.iter().map(|f| f.expr.clone()).collect();
                 values.iter_mut().for_each(|value| self.struct_literals(value));
-                *expr = crate::row::mapped(&self.rt, values, |names| {
-                    quote!(#path { #(#members: #names),* })
-                });
+                *expr = crate::row::mapped(
+                    &self.rt,
+                    values,
+                    |names| quote!(#path { #(#members: #names),* }),
+                );
             }
             _ => {}
         }
@@ -284,10 +307,10 @@ impl Queries {
     fn function(&mut self, signature: &Signature, block: &mut Block) {
         self.variables.clear();
         for input in &signature.inputs {
-            if let FnArg::Typed(input) = input {
-                if let (Pat::Ident(name), Some(sources)) = (&*input.pat, query_type(&input.ty)) {
-                    self.variables.insert(name.ident.to_string(), sources);
-                }
+            if let FnArg::Typed(input) = input
+                && let (Pat::Ident(name), Some(sources)) = (&*input.pat, query_type(&input.ty))
+            {
+                self.variables.insert(name.ident.to_string(), sources);
             }
         }
         self.visit_block_mut(block);
@@ -369,14 +392,14 @@ impl VisitMut for Queries {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if let Expr::Macro(call) = expr {
-            if call.mac.path.is_ident("row") {
-                *expr = self.row(&call.mac).unwrap_or_else(|error| {
-                    let error = error.to_compile_error();
-                    parse_quote!(#error)
-                });
-                return;
-            }
+        if let Expr::Macro(call) = expr
+            && call.mac.path.is_ident("row")
+        {
+            *expr = self.row(&call.mac).unwrap_or_else(|error| {
+                let error = error.to_compile_error();
+                parse_quote!(#error)
+            });
+            return;
         }
         visit_mut::visit_expr_mut(self, expr);
     }
@@ -400,8 +423,12 @@ fn tail(block: &Block) -> Option<&Expr> {
 fn query_type(ty: &Type) -> Option<Vec<Source>> {
     let Type::Path(path) = ty else { return None };
     let last = path.path.segments.last().filter(|s| s.ident == "Query")?;
-    let syn::PathArguments::AngleBracketed(args) = &last.arguments else { return None };
-    let Some(syn::GenericArgument::Type(of)) = args.args.first() else { return None };
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    let Some(syn::GenericArgument::Type(of)) = args.args.first() else {
+        return None;
+    };
     let table = |ty: &Type| -> Option<Source> {
         let Type::Path(path) = ty else { return None };
         let mut path: Path = path.path.clone();

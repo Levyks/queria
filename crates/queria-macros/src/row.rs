@@ -20,8 +20,15 @@ pub enum Source {
     /// A table after `left_join`.
     Nullable(Box<Source>),
     /// `c.meter()` or `m.changes()`.
-    Link { from: Box<Source>, name: Ident },
-    Group { key: Box<Expr>, names: Vec<Ident>, rows: Vec<Source> },
+    Link {
+        from: Box<Source>,
+        name: Ident,
+    },
+    Group {
+        key: Box<Expr>,
+        names: Vec<Ident>,
+        rows: Vec<Source>,
+    },
     Totals(Vec<Source>),
 }
 
@@ -75,9 +82,8 @@ impl Parse for Field {
             let name = input.parse()?;
             input.parse::<Token![:]>()?;
             let ahead = input.fork();
-            let typed = ahead.parse::<Type>().is_ok()
-                && ahead.peek(Token![=])
-                && !ahead.peek(Token![==]);
+            let typed =
+                ahead.parse::<Type>().is_ok() && ahead.peek(Token![=]) && !ahead.peek(Token![==]);
             let ty = if typed {
                 let ty = input.parse()?;
                 input.parse::<Token![=]>()?;
@@ -145,11 +151,10 @@ impl Queries {
         let mut start = tokens.clone().into_iter();
         if let (Some(TokenTree::Ident(ident)), Some(TokenTree::Group(group)), None) =
             (start.next(), start.next(), start.next())
+            && group.delimiter() == Delimiter::Brace
         {
-            if group.delimiter() == Delimiter::Brace {
-                name = Some(ident);
-                tokens = group.stream();
-            }
+            name = Some(ident);
+            tokens = group.stream();
         }
         let parse = Punctuated::<Field, Token![,]>::parse_terminated;
         let fields = parse.parse2(patch(tokens))?;
@@ -251,7 +256,9 @@ impl Queries {
 
     /// The type of the result of a closure on these rows.
     fn closure_type(&self, call: &ExprMethodCall, rows: &[Source]) -> Option<TokenStream> {
-        let Some(Expr::Closure(closure)) = call.args.first() else { return None };
+        let Some(Expr::Closure(closure)) = call.args.first() else {
+            return None;
+        };
         self.type_with(&closure.body, &bindings(&closure.inputs), rows)
     }
 
@@ -311,7 +318,9 @@ impl Queries {
         if let Some((key, names, rows)) = self.group_key(field) {
             return self.type_with(&key, &names, &rows);
         }
-        let Member::Named(name) = &field.member else { return None };
+        let Member::Named(name) = &field.member else {
+            return None;
+        };
         match &self.sources(&field.base)[..] {
             [source] => self.column(source, name),
             _ => None,
@@ -319,7 +328,9 @@ impl Queries {
     }
 
     fn group_key(&self, field: &ExprField) -> Option<(Expr, Vec<Ident>, Vec<Source>)> {
-        let Member::Named(name) = &field.member else { return None };
+        let Member::Named(name) = &field.member else {
+            return None;
+        };
         match &self.sources(&field.base)[..] {
             [Source::Group { key, names, rows }] if name == "key" => {
                 Some(((**key).clone(), names.clone(), rows.clone()))
@@ -365,7 +376,10 @@ impl Queries {
             | "second" | "seconds_since" => self.map(ty, quote!(i64)),
             "to_text" => self.map(ty, quote!(::std::string::String)),
             "to_float" => self.map(ty, quote!(f64)),
-            "coalesce" => quote!(<#ty as #rt::SqlType>::Base),
+            "coalesce" => match call.args.first().and_then(|other| self.type_of(other)) {
+                Some(other) => other,
+                None => quote!(<#ty as #rt::SqlType>::Base),
+            },
             "nullable" | "remainder" => self.null(ty),
             _ => return None,
         })

@@ -32,12 +32,7 @@ impl<B: Backend> Sql<B> {
     }
 
     fn fetch<T: FromRow, C: Collect<T>>(self, collect: C) -> FetchRaw<T, C> {
-        FetchRaw {
-            statement: Some(self.statement),
-            names: Arc::new([]),
-            collect,
-            of: PhantomData,
-        }
+        FetchRaw { statement: Some(self.statement), names: Arc::new([]), collect, of: PhantomData }
     }
 
     /// Every row.

@@ -85,7 +85,8 @@ fn errors_have_kinds(db: Db) {
     let error = insert!(Change { meter_id: "nobody", state, at: day(1) }).run(&db).unwrap_err();
     assert!(matches!(error.kind(), Some(ErrorKind::ForeignKey(_))), "{error:?}");
     assert!(error.violates("changes_meter"));
-    let delivery = |id: &'static str| insert!(Change { meter_id: "m1", state, delivery: id, at: day(1) });
+    let delivery =
+        |id: &'static str| insert!(Change { meter_id: "m1", state, delivery: id, at: day(1) });
     delivery("d").run(&db).unwrap();
     let error = delivery("d").run(&db).unwrap_err();
     assert!(error.is_unique_violation(), "{error:?}");
@@ -96,9 +97,7 @@ fn errors_have_kinds(db: Db) {
 #[test(MIGRATIONS)]
 #[queries]
 fn transactions(db: Db) {
-    let add = |name: &'static str| {
-        insert!(Setting { name, body: "", created: 0, updated: 0 })
-    };
+    let add = |name: &'static str| insert!(Setting { name, body: "", created: 0, updated: 0 });
     let names = || settings().order_by(|s| s.name).select(|s| s.name).to_vec(&db).unwrap();
 
     let failed: Result<()> = db.write(|tx| {
@@ -177,7 +176,9 @@ fn locking(db: Db) {
             .for_update()
             .first(tx)?
             .unwrap();
-        changes().filter(|c| c.seq == first.seq).update_one(tx, |c| [c.state.set(State::GaveUp)])?;
+        changes()
+            .filter(|c| c.seq == first.seq)
+            .update_one(tx, |c| [c.state.set(State::GaveUp)])?;
         Ok(())
     })
     .unwrap();

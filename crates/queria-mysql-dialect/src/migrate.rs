@@ -173,7 +173,9 @@ impl Task for Migrate {
                     self.plan()?;
                     self.step = Step::Apply;
                 }
-                let Some((statement, doing)) = self.queue.pop_front() else { return Ok(None) };
+                let Some((statement, doing)) = self.queue.pop_front() else {
+                    return Ok(None);
+                };
                 self.doing = doing;
                 return Ok(Some(statement));
             }
@@ -302,10 +304,10 @@ mod tests {
         let split = |script: &str| split_statements(script).unwrap();
         assert_eq!(split("a; b ;; c"), ["a", "b", "c"]);
         assert_eq!(split("-- x; y\na; # z;\n/* ; */ b"), ["-- x; y\na", "# z;\n/* ; */ b"]);
-        assert_eq!(split("i ('a;b', 'it''s;', 'q\\';', `n;m`); j"), [
-            "i ('a;b', 'it''s;', 'q\\';', `n;m`)",
-            "j"
-        ]);
+        assert_eq!(
+            split("i ('a;b', 'it''s;', 'q\\';', `n;m`); j"),
+            ["i ('a;b', 'it''s;', 'q\\';', `n;m`)", "j"]
+        );
         assert_eq!(split("a;\n-- the end"), ["a"]);
         assert_eq!(split("DELIMITER //\nBEGIN x; END//\nDELIMITER ;\nb;"), ["BEGIN x; END", "b"]);
         assert_eq!(split("select 5--1; b"), ["select 5--1", "b"]);

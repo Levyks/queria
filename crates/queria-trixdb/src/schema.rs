@@ -50,10 +50,10 @@ pub fn test_database(migrations: &'static [Migration<'static>]) -> Db {
         let mut templates =
             TEMPLATES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
         let key = migrations.as_ptr() as usize;
-        if !templates.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = templates.entry(key) {
             let db = Db::in_memory()?;
             db.migrate(migrations)?;
-            templates.insert(key, db.database().memory_template().map_err(error)?);
+            e.insert(db.database().memory_template().map_err(error)?);
         }
         templates[&key].fork().map(Db::new).map_err(error)
     };

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mysql_async::prelude::Queryable;
-use mysql_async::{IsolationLevel, Opts, OptsBuilder, Params, Pool, Transaction, TxOpts};
+use mysql_async::{Conn, Opts, OptsBuilder, Params, Pool};
 use queria::{
     Backend, Cells, Dialect, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
 };
@@ -23,6 +23,11 @@ impl Backend for MySql {
 
 /// A pool of connections to a MySQL server. Cloning it is cheap, and every clone is the
 /// same pool.
+///
+/// It opens up to 100 connections when needed and keeps 10 of them open. To change that:
+/// `mysql://user@host/database?pool_min=5&pool_max=20`. When all are busy, calls wait.
+/// Connections keep their prepared statements between calls. After a statement that could
+/// change how a connection behaves, such as `SET`, it is reset before anyone else gets it.
 ///
 /// Used directly, each call is its own transaction. Use [`Db::write`] or [`Db::read`] to
 /// make several calls one.
@@ -48,7 +53,7 @@ impl Db {
     }
 
     /// Uses a pool made with `mysql_async`. Its connections should use UTC, and must not
-    /// have `client_found_rows`.
+    /// have `client_found_rows`. Its `reset_connection` option has no effect here.
     pub fn new(pool: Pool) -> Self {
         Db { pool, serializable: false }
     }
@@ -128,13 +133,10 @@ impl Db {
     ///
     /// Prefer [`Db::write`], which also tries again after a conflict.
     pub async fn begin(&self) -> Result<WriteTx> {
-        let mut options = TxOpts::default();
-        if self.serializable {
-            options.with_isolation_level(IsolationLevel::Serializable);
-        }
-        let transaction = self.pool.start_transaction(options).await.map_err(error)?;
+        let isolation = self.serializable.then_some("SERIALIZABLE");
+        let connection = Connection::start(&self.pool, isolation, "START TRANSACTION").await?;
         Ok(WriteTx(Arc::new(Shared {
-            transaction: tokio::sync::Mutex::new(Some(transaction)),
+            connection: tokio::sync::Mutex::new(Some(connection)),
             after_commit: Mutex::default(),
             conflict: AtomicBool::new(false),
             savepoints: AtomicU32::new(0),
@@ -156,12 +158,61 @@ impl Db {
         E: From<Error>,
         F: Future<Output = Result<T, E>>,
     {
-        let mut options = TxOpts::default();
-        options.with_consistent_snapshot(true).with_readonly(true);
-        options.with_isolation_level(IsolationLevel::RepeatableRead);
-        let transaction = self.pool.start_transaction(options).await.map_err(error)?;
-        // Dropping it ends it, and there is nothing to lose.
-        f(ReadTx(tokio::sync::Mutex::new(transaction))).await
+        let start = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
+        let connection = Connection::start(&self.pool, Some("REPEATABLE READ"), start).await?;
+        let shared = Arc::new(tokio::sync::Mutex::new(Some(connection)));
+        let result = f(ReadTx(Arc::clone(&shared))).await;
+        if let Some(connection) = shared.lock().await.take() {
+            // There is nothing to lose. If this fails, the connection isn't used again.
+            let _ = connection.end("COMMIT").await;
+        }
+        result
+    }
+}
+
+/// A connection from the pool.
+///
+/// The pool resets it afterwards, unless its work ended in an orderly way. Resetting undoes
+/// an open transaction and forgets variables, but also every prepared statement. So
+/// whatever stops halfway, such as a cancelled future, leaves nothing for the next user,
+/// and usually the statements stay.
+struct Connection {
+    conn: Conn,
+    /// Some statement may have changed how later ones behave.
+    altered: bool,
+}
+
+impl Connection {
+    async fn get(pool: &Pool) -> Result<Self> {
+        let mut conn = pool.get_conn().await.map_err(error)?;
+        conn.reset_connection(true);
+        Ok(Connection { conn, altered: false })
+    }
+
+    async fn start(pool: &Pool, isolation: Option<&str>, start: &str) -> Result<Self> {
+        let mut connection = Connection::get(pool).await?;
+        if let Some(level) = isolation {
+            // Only for the next transaction.
+            connection.control(&format!("SET TRANSACTION ISOLATION LEVEL {level}")).await?;
+        }
+        connection.control(start).await?;
+        Ok(connection)
+    }
+
+    async fn control(&mut self, sql: &str) -> Result<()> {
+        self.conn.query_drop(sql).await.map_err(error)
+    }
+
+    /// Ends a transaction with `COMMIT` or `ROLLBACK`.
+    async fn end(mut self, how: &str) -> Result<()> {
+        self.conn.query_drop(how).await.map_err(commit_error)?;
+        self.finished();
+        Ok(())
+    }
+
+    /// Outside a transaction, nothing is left open.
+    fn finished(mut self) {
+        self.conn.reset_connection(self.altered);
     }
 }
 
@@ -170,8 +221,7 @@ fn is_conflict(error: &Error) -> bool {
 }
 
 /// A transaction that can only read. See [`Db::read`].
-#[derive(Debug)]
-pub struct ReadTx(tokio::sync::Mutex<Transaction<'static>>);
+pub struct ReadTx(Arc<tokio::sync::Mutex<Option<Connection>>>);
 
 /// A transaction. See [`Db::write`].
 ///
@@ -181,7 +231,7 @@ pub struct WriteTx(Arc<Shared>);
 
 struct Shared {
     /// `None` once it has ended.
-    transaction: tokio::sync::Mutex<Option<Transaction<'static>>>,
+    connection: tokio::sync::Mutex<Option<Connection>>,
     after_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// Some statement failed because of another transaction.
     conflict: AtomicBool,
@@ -221,7 +271,7 @@ impl WriteTx {
             let message = "part of this transaction was cancelled halfway, so it can't be saved";
             return Err(Error::Unsupported(message.to_owned()));
         }
-        self.take().await?.commit().await.map_err(commit_error)?;
+        self.take().await?.end("COMMIT").await?;
         let actions = std::mem::take(&mut *self.actions());
         actions.into_iter().for_each(|action| action());
         Ok(())
@@ -229,15 +279,15 @@ impl WriteTx {
 
     /// Undoes everything. So does dropping it, a little later.
     pub async fn rollback(self) -> Result<()> {
-        self.take().await?.rollback().await.map_err(error)
+        self.take().await?.end("ROLLBACK").await
     }
 
     fn share(&self) -> WriteTx {
         WriteTx(Arc::clone(&self.0))
     }
 
-    async fn take(&self) -> Result<Transaction<'static>> {
-        self.0.transaction.lock().await.take().ok_or_else(ended)
+    async fn take(&self) -> Result<Connection> {
+        self.0.connection.lock().await.take().ok_or_else(ended)
     }
 
     /// Runs part of a transaction that can fail on its own: an error undoes only what the
@@ -279,8 +329,8 @@ impl WriteTx {
             return Err(Error::lost_conflict());
         }
         let result = {
-            let mut transaction = self.0.transaction.lock().await;
-            drive(transaction.as_mut().ok_or_else(ended)?, task).await
+            let mut connection = self.0.connection.lock().await;
+            drive(connection.as_mut().ok_or_else(ended)?, task).await
         };
         if result.as_ref().is_err_and(is_conflict) {
             self.0.conflict.store(true, Ordering::Relaxed);
@@ -289,8 +339,8 @@ impl WriteTx {
     }
 
     async fn control(&self, sql: String) -> Result<()> {
-        let mut transaction = self.0.transaction.lock().await;
-        transaction.as_mut().ok_or_else(ended)?.query_drop(sql).await.map_err(error)
+        let mut connection = self.0.connection.lock().await;
+        connection.as_mut().ok_or_else(ended)?.control(&sql).await
     }
 }
 
@@ -301,14 +351,21 @@ impl Reader<MySql> for &Db {
     {
         Box::pin(async move {
             if !task.atomic() {
-                let mut connection = self.pool.get_conn().await.map_err(error)?;
-                return drive(&mut connection, task).await;
+                let mut connection = Connection::get(&self.pool).await?;
+                let result = drive(&mut connection, task).await;
+                connection.finished();
+                return result;
             }
-            let mut transaction =
-                self.pool.start_transaction(TxOpts::default()).await.map_err(error)?;
-            // On an error, dropping the transaction rolls back.
-            let output = drive(&mut transaction, task).await?;
-            transaction.commit().await.map_err(commit_error)?;
+            let mut connection = Connection::start(&self.pool, None, "START TRANSACTION").await?;
+            let output = match drive(&mut connection, task).await {
+                Ok(output) => output,
+                Err(e) => {
+                    // If this fails too, resetting the connection undoes it.
+                    let _ = connection.end("ROLLBACK").await;
+                    return Err(e);
+                }
+            };
+            connection.end("COMMIT").await?;
             Ok(output)
         })
     }
@@ -320,7 +377,7 @@ impl Reader<MySql> for &ReadTx {
     where
         Self: 'a,
     {
-        Box::pin(async move { drive(&mut *self.0.lock().await, task).await })
+        Box::pin(async move { drive(self.0.lock().await.as_mut().ok_or_else(ended)?, task).await })
     }
 }
 
@@ -342,14 +399,15 @@ impl Reader<MySql> for &WriteTx {
 }
 impl Writer<MySql> for &WriteTx {}
 
-async fn drive<K: Task>(connection: &mut impl Queryable, mut task: K) -> Result<K::Output> {
+async fn drive<K: Task>(connection: &mut Connection, mut task: K) -> Result<K::Output> {
     while let Some(statement) = task.next()? {
+        connection.altered |= !statement.is_about_rows();
         // The server sees `repeat` as one prepared statement sent several times.
         let as_text = statement.params.is_empty() && !statement.is_about_rows();
         let Statement { sql, params, repeat } = statement;
-        let mut done = execute(connection, &sql, params, as_text, &mut task).await?;
+        let mut done = execute(&mut connection.conn, &sql, params, as_text, &mut task).await?;
         for params in repeat {
-            let next = execute(connection, &sql, params, false, &mut task).await?;
+            let next = execute(&mut connection.conn, &sql, params, false, &mut task).await?;
             done.affected += next.affected;
         }
         task.done(done)?;
@@ -358,7 +416,7 @@ async fn drive<K: Task>(connection: &mut impl Queryable, mut task: K) -> Result<
 }
 
 async fn execute(
-    connection: &mut impl Queryable,
+    connection: &mut Conn,
     sql: &str,
     params: Vec<Value>,
     as_text: bool,

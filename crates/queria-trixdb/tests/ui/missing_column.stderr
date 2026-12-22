@@ -1,0 +1,21 @@
+error[E0080]: evaluation panicked: missing required column `phases`
+  --> tests/ui/missing_column.rs:14:5
+   |
+14 |     insert!(Meter { id: "m1", active: true }).run(db)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `add::_` failed inside this call
+   |
+note: inside `queria_trixdb::__private::check_insert`
+  --> $WORKSPACE/crates/queria/src/private.rs
+   |
+   |         const_panic("missing required column `", column);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: inside `queria::private::const_panic`
+  --> $RUST/core/src/panic.rs
+   |
+   |         $crate::panicking::panic_display(&$arg);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: $WORKSPACE/crates/queria/src/private.rs
+   |
+   |         Ok(text) => panic!("{}", text),
+   |                     ------------------ in this macro invocation

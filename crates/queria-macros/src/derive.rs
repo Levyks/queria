@@ -191,7 +191,9 @@ mod tests {
     #[test]
     fn styles() {
         let apply = |style: &str| {
-            Style::parse(&LitStr::new(style, proc_macro2::Span::call_site())).unwrap().apply("InProgress")
+            Style::parse(&LitStr::new(style, proc_macro2::Span::call_site()))
+                .unwrap()
+                .apply("InProgress")
         };
         assert_eq!(apply("snake_case"), "in_progress");
         assert_eq!(apply("SCREAMING_SNAKE_CASE"), "IN_PROGRESS");

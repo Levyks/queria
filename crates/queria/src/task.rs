@@ -24,9 +24,9 @@ impl Statement {
     /// be prepared, and may change how later statements behave.
     pub fn is_about_rows(&self) -> bool {
         let start = self.sql.trim_start();
-        ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"].iter().any(|word| {
-            start.get(..word.len()).is_some_and(|text| text.eq_ignore_ascii_case(word))
-        })
+        ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"]
+            .iter()
+            .any(|word| start.get(..word.len()).is_some_and(|text| text.eq_ignore_ascii_case(word)))
     }
 }
 

@@ -8,7 +8,7 @@ pub use crate::node::{Link, Node, Source, Tree};
 pub use crate::query::Query;
 pub use crate::raw::{FromRow, RawRow};
 pub use crate::select::{Cells, Decode, Select, With, mapped};
-pub use crate::table::{ColumnInfo, Cols, Row, Table, TableInfo};
+pub use crate::table::{Cols, ColumnInfo, Row, Table, TableInfo};
 pub use crate::value::{Kind, Mismatch, Number, SqlType, Value};
 pub use crate::write::{Insert, Upsert};
 

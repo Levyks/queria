@@ -601,11 +601,7 @@ impl Renderer {
     }
 }
 
-fn add_links(
-    links: &mut Vec<(u64, &'static Path, u32)>,
-    id: u64,
-    path: Option<&'static Path>,
-) {
+fn add_links(links: &mut Vec<(u64, &'static Path, u32)>, id: u64, path: Option<&'static Path>) {
     let Some(path) = path else { return };
     if links.iter().any(|(i, p, _)| *i == id && std::ptr::eq(*p, path)) {
         return;
@@ -627,7 +623,9 @@ pub fn quote(sql: &mut String, mark: char, name: &str) {
 
 /// Whether the text is one call such as `LOWER({0})`, which needs no parentheses.
 fn is_call(text: &str) -> bool {
-    let Some(open) = text.find('(') else { return false };
+    let Some(open) = text.find('(') else {
+        return false;
+    };
     if !text[..open].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return false;
     }

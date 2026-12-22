@@ -38,7 +38,9 @@ impl PartialEq for Value {
             (Bytes(a), Bytes(b)) => a == b,
             (Uuid(a), Uuid(b)) => a == b,
             (Date(a), Date(b)) => a == b,
-            (Time(a), Time(b)) | (DateTime(a), DateTime(b)) | (Timestamp(a), Timestamp(b)) => a == b,
+            (Time(a), Time(b)) | (DateTime(a), DateTime(b)) | (Timestamp(a), Timestamp(b)) => {
+                a == b
+            }
             _ => false,
         }
     }

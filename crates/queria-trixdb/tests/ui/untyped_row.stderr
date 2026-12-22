@@ -1,0 +1,16 @@
+error: can't tell the type of `odd`; write it, as in `odd: i64 = ...`
+  --> tests/ui/untyped_row.rs:17:53
+   |
+17 |         meters().select(|m| row!(Found { m.id, odd: strange(m.phases) })).to_vec(db)
+   |                                                     ^^^^^^^
+
+error[E0425]: cannot find type `Found` in this scope
+  --> tests/ui/untyped_row.rs:16:36
+   |
+16 |     fn find(db: &Db) -> Result<Vec<Found>> {
+   |                                    ^^^^^ not found in this scope
+   |
+help: you might be missing a type parameter
+   |
+16 |     fn find<Found>(db: &Db) -> Result<Vec<Found>> {
+   |            +++++++

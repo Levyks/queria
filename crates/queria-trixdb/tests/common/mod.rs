@@ -4,8 +4,7 @@ use jiff::civil::{DateTime, date};
 use queria_trixdb::prelude::*;
 use queria_trixdb::{Migration, Statement};
 
-pub const MIGRATIONS: &[Migration] =
-    queria_trixdb::migrations!["../migrations/V1__schema.sql"];
+pub const MIGRATIONS: &[Migration] = queria_trixdb::migrations!["../migrations/V1__schema.sql"];
 
 #[table("boxes")]
 #[derive(Clone, Debug, PartialEq)]

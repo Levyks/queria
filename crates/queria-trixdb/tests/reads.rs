@@ -35,12 +35,14 @@ mod q {
     pub fn summaries(db: &Db) -> Result<Vec<Summary>> {
         meters()
             .order_by(|m| m.id)
-            .select(|m| row!(Summary {
-                m.id,
-                street: m.r#box().street,
-                failed: i64 = m.changes().filter(|c| c.state == State::Failed).count(),
-                last: Option<State> = m.changes().order_by_desc(|c| c.seq).first(|c| c.state),
-            }))
+            .select(|m| {
+                row!(Summary {
+                    m.id,
+                    street: m.r#box().street,
+                    failed: i64 = m.changes().filter(|c| c.state == State::Failed).count(),
+                    last: Option<State> = m.changes().order_by_desc(|c| c.seq).first(|c| c.state),
+                })
+            })
             .to_vec(db)
     }
 
@@ -86,23 +88,24 @@ fn conditions_compose(db: Db) {
 fn links(db: Db) {
     filled(&db);
     let street = |s: &str| Some(s.to_owned());
-    assert_eq!(q::streets(&db).unwrap(), [
-        (4, street("Oak")),
-        (3, street("Elm")),
-        (2, street("Elm")),
-        (1, street("Oak"))
-    ]);
+    assert_eq!(
+        q::streets(&db).unwrap(),
+        [(4, street("Oak")), (3, street("Elm")), (2, street("Elm")), (1, street("Oak"))]
+    );
     let summary = |id: &str, street: Option<&str>, failed, last| Summary {
         id: id.into(),
         street: street.map(Into::into),
         failed,
         last,
     };
-    assert_eq!(q::summaries(&db).unwrap(), [
-        summary("m1", Some("Oak"), 1, Some(State::Sent)),
-        summary("m2", Some("Elm"), 1, Some(State::Pending)),
-        summary("m3", None, 0, None),
-    ]);
+    assert_eq!(
+        q::summaries(&db).unwrap(),
+        [
+            summary("m1", Some("Oak"), 1, Some(State::Sent)),
+            summary("m2", Some("Elm"), 1, Some(State::Pending)),
+            summary("m3", None, 0, None),
+        ]
+    );
 }
 
 #[test(MIGRATIONS)]
@@ -133,7 +136,9 @@ fn joins_and_groups(db: Db) {
 
     let totals = changes()
         .totals()
-        .select(|t| (t.count(), t.max(|c| c.attempts), t.avg(|c| c.attempts), t.sum(|c| c.attempts)))
+        .select(|t| {
+            (t.count(), t.max(|c| c.attempts), t.avg(|c| c.attempts), t.sum(|c| c.attempts))
+        })
         .one(&db)
         .unwrap();
     assert_eq!(totals, (4, Some(3), Some(1.0), Some(4)));
@@ -162,9 +167,8 @@ fn subqueries(db: Db) {
     assert_eq!(id(meters().filter(|m| m.id.is_in(Vec::<String>::new()))), [""; 0]);
     assert_eq!(id(meters().filter(|m| m.r#box().street == "Elm")), ["m2"]);
     // A subquery may use the row around it.
-    let own = meters().filter(|m| {
-        changes().filter(|c| c.meter_id == m.id && c.attempts == 1).is_not_empty()
-    });
+    let own = meters()
+        .filter(|m| changes().filter(|c| c.meter_id == m.id && c.attempts == 1).is_not_empty());
     assert_eq!(id(own), ["m2"]);
     let most = meters().filter(|m| m.phases == meters().select(|x| x.phases).take(1).as_value());
     assert!(!id(most).is_empty());
@@ -265,10 +269,7 @@ fn functions(db: Db) {
         })
         .one(&db)
         .unwrap();
-    assert_eq!(
-        texts,
-        ("x".into(), "m1-X".into(), 2, true, false, true, "1".into(), "3".into())
-    );
+    assert_eq!(texts, ("x".into(), "m1-X".into(), 2, true, false, true, "1".into(), "3".into()));
     let dates = changes()
         .filter(first)
         .select(|c| {
@@ -334,11 +335,12 @@ fn own_functions_and_raw_sql(db: Db) {
     let text = "SELECT meter_id AS meter, COUNT(*) AS n FROM changes WHERE seq < ? \
                 GROUP BY meter_id ORDER BY meter_id";
     let busy: Vec<Busy> = sql(text).bind(3).to_vec(&db).unwrap();
-    assert_eq!(busy, [
-        Busy { meter: "m1".into(), changes: 1 },
-        Busy { meter: "m2".into(), changes: 1 }
-    ]);
-    let pair: (String, i64) = sql("SELECT id, phases FROM meters WHERE id = ?").bind("m3").one(&db).unwrap();
+    assert_eq!(
+        busy,
+        [Busy { meter: "m1".into(), changes: 1 }, Busy { meter: "m2".into(), changes: 1 }]
+    );
+    let pair: (String, i64) =
+        sql("SELECT id, phases FROM meters WHERE id = ?").bind("m3").one(&db).unwrap();
     assert_eq!(pair, ("m3".to_owned(), 1));
     let text = sql("SELECT street FROM boxes").one::<String>(&db);
     assert!(matches!(text, Err(Error::TooManyRows)));

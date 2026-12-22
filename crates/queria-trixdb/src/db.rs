@@ -19,6 +19,7 @@ pub struct Db {
     /// that can write, then the ones that can't.
     idle: Arc<Mutex<[Vec<Session>; 2]>>,
     serializable: bool,
+    strict_mysql: bool,
 }
 
 impl Db {
@@ -35,7 +36,7 @@ impl Db {
 
     /// Uses a database that was opened with TrixDB's own API.
     pub fn new(database: trixdb::Database) -> Self {
-        Db { database, idle: Arc::default(), serializable: false }
+        Db { database, idle: Arc::default(), serializable: false, strict_mysql: false }
     }
 
     /// The same database, with stricter transactions: each one in [`Db::write`] behaves as
@@ -49,6 +50,15 @@ impl Db {
         self
     }
 
+    /// The same database, without what TrixDB adds to MySQL, such as `UUID` columns. For
+    /// finding out whether MySQL would accept a schema.
+    pub fn strict_mysql(mut self) -> Self {
+        self.strict_mysql = true;
+        // The sessions so far aren't strict.
+        self.idle = Arc::default();
+        self
+    }
+
     /// The engine underneath.
     pub fn database(&self) -> &trixdb::Database {
         &self.database
@@ -56,7 +66,8 @@ impl Db {
 
     /// A connection to the engine, for what this library doesn't cover.
     pub fn session(&self) -> Result<Session> {
-        self.database.session_with(SessionConfig::mysql()).map_err(error)
+        let config = SessionConfig { strict_vendor: self.strict_mysql, ..SessionConfig::mysql() };
+        self.database.session_with(config).map_err(error)
     }
 
     fn take(&self, read_only: bool) -> Result<Connection> {
@@ -199,10 +210,7 @@ impl<'env> WriteTx<'env> {
 
     /// Runs part of a transaction that can fail on its own: an error undoes only what the
     /// closure did.
-    pub fn nested<T, E: From<Error>>(
-        &self,
-        f: impl FnOnce(&Self) -> Result<T, E>,
-    ) -> Result<T, E> {
+    pub fn nested<T, E: From<Error>>(&self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
         let depth = self.savepoints.get() + 1;
         let name = format!("queria_{depth}");
         let actions = self.after_commit.borrow().len();
@@ -233,7 +241,8 @@ impl<'env> WriteTx<'env> {
 
 fn borrow(connection: &RefCell<Connection>) -> Result<std::cell::RefMut<'_, Connection>> {
     connection.try_borrow_mut().map_err(|_| {
-        let message = "the transaction is busy: inside `each`, collect the rows first with `to_vec`";
+        let message =
+            "the transaction is busy: inside `each`, collect the rows first with `to_vec`";
         Error::Unsupported(message.to_owned())
     })
 }
@@ -249,10 +258,11 @@ impl Reader<TrixDb> for &Db {
             connection.session.begin_explicit_transaction().map_err(error)?;
         }
         let mut result = drive(&mut connection, task);
-        if atomic && result.is_ok() {
-            if let Err(e) = connection.session.commit() {
-                result = Err(error(e));
-            }
+        if atomic
+            && result.is_ok()
+            && let Err(e) = connection.session.commit()
+        {
+            result = Err(error(e));
         }
         self.give_back(connection);
         result

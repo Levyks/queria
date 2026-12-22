@@ -1,4 +1,31 @@
 [package]
 name = "queria-cli"
+description = "Writes Rust structs for the tables that SQL migrations make"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "queria"
+path = "src/main.rs"
+
+[features]
+default = ["trixdb"]
+# Runs migrations on TrixDB inside this program, for TrixDB and MySQL projects.
+trixdb = ["dep:queria-trixdb"]
+# Runs migrations on a MySQL container, or reads a MySQL server.
+mysql = ["dep:queria-mysql", "dep:tokio"]
+
+[dependencies]
+queria.workspace = true
+queria-mysql-dialect.workspace = true
+queria-mysql = { path = "../queria-mysql", optional = true }
+queria-trixdb = { path = "../queria-trixdb", optional = true }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "time"], optional = true }
+toml = "1"
+
+[lints]
+workspace = true

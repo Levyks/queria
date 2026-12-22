@@ -1,0 +1,13 @@
+error[E0369]: binary operation `==` cannot be applied to type `queria_trixdb::__private::Col<i64, TrixDb>`
+  --> tests/ui/without_queries.rs:14:34
+   |
+14 |     meters().filter(|m| m.phases == 3).to_vec(db)
+   |                         -------- ^^ - {integer}
+   |                         |
+   |                         queria_trixdb::__private::Col<i64, TrixDb>
+   |
+note: `queria_trixdb::__private::Col<i64, TrixDb>` does not implement `PartialEq<{integer}>`
+  --> $WORKSPACE/crates/queria/src/expr.rs
+   |
+   | pub struct Col<T, B> {
+   | ^^^^^^^^^^^^^^^^^^^^ `queria_trixdb::__private::Col<i64, TrixDb>` is defined in another crate

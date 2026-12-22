@@ -26,7 +26,8 @@ struct NothingRow {
 
 #[test(MIGRATIONS)]
 fn differences_are_listed(db: Db) {
-    let Err(Error::Schema(problems)) = db.check_schema(&[WrongRow::TABLE, NothingRow::TABLE]) else {
+    let Err(Error::Schema(problems)) = db.check_schema(&[WrongRow::TABLE, NothingRow::TABLE])
+    else {
         panic!("it found nothing")
     };
     let text = problems.join("\n");
@@ -46,7 +47,8 @@ fn differences_are_listed(db: Db) {
 #[test]
 fn migrations(db: Db) {
     let one = Migration { name: "V1__a.sql", sql: "CREATE TABLE a (id INT PRIMARY KEY);\n" };
-    let two = Migration { name: "V2__b.sql", sql: "INSERT INTO a VALUES (1); INSERT INTO a VALUES (2)" };
+    let two =
+        Migration { name: "V2__b.sql", sql: "INSERT INTO a VALUES (1); INSERT INTO a VALUES (2)" };
     assert_eq!(db.migrate(&[one]).unwrap(), 1);
     assert_eq!(db.migrate(&[two, one]).unwrap(), 1);
     assert_eq!(db.migrate(&[one, two]).unwrap(), 0);
@@ -64,7 +66,8 @@ fn migrations(db: Db) {
     let unnamed = Migration { name: "first.sql", sql: "" };
     assert!(message(&[unnamed]).contains("isn't named like"));
 
-    let broken = Migration { name: "V3__c.sql", sql: "INSERT INTO a VALUES (3); INSERT INTO b VALUES (1)" };
+    let broken =
+        Migration { name: "V3__c.sql", sql: "INSERT INTO a VALUES (3); INSERT INTO b VALUES (1)" };
     assert!(message(&[one, two, broken]).contains("`V3__c.sql`, statement 2"));
     assert!(message(&[one, two, broken]).contains("stopped halfway"));
 }

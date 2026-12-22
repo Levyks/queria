@@ -60,7 +60,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         }
         if text.contains(&format!("{{{}}}", args.len())) {
-            let message = format!("the SQL uses `{{{}}}`, but there is no such argument", args.len());
+            let message =
+                format!("the SQL uses `{{{}}}`, but there is no such argument", args.len());
             return Err(Error::new(sql.span(), message));
         }
         let (names, types): (Vec<_>, Vec<_>) = args.into_iter().unzip();

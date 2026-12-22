@@ -1,0 +1,22 @@
+error[E0277]: `i64` is needed here, not `Option<_>`
+  --> tests/ui/null_into_required.rs:15:56
+   |
+15 |     meters().everything().update(db, |m| [m.phases.set(None)])
+   |                                                    --- ^^^^ expected something like `i64`
+   |                                                    |
+   |                                                    required by a bound introduced by this call
+   |
+   = help: the trait `queria_trixdb::__private::IntoExpr<i64, TrixDb>` is not implemented for `Option<_>`
+help: the following other types implement trait `queria_trixdb::__private::IntoExpr<T, B>`
+  --> $WORKSPACE/crates/queria/src/expr.rs
+   |
+   | impl<T: SqlType<Base = T>, B> IntoExpr<Option<T>, B> for Option<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
+...
+   | impl<T: SqlType<Base = T>, B> IntoExpr<Option<T>, B> for &Option<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&Option<T>`
+note: required by a bound in `queria_trixdb::__private::Col::<T, B>::set`
+  --> $WORKSPACE/crates/queria/src/expr.rs
+   |
+   |     pub fn set<V: IntoExpr<T, B>>(self, value: V) -> Assign<B> {
+   |                   ^^^^^^^^^^^^^^ required by this bound in `Col::<T, B>::set`

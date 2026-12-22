@@ -126,7 +126,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Other(e) => Some(&**e),
-            Error::Database(e) => e.source.as_ref().map(|s| &**s as &(dyn std::error::Error + 'static)),
+            Error::Database(e) => {
+                e.source.as_ref().map(|s| &**s as &(dyn std::error::Error + 'static))
+            }
             _ => None,
         }
     }

@@ -237,7 +237,10 @@ mod tests {
                     REFERENCES `meters` (`id`))";
         let foreign = server_kind(1452, text);
         assert_eq!(foreign, ErrorKind::ForeignKey(named(Some("changes"), "changes_meter")));
-        assert_eq!(server_kind(1048, "Column 'x' cannot be null"), ErrorKind::NotNull(named(None, "x")));
+        assert_eq!(
+            server_kind(1048, "Column 'x' cannot be null"),
+            ErrorKind::NotNull(named(None, "x"))
+        );
         assert_eq!(server_kind(1213, "Deadlock found"), ErrorKind::Conflict);
     }
 

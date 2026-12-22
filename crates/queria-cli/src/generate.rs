@@ -99,6 +99,13 @@ struct Writer<'a> {
     options: &'a Options,
 }
 
+/// What the links of one table use already.
+#[derive(Default)]
+struct Linked {
+    tables: BTreeSet<String>,
+    names: BTreeSet<String>,
+}
+
 impl Writer<'_> {
     fn table(&self, out: &mut String, table: &Table, names: &Names) {
         let Names { row, cols, .. } = names;
@@ -110,10 +117,9 @@ impl Writer<'_> {
         } else {
             let _ = writeln!(out, "#[table(\"{}\", cols = {cols})]", table.name);
         }
-        let mut derives = vec!["Clone", "Debug", "PartialEq"];
-        derives.extend(self.options.derive.iter().map(String::as_str));
-        let _ = writeln!(out, "#[derive({})]\npub struct {row} {{", derives.join(", "));
-        let mut linked = BTreeSet::new();
+        let derives = self.derives(&["Clone", "Debug", "PartialEq"]);
+        let _ = writeln!(out, "#[derive({derives})]\npub struct {row} {{");
+        let mut linked = Linked::default();
         for column in &table.columns {
             let field = field_name(&column.name);
             docs(out, "    ", &column.comment);
@@ -129,9 +135,8 @@ impl Writer<'_> {
                 let _ = writeln!(out, "    #[column(\"{}\")]", column.name);
             }
             self.link(out, table, names, column, &field, &mut linked);
-            let path = format!("{}.{}", table.name, column.name).to_lowercase();
-            let ty = match (self.types.get(&path), enum_values(column)) {
-                (Some(ty), _) => (*ty).to_owned(),
+            let ty = match (self.chosen_type(table, &column.name), enum_values(column)) {
+                (Some(ty), _) => ty.to_owned(),
                 (None, Some(values)) => {
                     let name = format!("{row}{}", pascal(&column.name));
                     self.values(&mut enums, &name, table, column, &values);
@@ -146,6 +151,33 @@ impl Writer<'_> {
         out.push_str(&enums);
     }
 
+    /// The type from the configuration. A column that refers to another has its type, unless
+    /// it was given one too.
+    fn chosen_type(&self, table: &Table, column: &str) -> Option<&str> {
+        let (mut table, mut column) = (table, column);
+        // Links can form a circle.
+        for _ in 0..10 {
+            let path = format!("{}.{column}", table.name).to_lowercase();
+            if let Some(ty) = self.types.get(&path) {
+                return Some(ty);
+            }
+            let link = table.links.iter().find(|l| l.column == column)?;
+            table = self.tables.get(&link.table.to_lowercase())?;
+            column = &link.to;
+        }
+        None
+    }
+
+    fn derives(&self, own: &[&str]) -> String {
+        let mut derives = own.to_vec();
+        for derive in &self.options.derive {
+            if !derives.contains(&derive.as_str()) {
+                derives.push(derive);
+            }
+        }
+        derives.join(", ")
+    }
+
     fn link(
         &self,
         out: &mut String,
@@ -153,22 +185,35 @@ impl Writer<'_> {
         names: &Names,
         column: &Column,
         field: &str,
-        linked: &mut BTreeSet<String>,
+        linked: &mut Linked,
     ) {
-        let Some(link) = table.links.iter().find(|l| l.column == column.name) else { return };
+        let Some(link) = table.links.iter().find(|l| l.column == column.name) else {
+            return;
+        };
         // It may not be among the wanted tables.
         let key = link.table.to_lowercase();
-        let Some(target) = self.tables.get(&key) else { return };
+        let Some(target) = self.tables.get(&key) else {
+            return;
+        };
         let mut options = String::new();
         if target.key != [link.to.clone()] {
             let _ = write!(options, ", key = {}", field_name(&link.to));
         }
-        if let Some(short) = ["_no", "_code", "_key"].iter().find_map(|s| field.strip_suffix(s)) {
-            let _ = write!(options, ", one = {short}");
+        let field = field.trim_start_matches("r#");
+        // `data_id` that refers to a `data_id` says less about the link than the name of the
+        // other table does.
+        let target_name = snake(&self.names[key.as_str()].row);
+        let same = link.to != "id" && link.to.eq_ignore_ascii_case(&column.name);
+        // Without `one`, a link is named like its column without `_id`.
+        let short = ["_id", "_no", "_code", "_key"].iter().find_map(|s| field.strip_suffix(s));
+        let short = if same { Some(target_name.as_str()) } else { short };
+        let short = short.filter(|short| !linked.names.contains(*short)).unwrap_or(field);
+        linked.names.insert(short.to_owned());
+        if short != field.strip_suffix("_id").unwrap_or(field) {
+            let _ = write!(options, ", one = {}", field_name(short));
         }
-        if !linked.insert(key.clone()) {
+        if !linked.tables.insert(key.clone()) {
             // A second link to one table needs its own name there.
-            let field = field.trim_start_matches("r#");
             let _ = write!(options, ", many = {}_by_{field}", names.function);
         }
         let _ = writeln!(out, "    #[belongs_to({}{options})]", self.names[key.as_str()].row);
@@ -184,9 +229,8 @@ impl Writer<'_> {
         values: &[String],
     ) {
         let _ = writeln!(out, "\n/// The values of `{}.{}`.", table.name, column.name);
-        let mut derives = vec!["Clone", "Copy", "Debug", "PartialEq", "Eq", "Hash", "SqlEnum"];
-        derives.extend(self.options.derive.iter().map(String::as_str));
-        let _ = writeln!(out, "#[derive({})]\npub enum {name} {{", derives.join(", "));
+        let own = ["Clone", "Copy", "Debug", "PartialEq", "Eq", "Hash", "SqlEnum"];
+        let _ = writeln!(out, "#[derive({})]\npub enum {name} {{", self.derives(&own));
         let mut used = BTreeSet::new();
         for value in values {
             let mut variant = pascal(value);
@@ -249,13 +293,7 @@ impl Names {
         if row == cols {
             row.push_str("Row");
         }
-        let mut function = String::new();
-        for (i, c) in cols.char_indices() {
-            if c.is_uppercase() && i > 0 {
-                function.push('_');
-            }
-            function.extend(c.to_lowercase());
-        }
+        let function = snake(&cols);
         Names { row, cols, function }
     }
 }
@@ -271,6 +309,18 @@ fn pascal(name: &str) -> String {
         })
         .collect();
     if name.starts_with(|c: char| c.is_ascii_digit()) { format!("N{name}") } else { name }
+}
+
+/// `MeterBoxes` to `meter_boxes`.
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.char_indices() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
 }
 
 fn singular(name: &str) -> String {

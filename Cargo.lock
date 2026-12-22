@@ -1084,6 +1084,15 @@ dependencies = [
 [[package]]
 name = "queria-cli"
 version = "0.1.0"
+dependencies = [
+ "queria",
+ "queria-mysql",
+ "queria-mysql-dialect",
+ "queria-trixdb",
+ "serde",
+ "tokio",
+ "toml",
+]
 
 [[package]]
 name = "queria-macros"
@@ -1102,6 +1111,7 @@ dependencies = [
  "mysql_async",
  "queria",
  "queria-mysql-dialect",
+ "rust_decimal",
  "tokio",
  "trixdb",
 ]

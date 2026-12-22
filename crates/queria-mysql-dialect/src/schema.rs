@@ -185,10 +185,10 @@ impl Task for ReadSchema {
             };
             if key.constraint == "PRIMARY" {
                 table.key.push(key.column);
-            } else if let Some((to_table, to)) = key.to {
-                if !composite.contains(&(key.table, key.constraint)) {
-                    table.links.push(Link { column: key.column, table: to_table, to });
-                }
+            } else if let Some((to_table, to)) = key.to
+                && !composite.contains(&(key.table, key.constraint))
+            {
+                table.links.push(Link { column: key.column, table: to_table, to });
             }
         }
         Ok(self.schema)

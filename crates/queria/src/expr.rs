@@ -47,6 +47,15 @@ pub struct Expr<T, B> {
     of: PhantomData<fn() -> (T, B)>,
 }
 
+impl<T, B> From<Col<T, B>> for Expr<T, B>
+where
+    T: SqlType,
+{
+    fn from(column: Col<T, B>) -> Self {
+        Expr::new(column.tree())
+    }
+}
+
 /// A condition. Combine them with `&&`, `||` and `!`, or `and`, `or` and `!`.
 pub type Cond<B> = Expr<bool, B>;
 
@@ -126,6 +135,19 @@ pub trait IntoExpr<T, B> {
     fn into_tree(self) -> Tree;
 }
 
+/// What `coalesce` accepts for a `T`: a value, or something in the database, which may be
+/// NULL itself.
+#[diagnostic::on_unimplemented(
+    message = "`{T}` is needed here, not `{Self}`",
+    label = "expected something like `{T}`"
+)]
+pub trait Fallback<T, B> {
+    /// The type of the result.
+    type Out: SqlType;
+    #[doc(hidden)]
+    fn into_fallback(self) -> Tree;
+}
+
 fn param<T: SqlType>(value: &T) -> Tree {
     Arc::new(Node::Param(value.to_value(), T::KIND))
 }
@@ -201,6 +223,25 @@ impl<B> IntoExpr<Option<String>, B> for &str {
     }
 }
 
+impl<T: SqlType<Base = T>, B> Fallback<T, B> for T {
+    type Out = T;
+    fn into_fallback(self) -> Tree {
+        param(&self)
+    }
+}
+impl<T: SqlType<Base = T>, B> Fallback<T, B> for &T {
+    type Out = T;
+    fn into_fallback(self) -> Tree {
+        param(self)
+    }
+}
+impl<B> Fallback<String, B> for &str {
+    type Out = String;
+    fn into_fallback(self) -> Tree {
+        text(self)
+    }
+}
+
 /// Implements the same methods for columns and expressions. They are inherent, so they
 /// need no import and win over the ones `#[queries]` falls back to for ordinary values.
 macro_rules! both {
@@ -216,6 +257,11 @@ macro_rules! both {
         }
         impl<T: SqlType<Base = T>, B> IntoExpr<Option<T>, B> for $kind<T, B> {
             fn into_tree(self) -> Tree { self.tree() }
+        }
+
+        impl<T: SqlType, B> Fallback<T::Base, B> for $kind<T, B> {
+            type Out = T;
+            fn into_fallback(self) -> Tree { self.tree() }
         }
 
         both!(@compare $kind
@@ -258,8 +304,8 @@ macro_rules! both {
             }
 
             /// This value, or another where it is NULL.
-            pub fn coalesce<R: IntoExpr<T::Base, B>>(&self, other: R) -> Expr<T::Base, B> {
-                Expr::call(Function::Coalesce, vec![self.tree(), other.into_tree()])
+            pub fn coalesce<R: Fallback<T::Base, B>>(&self, other: R) -> Expr<R::Out, B> {
+                Expr::call(Function::Coalesce, vec![self.tree(), other.into_fallback()])
             }
 
             /// The same value, with a type that allows NULL.

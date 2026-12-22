@@ -68,6 +68,7 @@ struct Setting {
 
 struct Server {
     db: Db,
+    url: String,
     /// The database to drop.
     made: Option<String>,
     _trixdb: Option<trixdb::MysqlHandle>,
@@ -80,8 +81,9 @@ async fn server(name: &str) -> Server {
             let root = Db::connect(&url).unwrap();
             sql(format!("CREATE DATABASE {made}")).execute(&root).await.unwrap();
             root.close().await.unwrap();
-            let db = Db::connect(&format!("{}/{made}", url.trim_end_matches('/'))).unwrap();
-            Server { db, made: Some(made), _trixdb: None }
+            let url = format!("{}/{made}", url.trim_end_matches('/'));
+            let db = Db::connect(&url).unwrap();
+            Server { db, url, made: Some(made), _trixdb: None }
         }
         Err(_) => {
             let options = trixdb::MysqlOptions::development_loopback("test").unwrap();
@@ -91,8 +93,9 @@ async fn server(name: &str) -> Server {
                 .await
                 .unwrap();
             let port = handle.local_addr().port();
-            let db = Db::connect(&format!("mysql://dev:test@127.0.0.1:{port}")).unwrap();
-            Server { db, made: None, _trixdb: Some(handle) }
+            let url = format!("mysql://dev:test@127.0.0.1:{port}");
+            let db = Db::connect(&url).unwrap();
+            Server { db, url, made: None, _trixdb: Some(handle) }
         }
     };
     assert_eq!(server.db.migrate(MIGRATIONS).await.unwrap(), 1);
@@ -121,7 +124,8 @@ async fn fill(db: &Db) {
         .await
         .unwrap();
     let rows = [("m1", State::Failed, 3), ("m2", State::Failed, 0), ("m1", State::Pending, 1)];
-    let made = insert!(Change { meter_id: r.0, state: r.1, attempts: r.2, at: at(5) } for r in rows);
+    let made =
+        insert!(Change { meter_id: r.0, state: r.1, attempts: r.2, at: at(5) } for r in rows);
     assert_eq!(made.run(db).await.unwrap(), 3);
 }
 
@@ -169,8 +173,7 @@ async fn reads() {
     assert_eq!(dates.2, date(2026, 4, 5).at(10, 30, 15, 250_000_000));
     assert_eq!(dates.3, date(2026, 3, 5).at(10, 30, 0, 250_000_000));
 
-    let row: (String, i64, f64) =
-        sql("SELECT 'a', ?, 1.5e0").bind(-7).one(db).await.unwrap();
+    let row: (String, i64, f64) = sql("SELECT 'a', ?, 1.5e0").bind(-7).one(db).await.unwrap();
     assert_eq!(row, ("a".to_owned(), -7, 1.5));
     let sizes: Vec<i64> = meters().select(|m| m.id.char_count()).to_vec(db).await.unwrap();
     assert_eq!(sizes, [2, 2]);
@@ -213,7 +216,8 @@ async fn writes() {
     let row = settings().one(db).await.unwrap();
     assert_eq!((row.body.as_str(), row.created, row.updated), ("20", 10, 20));
 
-    let many = insert!(Setting { name: i.to_string(), body: "", created: i, updated: 0 } for i in 0..1200);
+    let many =
+        insert!(Setting { name: i.to_string(), body: "", created: i, updated: 0 } for i in 0..1200);
     assert_eq!(many.run(db).await.unwrap(), 1200);
     let few = settings().order_by(|s| s.created).take(5);
     assert_eq!(few.delete(db).await.unwrap(), 5);
@@ -318,5 +322,47 @@ async fn schema() {
     let server = server("schema").await;
     let tables = [BoxRow::TABLE, Meter::TABLE, Change::TABLE, Setting::TABLE];
     server.db.check_schema(&tables).await.unwrap();
+    server.end().await;
+}
+
+/// The next user of a connection gets nothing of the one before, not even from work that
+/// was cancelled.
+#[tokio::test]
+#[queries]
+async fn connections_come_back_clean() {
+    let server = server("clean").await;
+    let url = server.url.clone();
+    let db = Db::connect(&format!("{url}?pool_min=1&pool_max=1")).unwrap();
+    let id = async || sql("SELECT CONNECTION_ID()").one::<u64>(&db).await.unwrap();
+    let before = id().await;
+
+    sql("SET SESSION sql_mode = ''").execute(&db).await.unwrap();
+    let mode: String = sql("SELECT @@SESSION.sql_mode").one(&db).await.unwrap();
+    assert_ne!(mode, "");
+
+    let add = |name: &'static str| insert!(Setting { name, body: "", created: 0, updated: 0 });
+    let cancelled = db.write(async |tx| {
+        add("a").run(&tx).await?;
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+    let limit = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(limit, cancelled).await.is_err());
+    assert_eq!(settings().count(&db).await.unwrap(), 0);
+
+    // Also a transaction kept by hand, and errors.
+    let tx = db.begin().await.unwrap();
+    add("b").run(&tx).await.unwrap();
+    drop(tx);
+    assert_eq!(settings().count(&db).await.unwrap(), 0);
+    add("c").run(&db).await.unwrap();
+    assert!(add("c").run(&db).await.unwrap_err().is_unique_violation());
+    let count = db.read(async |tx| settings().count(&tx).await).await.unwrap();
+    assert_eq!(count, 1);
+    if server.made.is_some() {
+        // TrixDB's server can't reset a connection, so there it was replaced.
+        assert_eq!(id().await, before);
+    }
+    db.close().await.unwrap();
     server.end().await;
 }

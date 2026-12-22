@@ -1,0 +1,3 @@
+derive = ["Eq"]
+[types]
+"meters.id" = "crate::MeterId"

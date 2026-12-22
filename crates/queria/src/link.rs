@@ -186,14 +186,11 @@ impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
 
     /// Every row with its linked rows.
     pub fn to_vec<'a, D: Reader<B> + 'a>(self, db: D) -> B::Output<'a, Vec<(P, Vec<C>)>> {
-        db.run(self.load(|rows| Ok(rows)))
+        db.run(self.load(Ok))
     }
 
     /// The first row with its linked rows, or `None`.
-    pub fn first<'a, D: Reader<B> + 'a>(
-        mut self,
-        db: D,
-    ) -> B::Output<'a, Option<(P, Vec<C>)>> {
+    pub fn first<'a, D: Reader<B> + 'a>(mut self, db: D) -> B::Output<'a, Option<(P, Vec<C>)>> {
         self.parents = self.parents.take(1);
         db.run(self.load(|mut rows| Ok(rows.pop())))
     }
@@ -209,10 +206,7 @@ impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
     }
 
     /// The only row with its linked rows, or `None`. Several are an error.
-    pub fn optional<'a, D: Reader<B> + 'a>(
-        mut self,
-        db: D,
-    ) -> B::Output<'a, Option<(P, Vec<C>)>> {
+    pub fn optional<'a, D: Reader<B> + 'a>(mut self, db: D) -> B::Output<'a, Option<(P, Vec<C>)>> {
         self.parents = self.parents.take(2);
         db.run(self.load(|mut rows| match rows.len() {
             0 | 1 => Ok(rows.pop()),

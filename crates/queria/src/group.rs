@@ -73,10 +73,7 @@ impl<K, C: Cols> Group<K, C> {
         aggregate(Function::Sum, f(self.cols.clone()))
     }
 
-    pub fn avg<O>(
-        &self,
-        f: impl FnOnce(C) -> O,
-    ) -> Expr<<O::Type as SqlType>::Map<f64>, C::Backend>
+    pub fn avg<O>(&self, f: impl FnOnce(C) -> O) -> Expr<<O::Type as SqlType>::Map<f64>, C::Backend>
     where
         O: Operand<Backend = C::Backend>,
         O::Type: Number,
