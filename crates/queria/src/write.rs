@@ -12,6 +12,7 @@ use crate::value::{SqlType, Value};
 
 /// Rows to insert. Made by `insert!`.
 #[must_use = "an insert does nothing until `run` or `id`"]
+#[derive(Clone)]
 pub struct Insert<T> {
     cols: T,
     columns: Vec<&'static str>,
@@ -92,6 +93,7 @@ impl<T: Table> Insert<T> {
 
 /// Rows to insert or overwrite. Made by `upsert!`.
 #[must_use = "an upsert does nothing until `run`"]
+#[derive(Clone)]
 pub struct Upsert<T> {
     insert: Insert<T>,
     keep: Vec<&'static str>,
@@ -149,7 +151,8 @@ fn statements<B: Backend>(
 ) -> VecDeque<Result<Statement>> {
     let render =
         |rows: &[Vec<Tree>]| task::renderer::<B>().insert(table, columns, rows, conflict, None);
-    let size = B::DIALECT.rows_per_insert().max(1);
+    // Databases allow up to 65 535 parameters.
+    let size = B::DIALECT.rows_per_insert().min(65_535 / columns.len().max(1)).max(1);
     if size > 1 {
         return rows.chunks(size).map(render).collect();
     }

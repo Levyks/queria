@@ -1,4 +1,31 @@
 [package]
 name = "queria-mysql"
+description = "LINQ-style typed queries on MySQL"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["jiff", "uuid", "decimal", "tls"]
+jiff = ["queria/jiff"]
+chrono = ["queria/chrono"]
+uuid = ["queria/uuid"]
+decimal = ["queria/decimal"]
+# Encrypted connections, with `?require_ssl=true` in the URL.
+tls = ["mysql_async/default-rustls-ring"]
+
+[dependencies]
+queria.workspace = true
+queria-mysql-dialect.workspace = true
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+
+[dev-dependencies]
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+trixdb = { path = "../../.deps/trixdb/crates/trixdb", default-features = false, features = ["mysql"] }
+
+[lints]
+workspace = true

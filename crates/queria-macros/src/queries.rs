@@ -488,6 +488,10 @@ impl VisitMut for Operators<'_> {
                 same => same,
             };
         }
+        // Parentheses around a whole argument would be a warning.
+        while let Expr::Paren(inner) = &**right {
+            right = &inner.expr;
+        }
         let (rt, span) = (self.rt, binary.op.span());
         let method = Ident::new(method, span);
         *expr = if logical {

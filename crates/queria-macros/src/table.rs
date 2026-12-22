@@ -284,7 +284,7 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
 
         #[doc(hidden)]
         #[allow(non_snake_case, unused_imports)]
-        #vis use self::#function as #types_alias;
+        #vis use #function as #types_alias;
 
         const _: () = {
             impl #rt::Cols for #cols {
@@ -466,7 +466,7 @@ fn expand_link(
         methods.extend(quote! {
             #[doc(hidden)]
             #[allow(unused_imports)]
-            #vis use self::#function as #many;
+            #vis use #function as #many;
         });
     }
     (methods, types)

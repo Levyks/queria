@@ -64,6 +64,17 @@ impl Error {
         Error::Other(error.into())
     }
 
+    /// What adapters answer in a transaction after a [`ErrorKind::Conflict`]. The database
+    /// may have undone everything already, so going on would save only the rest.
+    pub fn lost_conflict() -> Self {
+        Error::Database(DatabaseError {
+            kind: ErrorKind::Conflict,
+            message: "this transaction lost a conflict with another one, so it can't go on"
+                .to_owned(),
+            source: None,
+        })
+    }
+
     pub fn kind(&self) -> Option<&ErrorKind> {
         match self {
             Error::Database(error) => Some(&error.kind),

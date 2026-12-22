@@ -19,6 +19,15 @@ impl Statement {
     pub fn new(sql: String, params: Vec<Value>) -> Self {
         Statement { sql, params, repeat: Vec::new() }
     }
+
+    /// Whether it reads or changes rows. Others, such as `CREATE` and `SET`, can't always
+    /// be prepared, and may change how later statements behave.
+    pub fn is_about_rows(&self) -> bool {
+        let start = self.sql.trim_start();
+        ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"].iter().any(|word| {
+            start.get(..word.len()).is_some_and(|text| text.eq_ignore_ascii_case(word))
+        })
+    }
 }
 
 /// What a statement did, besides returning rows.

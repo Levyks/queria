@@ -24,6 +24,7 @@ trixdb = { path = "../../.deps/trixdb/crates/trixdb", default-features = false }
 trixdb-sql = { path = "../../.deps/trixdb/crates/trixdb-sql", default-features = false }
 
 [dev-dependencies]
+trixdb = { path = "../../.deps/trixdb/crates/trixdb", default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 trybuild = "1"

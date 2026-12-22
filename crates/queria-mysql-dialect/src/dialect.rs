@@ -3,7 +3,10 @@ use queria::{Conflict, Dialect, Kind, NullOrder, quote};
 
 /// The SQL that MySQL 8 understands.
 #[derive(Debug)]
-pub struct MySql;
+pub struct MySql {
+    /// How many rows one `INSERT` writes at most.
+    pub rows_per_insert: usize,
+}
 
 impl Dialect for MySql {
     fn quote(&self) -> char {
@@ -20,6 +23,10 @@ impl Dialect for MySql {
 
     fn unlimited(&self) -> &'static str {
         " LIMIT 9223372036854775807"
+    }
+
+    fn rows_per_insert(&self) -> usize {
+        self.rows_per_insert
     }
 
     fn limited_writes(&self) -> bool {
