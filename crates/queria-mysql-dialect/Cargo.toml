@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
+repository.workspace = true
 keywords = ["query", "sql", "linq", "mysql", "trixdb"]
 categories = ["database"]
 include = ["src/**", "LICENSE"]
