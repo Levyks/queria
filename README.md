@@ -231,9 +231,11 @@ fn claims_once(db: Db) { ... }               // its own database in memory
 
 ## Speed
 
-One read by key takes 2.0 µs through Queria and 0.8 µs directly on the engine. The SQL text is written for
-every call, which takes 0.7 µs of that. It isn't cached. The same query always gives the same text, so
-the database reuses its plan. `cargo run --release -p queria-trixdb --example speed` measures it.
+One read by key with `.first(db)` takes 7.3 µs through Queria and 0.8 µs directly on the engine, without a
+`LIMIT`. About 5 µs of the difference is TrixDB planning a statement with `LIMIT ?` again on every run,
+which is to be fixed there. Writing the SQL text takes 0.7 µs. It isn't cached. The same query
+always gives the same text, so the database can reuse its plan.
+`cargo run --release -p queria-trixdb --example speed` measures it.
 
 On MySQL the network decides: a read by key took 0.50 ms through Queria, and 0.48 ms with
 `mysql_async` on one connection that had prepared it already.

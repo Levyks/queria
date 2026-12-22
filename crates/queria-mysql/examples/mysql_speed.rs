@@ -1,5 +1,5 @@
 //! What a call costs over a real connection, with and without this library:
-//! `QUERIA_MYSQL_URL=mysql://root@127.0.0.1/some_database cargo run --release --example speed`
+//! `QUERIA_MYSQL_URL=mysql://root@127.0.0.1/some_database cargo run --release --example mysql_speed`
 //!
 //! It makes and drops the table `queria_speed`.
 

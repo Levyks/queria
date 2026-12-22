@@ -401,9 +401,7 @@ impl Renderer {
         match body.limit {
             Some(limit) => {
                 self.sql.push_str(" LIMIT ");
-                // Not a parameter: a database can plan better for a limit it knows, and
-                // programs use few different ones.
-                let _ = write!(self.sql, "{}", limit.min(i64::MAX as u64));
+                self.param(number(limit), Kind::Int, false);
             }
             None if body.offset > 0 => self.sql.push_str(self.dialect.unlimited()),
             None => {}
