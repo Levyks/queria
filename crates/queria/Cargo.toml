@@ -1,0 +1,25 @@
+[package]
+name = "queria"
+description = "LINQ-style typed queries for Rust. Use it through a database adapter such as queria-trixdb."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+jiff = ["dep:jiff"]
+chrono = ["dep:chrono"]
+uuid = ["dep:uuid"]
+decimal = ["dep:rust_decimal"]
+
+[dependencies]
+queria-macros.workspace = true
+jiff = { version = "0.2", optional = true, default-features = false, features = ["std"] }
+chrono = { version = "0.4", optional = true, default-features = false }
+rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
+uuid = { version = "1", optional = true }
+
+[lints]
+workspace = true

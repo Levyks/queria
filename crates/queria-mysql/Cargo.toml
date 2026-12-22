@@ -1,0 +1,4 @@
+[package]
+name = "queria-mysql"
+version.workspace = true
+edition.workspace = true

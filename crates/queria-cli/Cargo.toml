@@ -1,0 +1,4 @@
+[package]
+name = "queria-cli"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,215 @@
+//! Running things. An operation is a small state machine that asks for statements, so
+//! that a blocking and an asynchronous adapter can both drive it.
+
+use crate::error::{Error, Result};
+use crate::render::{Backend, Renderer};
+use crate::select::{Cells, Decode};
+use crate::value::Value;
+
+/// One statement to send.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statement {
+    pub sql: String,
+    pub params: Vec<Value>,
+    /// More parameter lists to run the same statement with.
+    pub repeat: Vec<Vec<Value>>,
+}
+
+impl Statement {
+    pub fn new(sql: String, params: Vec<Value>) -> Self {
+        Statement { sql, params, repeat: Vec::new() }
+    }
+}
+
+/// What a statement did, besides returning rows.
+#[derive(Debug, Clone, Default)]
+pub struct Done {
+    /// Rows that were changed, inserted or deleted.
+    pub affected: u64,
+    /// Rows an update found, if the database counts them apart from `affected`.
+    pub matched: Option<u64>,
+    /// The key generated for an inserted row, when the database reports it separately.
+    pub generated: Option<Value>,
+}
+
+/// An operation, driven by an adapter in this order:
+///
+/// 1. `next` until it returns `None`.
+/// 2. After each statement, `names` and one `row` per row, stopping when it returns
+///    `false`, then `done`.
+/// 3. `finish`.
+///
+/// After an error the adapter passes it to `failed`, and undoes what an atomic operation
+/// did.
+pub trait Task: Send {
+    type Output: Send;
+
+    /// Whether it may send several statements, which must see one snapshot and succeed or
+    /// fail together.
+    fn atomic(&self) -> bool {
+        false
+    }
+
+    /// Whether `names` is needed.
+    fn wants_names(&self) -> bool {
+        false
+    }
+
+    fn next(&mut self) -> Result<Option<Statement>>;
+
+    fn names(&mut self, _names: &[String]) -> Result<()> {
+        Ok(())
+    }
+
+    fn row(&mut self, _cells: &mut Cells<'_>) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn done(&mut self, _done: Done) -> Result<()> {
+        Ok(())
+    }
+
+    /// Adds what the operation knows to an error from the database.
+    fn failed(&self, error: Error) -> Error {
+        error
+    }
+
+    fn finish(self) -> Result<Self::Output>;
+}
+
+/// A database or a transaction that can read.
+#[diagnostic::on_unimplemented(message = "`{Self}` can't run queries")]
+pub trait Reader<B: Backend>: Copy {
+    fn run<'a, K: Task + 'a>(self, task: K) -> B::Output<'a, K::Output>
+    where
+        Self: 'a;
+}
+
+/// A database or a transaction that can also write.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't write",
+    note = "use `db.write(|tx| ...)` for a transaction that writes"
+)]
+pub trait Writer<B: Backend>: Reader<B> {}
+
+/// How the rows of a query become its result.
+pub(crate) trait Collect<T>: Send {
+    type Output: Send;
+    /// Takes one row. Returns whether it wants more.
+    fn push(&mut self, row: T) -> Result<bool>;
+    fn finish(self) -> Result<Self::Output>;
+}
+
+impl<T: Send> Collect<T> for Vec<T> {
+    type Output = Vec<T>;
+    fn push(&mut self, row: T) -> Result<bool> {
+        Vec::push(self, row);
+        Ok(true)
+    }
+    fn finish(self) -> Result<Vec<T>> {
+        Ok(self)
+    }
+}
+
+pub(crate) struct First<T>(pub Option<T>);
+
+impl<T: Send> Collect<T> for First<T> {
+    type Output = Option<T>;
+    fn push(&mut self, row: T) -> Result<bool> {
+        self.0 = Some(row);
+        Ok(false)
+    }
+    fn finish(self) -> Result<Option<T>> {
+        Ok(self.0)
+    }
+}
+
+pub(crate) struct Optional<T>(pub Option<T>);
+
+impl<T: Send> Collect<T> for Optional<T> {
+    type Output = Option<T>;
+    fn push(&mut self, row: T) -> Result<bool> {
+        if self.0.is_some() {
+            return Err(Error::TooManyRows);
+        }
+        self.0 = Some(row);
+        Ok(true)
+    }
+    fn finish(self) -> Result<Option<T>> {
+        Ok(self.0)
+    }
+}
+
+pub(crate) struct ExactlyOne<T>(pub Optional<T>);
+
+impl<T: Send> Collect<T> for ExactlyOne<T> {
+    type Output = T;
+    fn push(&mut self, row: T) -> Result<bool> {
+        self.0.push(row)
+    }
+    fn finish(self) -> Result<T> {
+        self.0.0.ok_or(Error::NoRows)
+    }
+}
+
+pub(crate) struct Each<F>(pub F);
+
+impl<T, F: FnMut(T) -> Result<()> + Send> Collect<T> for Each<F> {
+    type Output = ();
+    fn push(&mut self, row: T) -> Result<bool> {
+        (self.0)(row).map(|()| true)
+    }
+    fn finish(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// One query whose rows are decoded and collected.
+pub(crate) struct Fetch<T, C> {
+    pub statement: Option<Result<Statement>>,
+    pub decoder: std::sync::Arc<dyn Decode<Out = T>>,
+    pub collect: C,
+}
+
+impl<T: 'static, C: Collect<T>> Task for Fetch<T, C> {
+    type Output = C::Output;
+    fn next(&mut self) -> Result<Option<Statement>> {
+        self.statement.take().transpose()
+    }
+    fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {
+        self.collect.push(self.decoder.decode(cells)?)
+    }
+    fn finish(self) -> Result<C::Output> {
+        self.collect.finish()
+    }
+}
+
+/// One statement that changes rows, and what to make of the number.
+pub(crate) struct Change<F> {
+    pub statement: Option<Result<Statement>>,
+    pub affected: u64,
+    pub atomic: bool,
+    pub finish: F,
+}
+
+impl<T: Send, F: FnOnce(u64) -> Result<T> + Send> Task for Change<F> {
+    type Output = T;
+    fn atomic(&self) -> bool {
+        self.atomic
+    }
+    fn next(&mut self) -> Result<Option<Statement>> {
+        self.statement.take().transpose()
+    }
+    fn done(&mut self, done: Done) -> Result<()> {
+        // An update that finds a row already as wanted has still found it.
+        self.affected += done.matched.unwrap_or(done.affected);
+        Ok(())
+    }
+    fn finish(self) -> Result<T> {
+        (self.finish)(self.affected)
+    }
+}
+
+pub(crate) fn renderer<B: Backend>() -> Renderer {
+    Renderer::new(B::DIALECT)
+}

@@ -1,0 +1,33 @@
+[package]
+name = "queria-trixdb"
+description = "LINQ-style typed queries on TrixDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["jiff", "uuid", "decimal", "file"]
+# Databases in a file. Without it, only in memory.
+file = ["trixdb/redb"]
+jiff = ["queria/jiff"]
+chrono = ["queria/chrono"]
+uuid = ["queria/uuid"]
+decimal = ["queria/decimal"]
+
+
+[dependencies]
+queria.workspace = true
+queria-mysql-dialect.workspace = true
+trixdb = { path = "../../.deps/trixdb/crates/trixdb", default-features = false }
+trixdb-sql = { path = "../../.deps/trixdb/crates/trixdb-sql", default-features = false }
+
+[dev-dependencies]
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+trybuild = "1"
+uuid = "1"
+
+[lints]
+workspace = true
