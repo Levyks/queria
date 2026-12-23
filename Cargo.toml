@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -11,13 +11,13 @@ readme = "README.md"
 repository = "https://github.com/Levyks/queria"
 
 [workspace.dependencies]
-queria = { version = "0.1.0", path = "crates/queria" }
-queria-macros = { version = "0.1.0", path = "crates/queria-macros" }
-queria-mysql = { version = "0.1.0", path = "crates/queria-mysql" }
-queria-mysql-dialect = { version = "0.1.0", path = "crates/queria-mysql-dialect" }
-queria-trixdb = { version = "0.1.0", path = "crates/queria-trixdb" }
-trixdb = { version = "0.2.0", default-features = false }
-trixdb-sql = { version = "0.2.0", default-features = false }
+queria = { version = "0.1.1", path = "crates/queria" }
+queria-macros = { version = "0.1.1", path = "crates/queria-macros" }
+queria-mysql = { version = "0.1.1", path = "crates/queria-mysql" }
+queria-mysql-dialect = { version = "0.1.1", path = "crates/queria-mysql-dialect" }
+queria-trixdb = { version = "0.1.1", path = "crates/queria-trixdb" }
+trixdb = { version = "0.2.1", default-features = false }
+trixdb-sql = { version = "0.2.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
