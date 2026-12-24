@@ -56,7 +56,7 @@ impl Db {
 
 /// Whether a file asks not to run in a transaction.
 fn alone(sql: &str) -> bool {
-    sql.trim_start_matches('\u{feff}').lines().next().is_some_and(|line| {
+    sql.lines().next().is_some_and(|line| {
         line.trim().strip_prefix("--").is_some_and(|text| text.trim() == "no-transaction")
     })
 }
@@ -71,7 +71,8 @@ impl Connection {
         }
         // With the schema, because a file may change the search path.
         let found = "SELECT quote_ident(current_schema()) || '.queria_migrations' AS name,
-                            to_regclass('queria_migrations') IS NOT NULL AS found";
+                            to_regclass(quote_ident(current_schema()) || '.queria_migrations')
+                                IS NOT NULL AS found";
         let row = self.query(found).await?.remove(0);
         let (table, found): (Option<String>, bool) = (row.get(0), row.get(1));
         let table = table.ok_or_else(|| {
@@ -114,15 +115,21 @@ impl Connection {
                 )
             };
             let failed = |e| Error::Migration(explain(migration, e));
-            if alone(migration.sql) {
+            // Some editors start a file with this mark, which isn't SQL.
+            let text = migration.sql.trim_start_matches('\u{feff}');
+            if alone(text) {
                 self.command(&row(false)).await.map_err(error)?;
-                self.command(migration.sql).await.map_err(failed)?;
+                self.command(text).await.map_err(failed)?;
                 let done = format!("UPDATE {table} SET finished = TRUE WHERE version = {version}");
                 self.command(&done).await.map_err(error)?;
             } else {
                 self.command("BEGIN").await.map_err(error)?;
-                self.command(migration.sql).await.map_err(failed)?;
-                self.command(&format!("{};COMMIT", row(true))).await.map_err(error)?;
+                self.command(text).await.map_err(failed)?;
+                // Constraints that wait for the end are checked here.
+                let end = self.command(&format!("{};COMMIT", row(true))).await;
+                end.map_err(|e| {
+                    Error::Migration(format!("`{}`, at its end: {}", migration.file(), error(e)))
+                })?;
             }
             self.reset_settings().await.map_err(error)?;
         }

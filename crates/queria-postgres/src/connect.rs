@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 
 use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
 use lru::LruCache;
+use percent_encoding::percent_decode_str;
 use queria::{Error, Result};
 use tokio_postgres::config::Host;
 use tokio_postgres::{Client, Config, Connection, Statement};
@@ -61,7 +62,13 @@ fn split_url(url: &str) -> Result<(String, Extra)> {
                     Error::Unsupported(format!("`pool_max={value}` needs a number above zero"))
                 })?);
             }
-            Some(("sslrootcert", value)) => extra.root_certificate = Some(value.to_owned()),
+            Some(("sslrootcert", value)) => {
+                let path = percent_decode_str(value).decode_utf8();
+                let path = path.map_err(|_| {
+                    Error::Unsupported(format!("`sslrootcert={value}` isn't UTF-8 text"))
+                })?;
+                extra.root_certificate = Some(path.into_owned());
+            }
             // Certificates are always checked in full.
             Some(("sslmode", "verify-ca" | "verify-full")) => {
                 kept.push("sslmode=require".to_owned());
@@ -305,9 +312,12 @@ mod tests {
         let plain = "postgres://me:pw@host/db";
         assert_eq!(split(plain), (plain.to_owned(), Extra::default()));
         let (url, extra) =
-            split(&format!("{plain}?pool_max=5&sslmode=verify-full&sslrootcert=/a.pem"));
+            split(&format!("{plain}?pool_max=5&sslmode=verify-full&sslrootcert=/a%20b.pem"));
         assert_eq!(url, format!("{plain}?sslmode=require"));
-        assert_eq!(extra, Extra { pool_max: Some(5), root_certificate: Some("/a.pem".to_owned()) });
+        assert_eq!(
+            extra,
+            Extra { pool_max: Some(5), root_certificate: Some("/a b.pem".to_owned()) }
+        );
         assert_eq!(split(&format!("{plain}?pool_max=1")).0, plain);
         assert!(split_url(&format!("{plain}?pool_max=0")).is_err());
         assert_eq!(split("host=/run user=me").0, "host=/run user=me");

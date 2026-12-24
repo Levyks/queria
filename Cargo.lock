@@ -1402,6 +1402,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "lru",
+ "percent-encoding",
  "queria",
  "rust_decimal",
  "rustls",

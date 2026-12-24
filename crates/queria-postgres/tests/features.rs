@@ -426,6 +426,29 @@ async fn migrations() {
 }
 
 #[tokio::test]
+async fn migrations_in_unusual_places() {
+    let server = Server::new("places").await;
+    let one = Migration { name: "V1__a.sql", sql: "\u{feff}CREATE TABLE a (id int);" };
+    assert_eq!(server.db.migrate(&[one]).await.unwrap(), 1);
+    // Another schema has a history of its own, though it finds the first one too.
+    sql("CREATE SCHEMA other").execute(&server.db).await.unwrap();
+    let url = format!("{}?options=-c%20search_path=other,public", server.url);
+    let other = Db::connect(&url).unwrap();
+    let late = Migration {
+        name: "V2__late.sql",
+        sql:
+            "CREATE TABLE b (id int PRIMARY KEY, up int REFERENCES b DEFERRABLE INITIALLY DEFERRED);
+              INSERT INTO b VALUES (1, 2);",
+    };
+    let error = other.migrate(&[one, late]).await.unwrap_err().to_string();
+    assert!(error.contains("`V2__late.sql`, at its end: insert or update"), "{error}");
+    let tables: Vec<_> = other.schema().await.unwrap().tables.into_keys().collect();
+    assert_eq!(tables, ["a", "public.a", "public.queria_migrations", "queria_migrations"]);
+    other.close().await.unwrap();
+    server.end().await;
+}
+
+#[tokio::test]
 async fn check_reports_every_difference() {
     #[table("samples", cols = Wrong)]
     #[allow(dead_code)]
