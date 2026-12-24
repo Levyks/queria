@@ -90,13 +90,18 @@ pub fn sql_fn(input: TokenStream) -> TokenStream {
 /// The text is the variant's name. Change all of them with
 /// `#[sql(rename_all = "snake_case")]`, or `"SCREAMING_SNAKE_CASE"`, `"kebab-case"`,
 /// `"lowercase"`, `"UPPERCASE"`, `"camelCase"`; and one with `#[sql("text")]`.
+///
+/// For an enum of the database, as Postgres has, name it: `#[sql(type = "change_state")]`.
 #[proc_macro_derive(SqlEnum, attributes(sql))]
 pub fn sql_enum(input: TokenStream) -> TokenStream {
     output(derive::sql_enum(input.into()))
 }
 
 /// Stores a wrapper such as `struct MeterId(String)` like the type inside it.
-#[proc_macro_derive(SqlType)]
+///
+/// `#[sql(type = "citext")]` says which type of the database it is for, where that isn't the
+/// usual one for the type inside.
+#[proc_macro_derive(SqlType, attributes(sql))]
 pub fn sql_type(input: TokenStream) -> TokenStream {
     output(derive::sql_type(input.into()))
 }
@@ -107,10 +112,14 @@ pub fn from_row(input: TokenStream) -> TokenStream {
     output(derive::from_row(input.into()))
 }
 
-/// Gives a test its own database in memory: `#[test] fn works(db: Db) { ... }`.
+/// Gives a test its own database: `#[test] fn works(db: Db) { ... }`. With
+/// `#[test(crate::MIGRATIONS)]`, the migrations have been applied.
 ///
-/// With `#[test(crate::MIGRATIONS)]`, the migrations have been applied. That happens once,
-/// and every test gets a copy.
+/// On TrixDB it is in memory. The migrations run once, and every test gets a copy.
+///
+/// On Postgres the test is an `async fn`. The database is a new one on the server of the
+/// variable `QUERIA_POSTGRES_URL`, whose user must be allowed to create databases, and it is
+/// dropped afterwards. MySQL doesn't have this.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, input: TokenStream) -> TokenStream {
     output(test::expand(args.into(), input.into()))

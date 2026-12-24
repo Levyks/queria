@@ -20,17 +20,23 @@ pub fn sql_enum(input: TokenStream) -> Result<TokenStream> {
     let Data::Enum(data) = &input.data else {
         return Err(Error::new(input.ident.span(), "`SqlEnum` is for enums"));
     };
-    let mut rename = None;
+    let (mut rename, mut stored) = (None, None);
     for attribute in input.attrs.iter().filter(|a| a.path().is_ident("sql")) {
         attribute.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("rename_all") {
-                return Err(meta.error("expected `rename_all`"));
+            if meta.path.is_ident("type") {
+                stored = Some(meta.value()?.parse::<LitStr>()?);
+            } else if meta.path.is_ident("rename_all") {
+                rename = Some(Style::parse(&meta.value()?.parse()?)?);
+            } else {
+                return Err(meta.error("expected `rename_all` or `type`"));
             }
-            let style: LitStr = meta.value()?.parse()?;
-            rename = Some(Style::parse(&style)?);
             Ok(())
         })?;
     }
+    let kind = match stored {
+        Some(name) => quote!(#rt::Kind::Named(#name)),
+        None => quote!(#rt::Kind::Text),
+    };
     let (mut variants, mut texts) = (Vec::new(), Vec::<String>::new());
     for variant in &data.variants {
         if !matches!(variant.fields, Fields::Unit) {
@@ -52,9 +58,10 @@ pub fn sql_enum(input: TokenStream) -> Result<TokenStream> {
     let (name, associated) = (&input.ident, associated(&rt));
     let expected = format!("one of {}", texts.join(", "));
     Ok(quote! {
+        impl #rt::Element for #name {}
         impl #rt::SqlType for #name {
             #associated
-            const KIND: #rt::Kind = #rt::Kind::Text;
+            const KIND: #rt::Kind = #kind;
             fn to_value(&self) -> #rt::Value {
                 #rt::Value::Text(::std::string::String::from(match self {
                     #(Self::#variants => #texts,)*
@@ -137,14 +144,29 @@ pub fn sql_type(input: TokenStream) -> Result<TokenStream> {
         }
     };
     let (name, ty, associated) = (&input.ident, &inner.ty, associated(&rt));
+    let mut stored = None;
+    for attribute in input.attrs.iter().filter(|a| a.path().is_ident("sql")) {
+        attribute.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("type") {
+                return Err(meta.error("expected `type`"));
+            }
+            stored = Some(meta.value()?.parse::<LitStr>()?);
+            Ok(())
+        })?;
+    }
+    let kind = match stored {
+        Some(name) => quote!(#rt::Kind::Named(#name)),
+        None => quote!(<#ty as #rt::SqlType>::KIND),
+    };
     let member = match &inner.ident {
         Some(field) => quote!(#field),
         None => quote!(0),
     };
     Ok(quote! {
+        impl #rt::Element for #name {}
         impl #rt::SqlType for #name {
             #associated
-            const KIND: #rt::Kind = <#ty as #rt::SqlType>::KIND;
+            const KIND: #rt::Kind = #kind;
             fn to_value(&self) -> #rt::Value {
                 #rt::SqlType::to_value(&self.#member)
             }

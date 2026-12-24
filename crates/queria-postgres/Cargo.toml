@@ -1,0 +1,47 @@
+[package]
+name = "queria-postgres"
+description = "LINQ-style typed queries on Postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords = ["query", "sql", "linq", "postgres", "async"]
+categories = ["database"]
+include = ["src/**", "LICENSE"]
+
+[features]
+default = ["jiff", "uuid", "decimal", "json", "tls"]
+jiff = ["queria/jiff"]
+chrono = ["queria/chrono"]
+uuid = ["queria/uuid"]
+decimal = ["queria/decimal"]
+# `Json<T>` and `serde_json::Value` for columns of JSON.
+json = ["queria/json", "dep:serde_json"]
+# Encrypted connections. The server's certificate is always checked.
+tls = ["dep:rustls", "dep:tokio-postgres-rustls", "dep:webpki-roots"]
+
+[dependencies]
+queria = { workspace = true, features = ["async"] }
+bytes = "1"
+deadpool = { version = "0.13", default-features = false, features = ["managed"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+lru = { version = "0.18", default-features = false }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14", optional = true, default-features = false }
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
+jiff = { version = "1", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+uuid = "1"
+
+[lints]
+workspace = true

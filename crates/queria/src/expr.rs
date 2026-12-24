@@ -8,7 +8,7 @@ use crate::function::Function;
 use crate::node::{self, Node, Sort, Source, Tree};
 use crate::query::Selected;
 use crate::render::Backend;
-use crate::value::{Number, SqlType};
+use crate::value::{Kind, Number, SqlType};
 
 /// A column of a table in a query. It holds a name, not data.
 pub struct Col<T, B> {
@@ -84,8 +84,9 @@ impl<T, B> Expr<T, B> {
         self.tree.clone()
     }
 
-    pub(crate) fn call(function: Function, args: Vec<Tree>) -> Self {
-        Expr::of(Node::Function(function, args))
+    /// `kind` is the one of the first argument.
+    pub(crate) fn call(function: Function, kind: Kind, args: Vec<Tree>) -> Self {
+        Expr::of(Node::Function(function, kind, args))
     }
 }
 
@@ -275,7 +276,8 @@ macro_rules! both {
         impl<T: SqlType, B> $kind<T, B> {
             /// Different, where NULL differs from every value but not from NULL.
             pub fn is_distinct_from<R: IntoExpr<Option<T::Base>, B>>(&self, other: R) -> Cond<B> {
-                Expr::call(Function::IsDistinctFrom, vec![self.tree(), other.into_tree()])
+                let args = vec![self.tree(), other.into_tree()];
+                Expr::call(Function::IsDistinctFrom, T::KIND, args)
             }
 
             /// Between two values, both included.
@@ -305,7 +307,8 @@ macro_rules! both {
 
             /// This value, or another where it is NULL.
             pub fn coalesce<R: Fallback<T::Base, B>>(&self, other: R) -> Expr<R::Out, B> {
-                Expr::call(Function::Coalesce, vec![self.tree(), other.into_fallback()])
+                let args = vec![self.tree(), other.into_fallback()];
+                Expr::call(Function::Coalesce, T::KIND, args)
             }
 
             /// The same value, with a type that allows NULL.

@@ -1,5 +1,6 @@
-use queria::{Reader as _, Result, TableInfo};
-use queria_mysql_dialect::{Migrate, Migration, ReadSchema, Schema, split_statements};
+use queria::schema::Schema;
+use queria::{Migration, Reader as _, Result, TableInfo};
+use queria_mysql_dialect::{Migrate, ReadSchema, split_statements};
 
 use crate::Db;
 

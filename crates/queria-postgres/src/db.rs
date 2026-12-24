@@ -1,0 +1,494 @@
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
+
+use deadpool::managed::{Object, PoolError};
+use futures_util::StreamExt as _;
+use futures_util::future::{join, maybe_done};
+use queria::transaction::{self, Begin, BoxFuture};
+use queria::{Cells, Done, Error, Reader, Result, Statement, Task, Value, Writer};
+use tokio_postgres::{Config, Row, RowStream, SimpleQueryMessage};
+
+use crate::Postgres;
+use crate::connect::{self, Manager, Pool, Server, Statements};
+use crate::convert::{Cell, Param, commit_error, error, is_stale};
+
+/// A pool of connections to a Postgres server. Cloning it is cheap, and every clone is the
+/// same pool.
+///
+/// It opens up to 20 connections when needed, and then calls wait for one. To change that:
+/// `postgres://user@host/database?pool_max=50`. Connections keep their prepared statements
+/// between calls. After a statement that could change how a connection behaves, such as
+/// `SET`, it is reset before anyone else gets it.
+///
+/// Used directly, each call is its own transaction. Use [`Db::write`] or [`Db::read`] to
+/// make several calls one.
+#[derive(Clone)]
+pub struct Db {
+    pool: Pool,
+    serializable: bool,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").field("serializable", &self.serializable).finish_non_exhaustive()
+    }
+}
+
+impl Db {
+    /// A pool for a URL such as `postgres://user:password@host:5432/database`. It connects
+    /// when first used.
+    ///
+    /// It takes the options that `tokio_postgres::Config` documents, and:
+    ///
+    /// - `pool_max`: how many connections it opens at most.
+    /// - `sslmode`: `prefer` unless given. `require` never connects without encryption, and
+    ///   `disable` always does. When encrypted, the server's certificate is checked.
+    /// - `sslrootcert`: a PEM file with the authorities to trust instead of the public ones.
+    ///
+    /// Connections use UTC, unless the URL has `options=-c%20timezone=...`.
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Db { pool: connect::pool(url)?, serializable: false })
+    }
+
+    /// Another database of the same server.
+    pub(crate) fn sibling(url: &str, database: &str) -> Result<Self> {
+        Ok(Db { pool: connect::sibling(url, database)?, serializable: false })
+    }
+
+    /// A pool of at most `connections`, for a configuration made in code.
+    pub fn with_config(config: Config, connections: usize) -> Result<Self> {
+        Ok(Db { pool: connect::pool_with(config, connections)?, serializable: false })
+    }
+
+    /// The same database, with stricter transactions: each one in [`Db::write`] behaves as
+    /// if it ran alone.
+    ///
+    /// By default a transaction that reads a value and writes it back can overwrite a
+    /// change made in between, unless it read with `for_update()`. Here it is noticed, and
+    /// the transaction runs again.
+    pub fn serializable(mut self) -> Self {
+        self.serializable = true;
+        self
+    }
+
+    /// A connection of the driver, for what this library doesn't cover, such as `COPY`.
+    /// Afterwards it is reset.
+    pub async fn client(&self) -> Result<Client> {
+        let mut connection = transaction::Pool::connection(self).await?;
+        connection.altered = true;
+        Ok(Client(connection))
+    }
+
+    /// Closes every connection once it isn't used any more. Later calls fail.
+    pub async fn close(self) -> Result<()> {
+        self.pool.close();
+        Ok(())
+    }
+
+    /// Runs a transaction: `db.write(async |tx| { ... }).await`. It is saved if the closure
+    /// returns `Ok`, and undone if it returns `Err`, panics or is cancelled.
+    ///
+    /// The closure runs again when another transaction got in the way, so it must not do
+    /// anything outside the database. Give that to [`WriteTx::after_commit`]. To leave
+    /// with an error of your own, use [`Error::other`] or [`Db::try_write`].
+    ///
+    /// In Postgres, a statement that fails ends its transaction, even if the closure carries
+    /// on. Run a part that may fail inside [`WriteTx::nested`].
+    pub async fn write<T, F>(&self, f: impl Fn(WriteTx) -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.try_write(f).await
+    }
+
+    /// [`Db::write`] with any error type. The compiler often can't work out which one, so
+    /// say it at the end of the closure: `Ok::<_, MyError>(())`.
+    pub async fn try_write<T, E, F>(&self, f: impl Fn(WriteTx) -> F) -> Result<T, E>
+    where
+        E: From<Error>,
+        F: Future<Output = Result<T, E>>,
+    {
+        transaction::write(self, self.kind(), f).await
+    }
+
+    /// Starts a transaction to end with [`WriteTx::commit`]. Dropping it undoes it.
+    ///
+    /// Prefer [`Db::write`], which also tries again after a conflict.
+    pub async fn begin(&self) -> Result<WriteTx> {
+        transaction::begin(self, self.kind()).await
+    }
+
+    fn kind(&self) -> Begin {
+        if self.serializable { Begin::Serializable } else { Begin::Write }
+    }
+
+    /// Runs several reads that see the same moment, whatever others write meanwhile:
+    /// `db.read(async |tx| { ... }).await`.
+    pub async fn read<T, F>(&self, f: impl FnOnce(ReadTx) -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        self.try_read(f).await
+    }
+
+    /// [`Db::read`] with any error type.
+    pub async fn try_read<T, E, F>(&self, f: impl FnOnce(ReadTx) -> F) -> Result<T, E>
+    where
+        E: From<Error>,
+        F: Future<Output = Result<T, E>>,
+    {
+        transaction::read(self, f).await
+    }
+}
+
+/// A transaction that can only read. See [`Db::read`].
+pub type ReadTx = transaction::ReadTx<Connection>;
+
+/// A transaction. See [`Db::write`].
+///
+/// Calls made at the same time, as with `join!`, wait for each other: a transaction is on
+/// one connection.
+pub type WriteTx = transaction::WriteTx<Connection>;
+
+/// The driver's own client, from [`Db::client`].
+pub struct Client(Connection);
+
+impl std::ops::Deref for Client {
+    type Target = tokio_postgres::Client;
+    fn deref(&self) -> &tokio_postgres::Client {
+        &self.0.server().client
+    }
+}
+
+impl transaction::Pool for Db {
+    type Connection = Connection;
+
+    async fn connection(&self) -> Result<Connection> {
+        let server = self.pool.get().await.map_err(|e| match e {
+            PoolError::Backend(e) => error(e),
+            PoolError::Closed => Error::Unsupported("this `Db` was closed".to_owned()),
+            other => Error::other(other),
+        })?;
+        Ok(Connection {
+            server: Some(server),
+            waiting: String::new(),
+            open: false,
+            busy: false,
+            altered: false,
+        })
+    }
+}
+
+/// A connection taken from the pool. Dropping it gives it back, after undoing whatever
+/// wasn't finished.
+pub struct Connection {
+    /// `None` only while dropping it.
+    server: Option<Object<Manager>>,
+    /// Commands that go to the server together with the next statement, which saves waiting
+    /// for each: `BEGIN`, and the ones about savepoints.
+    waiting: String,
+    /// The server is in a transaction.
+    open: bool,
+    /// The server hasn't answered everything.
+    busy: bool,
+    /// Some statement may have changed how later ones behave.
+    altered: bool,
+}
+
+impl Connection {
+    fn server(&self) -> &Server {
+        self.server.as_ref().expect("it is there until dropped")
+    }
+
+    /// Runs commands that return nothing.
+    pub(crate) async fn command(&mut self, sql: &str) -> Result<(), tokio_postgres::Error> {
+        self.busy = true;
+        let result = self.server().client.batch_execute(sql).await;
+        self.busy = false;
+        result
+    }
+
+    pub(crate) async fn query(&mut self, sql: &str) -> Result<Vec<Row>> {
+        self.busy = true;
+        let result = self.server().client.query(sql, &[]).await;
+        self.busy = false;
+        result.map_err(error)
+    }
+
+    /// Undoes every `SET`.
+    pub(crate) async fn reset_settings(&mut self) -> Result<(), tokio_postgres::Error> {
+        self.command("RESET ALL").await?;
+        let server = self.server.as_ref().expect("it is there until dropped");
+        match Object::pool(server) {
+            Some(pool) => pool.manager().setup(&server.client).await,
+            None => Ok(()),
+        }
+    }
+
+    fn wait(&mut self, command: &str) {
+        if !self.waiting.is_empty() {
+            self.waiting.push(';');
+        }
+        self.waiting.push_str(command);
+    }
+
+    pub(crate) fn altered(&mut self) {
+        self.altered = true;
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let Some(server) = self.server.take() else { return };
+        if self.busy {
+            connect::stop(server);
+        } else if self.open || self.altered {
+            connect::clean_later(server, self.altered);
+        }
+    }
+}
+
+impl transaction::Connection for Connection {
+    const FAILURE_SPOILS: bool = true;
+
+    async fn begin(&mut self, begin: Begin) -> Result<()> {
+        self.wait(match begin {
+            Begin::Read => "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            Begin::Write => "BEGIN",
+            Begin::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        });
+        Ok(())
+    }
+
+    async fn savepoint(&mut self, command: &str) -> Result<()> {
+        self.wait(command);
+        Ok(())
+    }
+
+    async fn run<K: Task>(&mut self, mut task: K) -> Result<K::Output> {
+        while let Some(statement) = task.next()? {
+            let done = self.statement(statement, &mut task).await?;
+            task.done(done)?;
+        }
+        task.finish()
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        if self.open {
+            self.wait("COMMIT");
+            let commands = std::mem::take(&mut self.waiting);
+            self.command(&commands).await.map_err(commit_error)?;
+            self.open = false;
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        if self.open && !self.busy {
+            self.command("ROLLBACK").await.map_err(error)?;
+            self.open = false;
+        }
+        Ok(())
+    }
+
+    /// Nobody waits for the server to end it. Dropping it takes care of that.
+    async fn end_read(self) {}
+
+    fn release(self) {}
+}
+
+/// What went wrong with a statement.
+enum Failure {
+    /// The server refused it.
+    Server(tokio_postgres::Error),
+    /// Its result didn't fit. `finished` says whether all of it has arrived.
+    Result { error: Error, finished: bool },
+}
+
+impl From<tokio_postgres::Error> for Failure {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Failure::Server(e)
+    }
+}
+
+/// What a statement did, and whether all of its result has arrived.
+type Outcome = Result<(Done, bool), Failure>;
+
+impl Connection {
+    async fn statement(&mut self, statement: Statement, task: &mut impl Task) -> Result<Done> {
+        let about_rows = statement.is_about_rows();
+        self.altered |= !about_rows;
+        // The simple protocol accepts several statements, but its results are only text.
+        let as_text = !about_rows && statement.params.is_empty() && !task.wants_names();
+        // Then nothing is lost by starting over.
+        let mut first = !self.open;
+        loop {
+            self.busy = true;
+            let commands = std::mem::take(&mut self.waiting);
+            let server = self.server.as_mut().expect("it is there until dropped");
+            let Server { client, statements } = &mut **server;
+            let run = async {
+                if as_text {
+                    script(client, &statement.sql).await
+                } else {
+                    rows(client, statements, &statement, task).await
+                }
+            };
+            let outcome = if commands.is_empty() {
+                run.await
+            } else {
+                self.open = true;
+                // Both are sent at once, in this order.
+                let (before, outcome) = join(client.batch_execute(&commands), run).await;
+                before.map_err(Failure::from).and(outcome)
+            };
+            let e = match outcome {
+                Ok((done, finished)) => {
+                    self.busy = !finished;
+                    return Ok(done);
+                }
+                Err(Failure::Result { error, finished }) => {
+                    self.busy = !finished;
+                    return Err(error);
+                }
+                Err(Failure::Server(e)) => e,
+            };
+            self.busy = false;
+            if !is_stale(&e) {
+                return Err(task.failed(error(e)));
+            }
+            server.statements.forget(&statement.sql);
+            if !first {
+                // This transaction is lost, but the next one will work.
+                return Err(Error::lost_conflict());
+            }
+            first = false;
+            if self.open {
+                self.command("ROLLBACK").await.map_err(error)?;
+                self.open = false;
+                self.waiting = commands;
+            }
+        }
+    }
+}
+
+/// Runs SQL that may have several statements.
+async fn script(client: &tokio_postgres::Client, sql: &str) -> Outcome {
+    let mut done = Done::default();
+    for message in client.simple_query(sql).await? {
+        if let SimpleQueryMessage::CommandComplete(affected) = message {
+            done.affected = affected;
+        }
+    }
+    Ok((done, true))
+}
+
+/// Runs a prepared statement once for each list of parameters.
+async fn rows(
+    client: &tokio_postgres::Client,
+    statements: &mut Statements,
+    statement: &Statement,
+    task: &mut impl Task,
+) -> Outcome {
+    /// How many are on their way at once, which limits the memory they need.
+    const SENT: usize = 1024;
+    let Statement { sql, params, repeat } = statement;
+    let prepared = statements.get(client, sql).await?;
+    if task.wants_names() {
+        let names: Vec<_> = prepared.columns().iter().map(|c| c.name().to_owned()).collect();
+        let named = task.names(&names);
+        named.map_err(|error| Failure::Result { error, finished: true })?;
+    }
+    let send = async |params: &[Value]| {
+        client.query_raw(&prepared, params.iter().map(Param).collect::<Vec<_>>()).await
+    };
+    if repeat.is_empty() {
+        return read(send(params).await?, task).await;
+    }
+    let mut done = Done::default();
+    let all: Vec<&[Value]> = std::iter::once(params).chain(repeat).map(Vec::as_slice).collect();
+    for some in all.chunks(SENT) {
+        let mut sent = Vec::with_capacity(some.len());
+        for params in some {
+            let mut running = Box::pin(maybe_done(send(params)));
+            // The first poll sends it, so they arrive in this order.
+            poll_fn(|cx| Poll::Ready(_ = running.as_mut().poll(cx))).await;
+            sent.push(running);
+        }
+        for mut running in sent {
+            running.as_mut().await;
+            let stream = running.as_mut().take_output().expect("it has finished");
+            let (one, _) = read(stream?, task).await?;
+            done.affected += one.affected;
+        }
+    }
+    Ok((done, true))
+}
+
+async fn read(stream: RowStream, task: &mut impl Task) -> Outcome {
+    let mut stream = pin!(stream);
+    while let Some(row) = stream.next().await {
+        let stopped = match give(&row?, task) {
+            Ok(true) => continue,
+            Ok(false) => Ok(Done::default()),
+            Err(error) => Err(error),
+        };
+        // Usually this was the last row, and then the connection is ready for others.
+        let finished = stream.next().await.is_none();
+        return match stopped {
+            Ok(done) => Ok((done, finished)),
+            Err(error) => Err(Failure::Result { error, finished }),
+        };
+    }
+    let affected = stream.rows_affected().unwrap_or_default();
+    Ok((Done { affected, ..Done::default() }, true))
+}
+
+/// Hands a row to the task, reading each cell when it is asked for.
+fn give(row: &Row, task: &mut impl Task) -> Result<bool> {
+    let mut problem = None;
+    let mut values = (0..row.len()).map(|i| match row.try_get(i) {
+        Ok(Cell(value)) => value,
+        Err(e) => {
+            let message = std::error::Error::source(&e).map_or(e.to_string(), |s| s.to_string());
+            let column = row.columns()[i].name().to_owned();
+            problem.get_or_insert(Error::Decode { column, message });
+            Value::Null
+        }
+    });
+    let result = task.row(&mut Cells::new(&mut values));
+    match problem {
+        Some(problem) => Err(problem),
+        None => result,
+    }
+}
+
+impl Reader<Postgres> for &Db {
+    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    where
+        Self: 'a,
+    {
+        Box::pin(transaction::run(self, task))
+    }
+}
+impl Writer<Postgres> for &Db {}
+
+impl Reader<Postgres> for &ReadTx {
+    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.run_task(task))
+    }
+}
+
+impl Reader<Postgres> for &WriteTx {
+    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.run_task(task))
+    }
+}
+impl Writer<Postgres> for &WriteTx {}

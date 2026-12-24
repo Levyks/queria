@@ -1,0 +1,5 @@
+not-null = ["active_meters.id"]
+[types]
+"meters.id" = "crate::MeterId"
+"meters.settings" = "Json<crate::Settings>"
+"mood" = "crate::Mood"

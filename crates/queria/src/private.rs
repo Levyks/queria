@@ -2,6 +2,7 @@
 
 pub use crate::error::Result;
 pub use crate::expr::{Assign, Col, Cond, Expr, IntoCond, IntoExpr, Operand};
+pub use crate::function::pattern;
 pub use crate::group::SumOf;
 pub use crate::link::Many;
 pub use crate::node::{Link, Node, Source, Tree};
@@ -9,7 +10,7 @@ pub use crate::query::Query;
 pub use crate::raw::{FromRow, RawRow};
 pub use crate::select::{Cells, Decode, Select, With, mapped};
 pub use crate::table::{Cols, ColumnInfo, Row, Table, TableInfo};
-pub use crate::value::{Kind, Mismatch, Number, SqlType, Value};
+pub use crate::value::{Element, Kind, Mismatch, Number, SqlType, Value};
 pub use crate::write::{Insert, Upsert};
 
 /// What `==` and the other operators mean for ordinary values inside `#[queries]`.
@@ -135,6 +136,11 @@ pub const fn single_key(table: &'static TableInfo) -> &'static str {
 /// Builds the expression `sql_fn!` describes.
 pub fn template<T, B>(text: &'static str, args: Vec<Tree>) -> Expr<T, B> {
     Expr::of(Node::Template(text, args))
+}
+
+/// Builds a condition or a value from an operator that one database has.
+pub fn operator<T, B>(a: Tree, operator: &'static str, b: Tree) -> Expr<T, B> {
+    Expr::of(Node::Compare(operator, a, b))
 }
 
 /// The name of the first column an insert must set and doesn't, or `None`.

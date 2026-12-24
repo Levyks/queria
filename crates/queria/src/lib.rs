@@ -13,13 +13,17 @@ mod expr;
 pub mod function;
 mod group;
 mod link;
+pub mod migrate;
 mod node;
 mod query;
 mod raw;
 mod render;
+pub mod schema;
 mod select;
 mod table;
 mod task;
+#[cfg(feature = "async")]
+pub mod transaction;
 mod value;
 mod write;
 
@@ -33,14 +37,19 @@ pub use expr::{
 };
 pub use group::{Group, GroupKey, SumOf, Totals};
 pub use link::{Children, Many, ManySelected, WithMany};
-pub use query::{JoinWith, Locked, Query, Selected};
+pub use migrate::Migration;
+pub use query::{Changed, JoinWith, Locked, Query, Selected};
 pub use raw::{Bind, FromRow, RawRow, Sql, sql};
-pub use render::{Backend, Conflict, Dialect, NullOrder, quote};
+pub use render::{
+    Backend, Conflict, ConflictTarget, Dialect, LimitedWrites, NullOrder, Returning, quote,
+};
 pub use select::{Cells, Decode, Select};
 pub use table::{Cols, ColumnInfo, Row, Table, TableInfo};
-pub use task::{Done, Reader, Statement, Task, Writer};
-pub use value::{Kind, Mismatch, Number, SqlType, Temporal, Value};
-pub use write::{Insert, Upsert};
+pub use task::{Atomic, Done, Reader, Statement, Task, Writer};
+#[cfg(feature = "json")]
+pub use value::Json;
+pub use value::{Element, Kind, Mismatch, Number, SqlType, Temporal, Value};
+pub use write::{Columns, Insert, InsertReturning, Upsert};
 
 pub use queria_macros::{
     FromRow, SqlEnum, SqlType, insert, queries, row, sql_fn, table, test, upsert,

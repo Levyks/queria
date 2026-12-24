@@ -17,12 +17,19 @@ jiff = ["dep:jiff"]
 chrono = ["dep:chrono"]
 uuid = ["dep:uuid"]
 decimal = ["dep:rust_decimal"]
+# Columns of JSON.
+json = ["dep:serde", "dep:serde_json"]
+# What asynchronous adapters share.
+async = ["dep:tokio"]
 
 [dependencies]
 queria-macros.workspace = true
 jiff = { version = "1", optional = true, default-features = false, features = ["std"] }
 chrono = { version = "0.4", optional = true, default-features = false }
 rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["sync", "time"] }
 uuid = { version = "1", optional = true }
 
 [lints]

@@ -1,48 +1,16 @@
-//! SQL files that bring a database to the current schema.
+//! Running migrations.
 
 use std::collections::VecDeque;
 
-use queria::{Cells, Error, Result, Statement, Task, Value};
-
-/// One SQL file, applied once to each database.
-#[derive(Clone, Copy, Debug)]
-pub struct Migration<'a> {
-    /// The file name, `V<number>__<description>.sql`. The number gives the order.
-    pub name: &'a str,
-    pub sql: &'a str,
-}
-
-impl Migration<'_> {
-    fn file(&self) -> &str {
-        self.name.rsplit(['/', '\\']).next().unwrap_or(self.name)
-    }
-
-    /// The number in the file's name.
-    pub fn version(&self) -> Result<i64> {
-        let version = self.file().strip_prefix('V').and_then(|rest| rest.split_once("__"));
-        version.and_then(|(number, _)| number.parse().ok()).ok_or_else(|| {
-            let message = format!("`{}` isn't named like `V1__description.sql`", self.file());
-            Error::Migration(message)
-        })
-    }
-
-    /// Changes when the SQL does, but not when only its line endings do.
-    fn checksum(&self) -> String {
-        // FNV-1a: stable across versions and platforms, which `Hasher` isn't.
-        let bytes = self.sql.bytes().filter(|b| *b != b'\r');
-        let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-        format!("{hash:016x}")
-    }
-}
+use queria::migrate::{Applied, needed, sorted};
+use queria::{Cells, Error, Migration, Result, Statement, Task, Value};
 
 /// Applies the migrations a database doesn't have yet, and returns how many.
 ///
-/// Changing one that was applied is an error. So is one that failed halfway: MySQL can't
-/// undo a statement such as `CREATE TABLE`, so a person must look.
-pub struct Migrate {
-    files: Vec<File>,
+/// One that failed halfway is an error the next time: MySQL can't undo a statement such as
+/// `CREATE TABLE`, so a person must look.
+pub struct Migrate<'m> {
+    files: Vec<File<'m>>,
     applied: Vec<Applied>,
     step: Step,
     /// Statements left, with what to say if one fails.
@@ -51,18 +19,10 @@ pub struct Migrate {
     count: usize,
 }
 
-struct File {
+struct File<'m> {
     version: i64,
-    name: String,
-    checksum: String,
+    migration: &'m Migration<'m>,
     statements: Vec<String>,
-}
-
-struct Applied {
-    version: i64,
-    name: String,
-    checksum: String,
-    finished: bool,
 }
 
 #[derive(PartialEq)]
@@ -73,28 +33,18 @@ enum Step {
     Apply,
 }
 
-impl Migrate {
+impl<'m> Migrate<'m> {
     /// `split` separates the statements of a file, such as [`split_statements`].
     pub fn new(
-        migrations: &[Migration<'_>],
+        migrations: &'m [Migration<'m>],
         split: impl Fn(&str) -> Result<Vec<String>>,
     ) -> Result<Self> {
         let mut files = Vec::with_capacity(migrations.len());
-        for migration in migrations {
-            let name = migration.file().to_owned();
-            let statements = split(migration.sql)
-                .map_err(|e| Error::Migration(format!("`{name}` can't be read: {e}")))?;
-            files.push(File {
-                version: migration.version()?,
-                checksum: migration.checksum(),
-                name,
-                statements,
-            });
-        }
-        files.sort_by_key(|f| f.version);
-        if let Some(pair) = files.windows(2).find(|pair| pair[0].version == pair[1].version) {
-            let message = format!("`{}` and `{}` have the same number", pair[0].name, pair[1].name);
-            return Err(Error::Migration(message));
+        for (version, migration) in sorted(migrations)? {
+            let statements = split(migration.sql).map_err(|e| {
+                Error::Migration(format!("`{}` can't be read: {e}", migration.file()))
+            })?;
+            files.push(File { version, migration, statements });
         }
         Ok(Migrate {
             files,
@@ -107,50 +57,33 @@ impl Migrate {
     }
 
     fn plan(&mut self) -> Result<()> {
-        if let Some(broken) = self.applied.iter().find(|a| !a.finished) {
-            return Err(Error::Migration(format!(
-                "`{}` stopped halfway earlier; repair the database, then delete version {} from \
-                 queria_migrations",
-                broken.name, broken.version
-            )));
-        }
-        let latest = self.applied.last().map_or(i64::MIN, |a| a.version);
-        for file in &self.files {
-            if let Some(earlier) = self.applied.iter().find(|a| a.version == file.version) {
-                if earlier.checksum != file.checksum {
-                    let message = format!("`{}` was changed after it ran", file.name);
-                    return Err(Error::Migration(message));
-                }
+        for File { version, migration, statements } in &self.files {
+            if !needed(*version, migration, &self.applied)? {
                 continue;
             }
-            if file.version < latest {
-                let message =
-                    format!("`{}` is older than version {latest}, which already ran", file.name);
-                return Err(Error::Migration(message));
-            }
+            let file = migration.file();
             let mut add = |sql: &str, params: Vec<Value>, step: String| {
-                let doing = format!("`{}`, {step}", file.name);
+                let doing = format!("`{file}`, {step}");
                 self.queue.push_back((Statement::new(sql.to_owned(), params), doing));
             };
             let row = vec![
-                Value::Int(file.version),
-                Value::Text(file.name.clone()),
-                Value::Text(file.checksum.clone()),
+                Value::Int(*version),
+                Value::Text(file.to_owned()),
+                Value::Text(migration.checksum()),
             ];
             add("INSERT INTO queria_migrations VALUES (?, ?, ?, 0)", row, "starting".to_owned());
-            for (i, statement) in file.statements.iter().enumerate() {
+            for (i, statement) in statements.iter().enumerate() {
                 add(statement, Vec::new(), format!("statement {}", i + 1));
             }
-            let version = vec![Value::Int(file.version)];
             let done = "UPDATE queria_migrations SET finished = 1 WHERE version = ?";
-            add(done, version, "finishing".to_owned());
+            add(done, vec![Value::Int(*version)], "finishing".to_owned());
             self.count += 1;
         }
         Ok(())
     }
 }
 
-impl Task for Migrate {
+impl Task for Migrate<'_> {
     type Output = usize;
 
     fn next(&mut self) -> Result<Option<Statement>> {

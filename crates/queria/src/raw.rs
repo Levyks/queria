@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::render::Backend;
 use crate::select::Cells;
 use crate::task::{
-    Change, Collect, Each, ExactlyOne, First, Optional, Reader, Statement, Task, Writer,
+    Atomic, Change, Collect, Each, ExactlyOne, First, Optional, Reader, Statement, Task, Writer,
 };
 use crate::value::{SqlType, Value};
 
@@ -70,7 +70,7 @@ impl<B: Backend> Sql<B> {
         db.run(Change {
             statement: Some(Ok(self.statement)),
             affected: 0,
-            atomic: false,
+            atomic: Atomic::No,
             finish: Ok,
         })
     }

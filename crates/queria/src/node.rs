@@ -22,12 +22,12 @@ pub enum Node {
     Not(Tree),
     IsNull(Tree),
     IsNotNull(Tree),
-    Like(Tree, Tree),
     InList(Tree, Vec<Tree>),
     InQuery(Tree, Arc<Subquery>),
     Exists(Arc<Subquery>),
     Scalar(Arc<Subquery>),
-    Function(Function, Vec<Tree>),
+    /// The kind is the one of the first argument.
+    Function(Function, Kind, Vec<Tree>),
     /// SQL text with `{0}`, `{1}`, ... for the arguments.
     Template(&'static str, Vec<Tree>),
     Case(Vec<(Tree, Tree)>, Option<Tree>),
@@ -187,13 +187,13 @@ impl Node {
         match self {
             Node::Column(source, _) => f(*source),
             Node::Param(..) | Node::Bool(_) | Node::CountRows => {}
-            Node::Compare(_, a, b) | Node::Math(_, a, b) | Node::Like(a, b) => {
+            Node::Compare(_, a, b) | Node::Math(_, a, b) => {
                 a.each_source(f);
                 b.each_source(f);
             }
             Node::All(list)
             | Node::Any(list)
-            | Node::Function(_, list)
+            | Node::Function(_, _, list)
             | Node::Template(_, list) => list.iter().for_each(|n| n.each_source(f)),
             Node::Not(a) | Node::IsNull(a) | Node::IsNotNull(a) => a.each_source(f),
             Node::InList(a, list) => {

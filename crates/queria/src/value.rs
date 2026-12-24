@@ -22,6 +22,8 @@ pub enum Value {
     DateTime(i64),
     /// Microseconds since 1970-01-01 00:00 UTC.
     Timestamp(i64),
+    /// Only some databases have arrays, such as Postgres.
+    Array(Vec<Value>),
 }
 
 impl PartialEq for Value {
@@ -41,6 +43,7 @@ impl PartialEq for Value {
             (Time(a), Time(b)) | (DateTime(a), DateTime(b)) | (Timestamp(a), Timestamp(b)) => {
                 a == b
             }
+            (Array(a), Array(b)) => a == b,
             _ => false,
         }
     }
@@ -62,6 +65,7 @@ impl Hash for Value {
             Value::Uuid(v) => v.hash(state),
             Value::Date(v) => v.hash(state),
             Value::Time(v) | Value::DateTime(v) | Value::Timestamp(v) => v.hash(state),
+            Value::Array(v) => v.hash(state),
         }
     }
 }
@@ -80,6 +84,22 @@ pub enum Kind {
     Time,
     DateTime,
     Timestamp,
+    /// JSON, which travels as [`Value::Text`].
+    Json,
+    Array(&'static Kind),
+    /// A type the database gave a name, such as an enum of Postgres. It travels as
+    /// [`Value::Text`].
+    Named(&'static str),
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Kind::Named(name) => f.write_str(name),
+            Kind::Array(of) => write!(f, "an array of {of}"),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 /// A cell that does not fit the Rust type it is read into.
@@ -138,6 +158,49 @@ impl<T: SqlType<Base = T>> SqlType for Option<T> {
         }
     }
 }
+
+/// A type that arrays can hold.
+#[diagnostic::on_unimplemented(message = "a column can't hold an array of `{Self}`")]
+pub trait Element: SqlType {}
+impl<T: Element<Base = T>> Element for Option<T> {}
+
+impl<T: Element> SqlType for Vec<T> {
+    type Base = Vec<T>;
+    type Null = Option<Vec<T>>;
+    type Map<U: SqlType<Base = U>> = U;
+    type Carry<U: SqlType> = U;
+    const KIND: Kind = Kind::Array(&T::KIND);
+
+    fn to_value(&self) -> Value {
+        Value::Array(self.iter().map(T::to_value).collect())
+    }
+
+    fn from_value(value: Value) -> Result<Self, Mismatch> {
+        match value {
+            Value::Array(list) => list.into_iter().map(T::from_value).collect(),
+            other => Err(Mismatch::new("an array", &other)),
+        }
+    }
+}
+
+macro_rules! elements {
+    ($($(#[$attribute:meta])* $t:ty),*) => { $($(#[$attribute])* impl Element for $t {})* };
+}
+// Not `u8`: a `Vec<u8>` is bytes.
+elements!(
+    bool, i8, i16, i32, i64, u16, u32, u64, f32, f64, String, Vec<u8>,
+    #[cfg(feature = "uuid")] uuid::Uuid,
+    #[cfg(feature = "decimal")] rust_decimal::Decimal,
+    #[cfg(feature = "json")] serde_json::Value,
+    #[cfg(feature = "jiff")] jiff::civil::DateTime,
+    #[cfg(feature = "jiff")] jiff::civil::Date,
+    #[cfg(feature = "jiff")] jiff::civil::Time,
+    #[cfg(feature = "jiff")] jiff::Timestamp,
+    #[cfg(feature = "chrono")] chrono::NaiveDateTime,
+    #[cfg(feature = "chrono")] chrono::NaiveDate,
+    #[cfg(feature = "chrono")] chrono::NaiveTime,
+    #[cfg(feature = "chrono")] chrono::DateTime<chrono::Utc>
+);
 
 /// Types that support arithmetic, `sum` and `avg`.
 #[diagnostic::on_unimplemented(message = "`{Self}` is not a number")]
@@ -241,6 +304,46 @@ sql_type!(rust_decimal::Decimal, Decimal, |s| Value::Decimal(s.to_string()), val
 #[cfg(feature = "decimal")]
 impl Number for rust_decimal::Decimal {
     type Sum = rust_decimal::Decimal;
+}
+
+#[cfg(feature = "json")]
+sql_type!(serde_json::Value, Json, |s| Value::Text(s.to_string()), value => match &value {
+    Value::Text(v) => serde_json::from_str(v).map_err(|_| Mismatch::new("JSON", &value)),
+    _ => Err(Mismatch::new("JSON", &value)),
+});
+
+/// A column of JSON that holds a type of your own, one that serde can write and read:
+/// `settings: Json<Settings>`.
+#[cfg(feature = "json")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Json<T>(pub T);
+
+#[cfg(feature = "json")]
+impl<T> SqlType for Json<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+{
+    type Base = Self;
+    type Null = Option<Self>;
+    type Map<U: SqlType<Base = U>> = U;
+    type Carry<U: SqlType> = U;
+    const KIND: Kind = Kind::Json;
+
+    fn to_value(&self) -> Value {
+        // Fails only for types that JSON has no form for, such as a map whose keys are
+        // structs. That is a mistake in the program, and no value could be stored for it.
+        let text = serde_json::to_string(&self.0);
+        Value::Text(text.unwrap_or_else(|e| panic!("this type can't be written as JSON: {e}")))
+    }
+
+    fn from_value(value: Value) -> Result<Self, Mismatch> {
+        match &value {
+            Value::Text(text) => serde_json::from_str(text)
+                .map(Json)
+                .map_err(|e| Mismatch(format!("the JSON doesn't fit: {e}"))),
+            _ => Err(Mismatch::new("JSON", &value)),
+        }
+    }
 }
 
 /// Marks the types date functions accept.

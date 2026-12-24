@@ -9,8 +9,8 @@ const DAY: i64 = 86_400 * SECOND;
 /// The character set of columns that hold bytes instead of text.
 const BINARY: u16 = 63;
 
-pub fn to_wire(value: Value) -> Wire {
-    match value {
+pub fn to_wire(value: Value) -> Result<Wire> {
+    Ok(match value {
         Value::Null => Wire::NULL,
         Value::Bool(v) => Wire::Int(v.into()),
         Value::Int(v) => Wire::Int(v),
@@ -29,7 +29,8 @@ pub fn to_wire(value: Value) -> Wire {
             let days = (seconds / 86_400) as u32;
             Wire::Time(v < 0, days, part(3600, 24), part(60, 60), part(1, 60), micros as u32)
         }
-    }
+        Value::Array(_) => return Err(Error::Unsupported("MySQL has no arrays".to_owned())),
+    })
 }
 
 fn uuid_text(bytes: [u8; 16]) -> String {
@@ -221,7 +222,8 @@ mod tests {
 
     #[test]
     fn times() {
-        assert_eq!(to_wire(Value::Time(-90_061_000_001)), Wire::Time(true, 1, 1, 1, 1, 1));
+        let time = to_wire(Value::Time(-90_061_000_001)).unwrap();
+        assert_eq!(time, Wire::Time(true, 1, 1, 1, 1, 1));
     }
 
     #[test]

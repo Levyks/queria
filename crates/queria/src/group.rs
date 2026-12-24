@@ -2,7 +2,7 @@ use crate::expr::{Cond, Expr, IntoCond, Operand};
 use crate::function::Function;
 use crate::node::{Node, Tree};
 use crate::table::Cols;
-use crate::value::{Number, SqlType};
+use crate::value::{Kind, Number, SqlType};
 
 /// What a sum of `T` is: NULL if every value was.
 pub type SumOf<T> = <T as SqlType>::Map<<T as Number>::Sum>;
@@ -33,7 +33,7 @@ impl<C: Cols> Cols for Totals<C> {
 }
 
 fn aggregate<T, O: Operand>(function: Function, of: O) -> Expr<T, O::Backend> {
-    Expr::call(function, vec![of.to_tree()])
+    Expr::call(function, O::Type::KIND, vec![of.to_tree()])
 }
 
 macro_rules! counts {
@@ -49,7 +49,7 @@ macro_rules! counts {
             f: impl FnOnce(C) -> R,
         ) -> Expr<i64, C::Backend> {
             let condition: Cond<C::Backend> = f($cols).into_cond();
-            Expr::call(Function::CountWhere, vec![condition.tree])
+            Expr::call(Function::CountWhere, Kind::Bool, vec![condition.tree])
         }
 
         /// The number of different values, not counting NULL.

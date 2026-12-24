@@ -1,0 +1,262 @@
+//! Making connections, and keeping them for the next user.
+
+use std::num::NonZeroUsize;
+
+use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
+use lru::LruCache;
+use queria::{Error, Result};
+use tokio_postgres::{Client, Config, Statement};
+
+use crate::convert::error;
+
+/// Prepared statements that each connection keeps.
+const STATEMENTS: NonZeroUsize = NonZeroUsize::new(256).expect("it isn't zero");
+/// `timestamptz` arrives in UTC anyway. This makes functions such as `start_of_day` agree.
+const SETUP: &str = "SET TIME ZONE 'UTC'";
+
+pub type Pool = managed::Pool<Manager>;
+
+/// A connection that stays open between its users.
+pub struct Server {
+    pub client: Client,
+    pub statements: Statements,
+}
+
+/// The latest prepared statements of a connection, by their SQL.
+pub struct Statements(LruCache<Box<str>, Statement>);
+
+#[cfg(feature = "tls")]
+type Tls = tokio_postgres_rustls::MakeRustlsConnect;
+#[cfg(not(feature = "tls"))]
+type Tls = tokio_postgres::NoTls;
+
+#[derive(Clone)]
+pub struct Manager {
+    config: Config,
+    tls: Tls,
+    /// The time zone was chosen with `options=-c timezone=...`.
+    own_time_zone: bool,
+}
+
+/// What the URL says beyond what the driver knows.
+#[derive(Debug, Default, PartialEq)]
+struct Extra {
+    pool_max: Option<usize>,
+    root_certificate: Option<String>,
+}
+
+/// Takes our own options out of a URL, and puts others in the driver's words.
+fn split_url(url: &str) -> Result<(String, Extra)> {
+    let mut extra = Extra::default();
+    let Some((start, query)) = url.split_once('?').filter(|_| url.contains("://")) else {
+        return Ok((url.to_owned(), extra));
+    };
+    let mut kept = Vec::new();
+    for option in query.split('&') {
+        match option.split_once('=') {
+            Some(("pool_max", value)) => {
+                let most = value.parse().ok().filter(|most| *most > 0);
+                extra.pool_max = Some(most.ok_or_else(|| {
+                    Error::Unsupported(format!("`pool_max={value}` needs a number above zero"))
+                })?);
+            }
+            Some(("sslrootcert", value)) => extra.root_certificate = Some(value.to_owned()),
+            // Certificates are always checked in full.
+            Some(("sslmode", "verify-ca" | "verify-full")) => {
+                kept.push("sslmode=require".to_owned());
+            }
+            _ => kept.push(option.to_owned()),
+        }
+    }
+    let mark = if kept.is_empty() { "" } else { "?" };
+    Ok((format!("{start}{mark}{}", kept.join("&")), extra))
+}
+
+/// A pool for a URL. It connects when first used.
+pub fn pool(url: &str) -> Result<Pool> {
+    let (url, extra) = split_url(url)?;
+    let config: Config = url.parse().map_err(error)?;
+    let manager = Manager::new(config, extra.root_certificate.as_deref())?;
+    Ok(build(manager, extra.pool_max.unwrap_or(20)))
+}
+
+/// A pool for another database of the same server.
+pub fn sibling(url: &str, database: &str) -> Result<Pool> {
+    let mut manager = pool(url)?.manager().clone();
+    manager.config.dbname(database);
+    Ok(build(manager, 20))
+}
+
+pub fn pool_with(config: Config, most: usize) -> Result<Pool> {
+    Ok(build(Manager::new(config, None)?, most.max(1)))
+}
+
+fn build(manager: Manager, most: usize) -> Pool {
+    let pool = Pool::builder(manager)
+        .max_size(most)
+        // The latest one has the statements that are in use, and the others can rest.
+        .queue_mode(managed::QueueMode::Lifo);
+    pool.build().expect("only timeouts need a runtime")
+}
+
+impl Manager {
+    fn new(config: Config, root_certificate: Option<&str>) -> Result<Self> {
+        let options = config.get_options().unwrap_or_default().to_lowercase();
+        let own_time_zone = options.contains("timezone");
+        Ok(Manager { config, tls: tls(root_certificate)?, own_time_zone })
+    }
+
+    pub async fn setup(&self, client: &Client) -> Result<(), tokio_postgres::Error> {
+        if self.own_time_zone { Ok(()) } else { client.batch_execute(SETUP).await }
+    }
+
+    /// Asks the server to stop what a connection is doing. The connection isn't used again,
+    /// because the request may arrive late and would stop the next statement.
+    pub async fn cancel(&self, server: Server) {
+        // If it fails, the server finishes the statement for nobody.
+        let _ = server.client.cancel_token().cancel_query(self.tls.clone()).await;
+    }
+}
+
+#[cfg(feature = "tls")]
+fn tls(root_certificate: Option<&str>) -> Result<Tls> {
+    use std::sync::Arc;
+
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+    let mut roots = rustls::RootCertStore::empty();
+    match root_certificate {
+        Some(path) => {
+            let failed = |e: &dyn std::fmt::Display| {
+                Error::Unsupported(format!("can't use the certificate in {path}: {e}"))
+            };
+            for certificate in CertificateDer::pem_file_iter(path).map_err(|e| failed(&e))? {
+                roots.add(certificate.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    #[allow(deprecated, reason = "the other provider, aws-lc, needs a C compiler and CMake")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Tls::new(config))
+}
+
+#[cfg(not(feature = "tls"))]
+fn tls(root_certificate: Option<&str>) -> Result<Tls> {
+    match root_certificate {
+        Some(_) => Err(Error::Unsupported("`sslrootcert` needs the feature `tls`".to_owned())),
+        None => Ok(tokio_postgres::NoTls),
+    }
+}
+
+impl managed::Manager for Manager {
+    type Type = Server;
+    type Error = tokio_postgres::Error;
+
+    async fn create(&self) -> Result<Server, tokio_postgres::Error> {
+        let (client, connection) = self.config.connect(self.tls.clone()).await?;
+        // It does the reading and writing. When it fails, so do the calls on `client`.
+        tokio::spawn(connection);
+        self.setup(&client).await?;
+        Ok(Server { client, statements: Statements(LruCache::new(STATEMENTS)) })
+    }
+
+    async fn recycle(&self, server: &mut Server, _: &Metrics) -> RecycleResult<Self::Error> {
+        if server.client.is_closed() {
+            return Err(RecycleError::message("the server closed the connection"));
+        }
+        Ok(())
+    }
+}
+
+impl Statements {
+    pub async fn get(
+        &mut self,
+        client: &Client,
+        sql: &str,
+    ) -> Result<Statement, tokio_postgres::Error> {
+        if let Some(statement) = self.0.get(sql) {
+            return Ok(statement.clone());
+        }
+        let statement = client.prepare(sql).await?;
+        self.0.put(sql.into(), statement.clone());
+        Ok(statement)
+    }
+
+    pub fn forget(&mut self, sql: &str) {
+        self.0.pop(sql);
+    }
+}
+
+impl Server {
+    /// Makes the connection like a new one: without a transaction, and if something may have
+    /// `altered` it, without settings, locks and temporary tables.
+    pub async fn clean(
+        &mut self,
+        manager: &Manager,
+        altered: bool,
+    ) -> Result<(), tokio_postgres::Error> {
+        self.client.batch_execute("ROLLBACK").await?;
+        if altered {
+            // It also forgets the prepared statements.
+            self.statements.0.clear();
+            self.client.batch_execute("DISCARD ALL").await?;
+            manager.setup(&self.client).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Gives a connection back after cleaning it, without anyone waiting for that.
+pub fn clean_later(mut server: Object<Manager>, altered: bool) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        // Nobody can clean it. Closing it undoes everything too.
+        drop(Object::take(server));
+        return;
+    };
+    runtime.spawn(async move {
+        let pool = Object::pool(&server);
+        let cleaned = match &pool {
+            Some(pool) => server.clean(pool.manager(), altered).await.is_ok(),
+            None => false,
+        };
+        if !cleaned {
+            drop(Object::take(server));
+        }
+    });
+}
+
+/// Stops what a connection is doing and closes it.
+pub fn stop(server: Object<Manager>) {
+    let pool = Object::pool(&server);
+    let server = Object::take(server);
+    if let (Ok(runtime), Some(pool)) = (tokio::runtime::Handle::try_current(), pool) {
+        runtime.spawn(async move { pool.manager().cancel(server).await });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        let split = |url: &str| split_url(url).unwrap();
+        let plain = "postgres://me:pw@host/db";
+        assert_eq!(split(plain), (plain.to_owned(), Extra::default()));
+        let (url, extra) =
+            split(&format!("{plain}?pool_max=5&sslmode=verify-full&sslrootcert=/a.pem"));
+        assert_eq!(url, format!("{plain}?sslmode=require"));
+        assert_eq!(extra, Extra { pool_max: Some(5), root_certificate: Some("/a.pem".to_owned()) });
+        assert_eq!(split(&format!("{plain}?pool_max=1")).0, plain);
+        assert!(split_url(&format!("{plain}?pool_max=0")).is_err());
+        assert_eq!(split("host=/run user=me").0, "host=/run user=me");
+        assert!(pool("postgres://me@host/db?colour=red").is_err());
+        assert_eq!(pool("postgres://me@host/db?pool_max=3").unwrap().status().max_size, 3);
+    }
+}

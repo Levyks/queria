@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
-keywords = ["query", "sql", "linq", "mysql", "trixdb"]
+keywords = ["sql", "codegen", "mysql", "postgres", "trixdb"]
 categories = ["command-line-utilities", "database"]
 include = ["src/**", "LICENSE"]
 
@@ -19,13 +19,15 @@ path = "src/main.rs"
 default = ["trixdb"]
 # Runs migrations on TrixDB inside this program, for TrixDB and MySQL projects.
 trixdb = ["dep:queria-trixdb"]
-# Runs migrations on a MySQL container, or reads a MySQL server.
+# Runs migrations on a MySQL container or server, or reads one.
 mysql = ["dep:queria-mysql", "dep:tokio"]
+# The same for Postgres.
+postgres = ["dep:queria-postgres", "dep:tokio"]
 
 [dependencies]
 queria.workspace = true
-queria-mysql-dialect.workspace = true
 queria-mysql = { workspace = true, optional = true }
+queria-postgres = { workspace = true, optional = true }
 queria-trixdb = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "signal", "time"], optional = true }

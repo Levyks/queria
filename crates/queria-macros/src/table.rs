@@ -161,9 +161,6 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
     if columns.is_empty() {
         return Err(Error::new(row.span(), "a table needs a column"));
     }
-    if let Some(second) = columns.iter().filter(|c| c.generated).nth(1) {
-        return Err(Error::new(second.ident.span(), "only one column can be `#[generated]`"));
-    }
 
     let table_name = args.name.value();
     let cols = match args.cols {
@@ -222,7 +219,10 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
         [one] => quote!(<#one as #rt::SqlType>::Base),
         many => quote!((#(#many,)*)),
     };
-    let generated = match columns.iter().find(|c| c.generated) {
+    // As `TableInfo::generated` chooses it.
+    let mut generated = columns.iter().filter(|c| c.generated);
+    let first_generated = generated.clone().next();
+    let generated = match generated.find(|c| c.key).or(first_generated) {
         Some(Column { ty, .. }) => quote!(#ty),
         None => quote!(()),
     };

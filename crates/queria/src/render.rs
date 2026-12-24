@@ -18,6 +18,15 @@ pub trait Backend: Sized + Send + Sync + 'static {
     const DIALECT: &'static dyn Dialect;
 }
 
+/// A database whose `INSERT`, `UPDATE` and `DELETE` can return the rows they wrote.
+#[diagnostic::on_unimplemented(message = "`{Self}` can't return the rows it writes")]
+pub trait Returning: Backend {}
+
+/// A database where an upsert chooses the unique columns that tell whether a row exists.
+/// Others look at every unique key.
+#[diagnostic::on_unimplemented(message = "`{Self}` always looks at every unique key")]
+pub trait ConflictTarget: Backend {}
+
 /// The differences between databases when writing SQL.
 pub trait Dialect: Sync {
     /// The character around identifiers.
@@ -32,8 +41,15 @@ pub trait Dialect: Sync {
         false
     }
 
-    /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments.
-    fn function(&self, function: Function) -> &'static str;
+    /// Whether a list of values can be sent as one array, for `= ANY(...)`. Then lists of
+    /// every length share one statement.
+    fn lists_are_arrays(&self) -> bool {
+        false
+    }
+
+    /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments. `kind` is
+    /// the type of the first.
+    fn function(&self, function: Function, kind: Kind) -> &'static str;
 
     fn null_order(&self) -> NullOrder;
 
@@ -42,19 +58,26 @@ pub trait Dialect: Sync {
         ""
     }
 
-    /// Whether `UPDATE` and `DELETE` accept `ORDER BY` and `LIMIT`.
-    fn limited_writes(&self) -> bool {
-        false
+    /// How `take` works in an `UPDATE` or `DELETE`.
+    fn limited_writes(&self) -> LimitedWrites;
+
+    /// Whether `FOR UPDATE` can lock a table on the right of a `LEFT JOIN`.
+    fn locks_outer_joins(&self) -> bool {
+        true
     }
 
-    /// The largest number of rows written in one `INSERT`. With 1, the statement is
-    /// prepared once and run for each row.
-    fn rows_per_insert(&self) -> usize {
-        1
-    }
+    /// How many of the `left` rows the next `INSERT` writes. With 1, the statement is
+    /// prepared once and run for each row. `overwrites` says that existing rows are
+    /// overwritten.
+    fn rows_per_insert(&self, left: usize, overwrites: bool) -> usize;
 
     /// Whether `INSERT ... RETURNING` gives the generated key.
     fn returning(&self) -> bool {
+        false
+    }
+
+    /// Whether overwriting needs to know which unique columns to look at.
+    fn needs_conflict_target(&self) -> bool {
         false
     }
 
@@ -71,9 +94,19 @@ pub enum NullOrder {
     Emulated,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitedWrites {
+    /// With `ORDER BY` and `LIMIT` of its own.
+    Native,
+    /// A query finds and locks the rows first, and the statement changes the ones with
+    /// those keys.
+    ByKey,
+}
+
 /// What to do about rows that already exist.
 #[derive(Debug)]
 pub struct Conflict<'a> {
+    /// The columns that tell whether a row exists.
     pub key: &'a [&'static str],
     /// Columns to overwrite. Empty means keep the existing row.
     pub update: &'a [&'static str],
@@ -99,7 +132,7 @@ pub struct Renderer {
     scopes: Vec<Scope>,
     aliases: u32,
     /// Parameters already written, for databases that can repeat a number.
-    seen: Vec<(*const Node, usize)>,
+    seen: Vec<(*const Node, bool, usize)>,
     problem: Option<&'static str>,
 }
 
@@ -170,7 +203,13 @@ impl Renderer {
         self.finish()
     }
 
-    pub fn update(mut self, body: &Body, set: &[(&'static str, Tree)]) -> Result<Statement> {
+    pub fn update(
+        mut self,
+        body: &Body,
+        set: &[(&'static str, Tree)],
+        returning: &[Tree],
+    ) -> Result<Statement> {
+        let picked = self.pick(body);
         self.sql.push_str("UPDATE ");
         self.write_target(body)?;
         self.sql.push_str(" SET ");
@@ -179,27 +218,55 @@ impl Renderer {
             r.sql.push_str(" = ");
             r.node(value, false);
         });
-        self.write_tail(body);
+        if picked {
+            self.sql.push_str(" FROM picked");
+        }
+        self.write_tail(body, picked);
+        self.returning(returning);
         self.finish()
     }
 
-    pub fn delete(mut self, body: &Body) -> Result<Statement> {
+    pub fn delete(mut self, body: &Body, returning: &[Tree]) -> Result<Statement> {
+        let picked = self.pick(body);
         self.sql.push_str("DELETE FROM ");
         self.write_target(body)?;
-        self.write_tail(body);
+        if picked {
+            self.sql.push_str(" USING picked");
+        }
+        self.write_tail(body, picked);
+        self.returning(returning);
         self.finish()
+    }
+
+    /// With `take`, and where that isn't possible in the statement itself, writes the query
+    /// that finds the rows.
+    fn pick(&mut self, body: &Body) -> bool {
+        if !body.sliced() || self.dialect.limited_writes() == LimitedWrites::Native {
+            return false;
+        }
+        let key = |name| Tree::new(Node::Column(body.from, name));
+        let keys: Vec<_> = body.from.table.key().map(key).collect();
+        if keys.is_empty() {
+            self.problem = Some("`take` in an update or delete needs a table with a `#[key]`");
+        }
+        // Locked, so that nobody changes them in between.
+        let body = Body { locked: true, ..body.clone() };
+        self.sql.push_str("WITH picked AS MATERIALIZED (");
+        self.query(&body, &keys, true);
+        self.sql.push_str(") ");
+        true
     }
 
     fn write_target(&mut self, body: &Body) -> Result<()> {
         if body.filters.is_empty() && body.limit.is_none() && !body.everything {
             return Err(Error::Unfiltered);
         }
-        self.problem = body.problem;
+        self.problem = self.problem.or(body.problem);
         if !body.joins.is_empty() || !body.group.is_empty() || body.distinct {
             self.problem = Some("only a query on one table can update or delete");
         }
-        if body.offset > 0 || (body.limit.is_some() && !self.dialect.limited_writes()) {
-            self.problem = Some("this database can't update or delete with `take` or `skip`");
+        if body.offset > 0 && self.dialect.limited_writes() == LimitedWrites::Native {
+            self.problem = Some("this database can't update or delete with `skip`");
         }
         let alias = self.alias();
         self.table(body.from.table, alias);
@@ -209,7 +276,16 @@ impl Renderer {
         Ok(())
     }
 
-    fn write_tail(&mut self, body: &Body) {
+    fn write_tail(&mut self, body: &Body, picked: bool) {
+        if picked {
+            self.sql.push_str(" WHERE ");
+            for (i, key) in body.from.table.key().enumerate() {
+                self.sql.push_str(if i > 0 { " AND " } else { "" });
+                self.column(body.from, key);
+                let _ = write!(self.sql, " = picked.c{i}");
+            }
+            return;
+        }
         self.conditions(" WHERE ", &body.filters);
         if body.limit.is_some() {
             self.order(&body.order);
@@ -223,27 +299,43 @@ impl Renderer {
         columns: &[&'static str],
         rows: &[Vec<Tree>],
         conflict: Option<&Conflict<'_>>,
-        returning: Option<&'static str>,
+        returning: Option<(Source, &[Tree])>,
     ) -> Result<Statement> {
         self.sql.push_str("INSERT INTO ");
         self.table_name(table);
+        if returning.is_some() {
+            let alias = self.alias();
+            let _ = write!(self.sql, " AS t{alias}");
+        }
         self.sql.push_str(" (");
         self.separated(", ", columns, |r, c| r.name(c));
         self.sql.push_str(") VALUES ");
         self.separated(", ", rows, |r, row| {
             r.sql.push('(');
-            r.separated(", ", row, |r, value| r.node(value, false));
+            r.separated(", ", row, |r, value| match &**value {
+                // Each is written once, so there is no need to remember it.
+                Node::Param(value, kind) => r.param(value.clone(), *kind, false),
+                _ => r.node(value, false),
+            });
             r.sql.push(')');
         });
         if let Some(conflict) = conflict {
             self.sql.push(' ');
             self.dialect.conflict(&mut self.sql, conflict);
         }
-        if let Some(column) = returning {
-            self.sql.push_str(" RETURNING ");
-            self.name(column);
+        if let Some((source, columns)) = returning {
+            let placed = Placed { source, alias: 1, ready: false };
+            self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
+            self.returning(columns);
         }
         self.finish()
+    }
+
+    fn returning(&mut self, columns: &[Tree]) {
+        if !columns.is_empty() {
+            self.sql.push_str(" RETURNING ");
+            self.separated(", ", columns, |r, column| r.node(column, true));
+        }
     }
 
     // Queries
@@ -326,6 +418,18 @@ impl Renderer {
         self.slice(body);
         if body.locked {
             self.sql.push_str(" FOR UPDATE");
+            let links = !self.scope().links.is_empty();
+            let outer = links || body.joins.iter().any(|j| j.left);
+            if outer && !self.dialect.locks_outer_joins() {
+                self.sql.push_str(" OF ");
+                let inner = body.joins.iter().map(|j| !j.left);
+                let inner: Vec<_> = std::iter::once(true).chain(inner).collect();
+                let tables = self.scope().tables.iter().zip(inner);
+                let locked: Vec<_> = tables.filter(|(_, l)| *l).map(|(t, _)| t.alias).collect();
+                self.separated(", ", &locked, |r, alias| {
+                    let _ = write!(r.sql, "t{alias}");
+                });
+            }
         }
         self.scopes.pop();
     }
@@ -419,6 +523,24 @@ impl Renderer {
         self.dialect.placeholder(&mut self.sql, self.params.len(), kind, typed);
     }
 
+    /// Writes the parameter that belongs to a node, by its first number if it was written
+    /// before. Databases compare expressions by their text, for example in `SELECT` and
+    /// `GROUP BY`, so the same one must look the same. A number whose type was left open
+    /// isn't repeated where the type is written, as one number can't have two types.
+    fn shared(&mut self, tree: &Tree, kind: Kind, typed: bool, value: impl FnOnce() -> Value) {
+        if !self.dialect.numbered() {
+            return self.param(value(), kind, typed);
+        }
+        let this = std::sync::Arc::as_ptr(tree);
+        let earlier = self.seen.iter().find(|(node, t, _)| *node == this && *t == typed);
+        if let Some(&(_, _, index)) = earlier {
+            self.dialect.placeholder(&mut self.sql, index, kind, typed);
+            return;
+        }
+        self.param(value(), kind, typed);
+        self.seen.push((this, typed, self.params.len()));
+    }
+
     fn column(&mut self, source: Source, name: &str) {
         let found = self.scopes.iter().rev().find_map(|scope| {
             let table = scope.tables.iter().find(|t| t.source.id == source.id)?;
@@ -467,7 +589,7 @@ impl Renderer {
             | Node::Scalar(_)
             | Node::Case(..)
             | Node::CountRows => true,
-            Node::Function(f, _) => is_call(self.dialect.function(*f)),
+            Node::Function(f, kind, _) => is_call(self.dialect.function(*f, *kind)),
             Node::Template(text, _) => is_call(text),
             _ => false,
         };
@@ -491,23 +613,11 @@ impl Renderer {
     fn node(&mut self, tree: &Tree, typed: bool) {
         match &**tree {
             Node::Column(source, name) => self.column(*source, name),
-            Node::Param(value, kind) => {
-                let this = std::sync::Arc::as_ptr(tree);
-                let earlier = self.seen.iter().find(|(node, _)| *node == this).map(|s| s.1);
-                if let (Some(index), true) = (earlier, self.dialect.numbered()) {
-                    self.dialect.placeholder(&mut self.sql, index, *kind, typed);
-                    return;
-                }
-                self.param(value.clone(), *kind, typed);
-                if self.dialect.numbered() {
-                    self.seen.push((this, self.params.len()));
-                }
-            }
+            Node::Param(value, kind) => self.shared(tree, *kind, typed, || value.clone()),
             Node::Bool(value) => self.sql.push_str(if *value { "TRUE" } else { "FALSE" }),
             Node::Compare(operator, a, b) | Node::Math(operator, a, b) => {
                 self.sides(a, operator, b)
             }
-            Node::Like(a, b) => self.sides(a, " LIKE ", b),
             Node::All(list) => self.separated(" AND ", list, |r, n| match &**n {
                 Node::Any(_) => r.atom(n, true),
                 _ => r.node(n, true),
@@ -526,6 +636,18 @@ impl Renderer {
                 self.sql.push_str(" IS NOT NULL");
             }
             Node::InList(a, list) => {
+                if self.dialect.lists_are_arrays()
+                    && let Some(kind) = array_of(list)
+                {
+                    // Only another parameter leaves the type of the list open.
+                    self.atom(a, matches!(**a, Node::Param(..)));
+                    self.sql.push_str(" = ANY(");
+                    self.shared(tree, kind, false, || {
+                        Value::Array(list.iter().filter_map(param_value).cloned().collect())
+                    });
+                    self.sql.push(')');
+                    return;
+                }
                 self.atom(a, false);
                 self.sql.push_str(" IN (");
                 self.separated(", ", list, |r, n| r.node(n, false));
@@ -549,7 +671,9 @@ impl Renderer {
                 self.nested(query);
             }
             Node::Scalar(query) => self.nested(query),
-            Node::Function(function, args) => self.template(self.dialect.function(*function), args),
+            Node::Function(function, kind, args) => {
+                self.template(self.dialect.function(*function, *kind), args);
+            }
             Node::Template(text, args) => self.template(text, args),
             Node::Case(branches, otherwise) => {
                 self.sql.push_str("CASE");
@@ -596,6 +720,24 @@ impl Renderer {
             }
         }
         self.sql.push_str(rest);
+    }
+}
+
+fn param_value(tree: &Tree) -> Option<&Value> {
+    match &**tree {
+        Node::Param(value, _) => Some(value),
+        _ => None,
+    }
+}
+
+/// The kind of the values in a list that can be sent as an array. Arrays of arrays would
+/// become one array with more dimensions.
+fn array_of(list: &[Tree]) -> Option<Kind> {
+    let simple =
+        |tree: &Tree| matches!(**tree, Node::Param(_, kind) if !matches!(kind, Kind::Array(_)));
+    match &**list.first()? {
+        Node::Param(_, kind) if list.iter().all(simple) => Some(*kind),
+        _ => None,
     }
 }
 

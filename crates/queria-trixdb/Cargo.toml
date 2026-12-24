@@ -19,6 +19,8 @@ jiff = ["queria/jiff"]
 chrono = ["queria/chrono"]
 uuid = ["queria/uuid"]
 decimal = ["queria/decimal"]
+# `Json<T>` and `serde_json::Value` for columns of JSON.
+json = ["queria/json"]
 
 [dependencies]
 queria.workspace = true

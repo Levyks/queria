@@ -24,6 +24,8 @@ struct File {
     derive: Vec<String>,
     #[serde(default)]
     types: BTreeMap<String, String>,
+    #[serde(default)]
+    not_null: Vec<String>,
 }
 
 fn migrations() -> PathBuf {
@@ -39,7 +41,16 @@ pub struct Config {
     pub migrations: PathBuf,
     pub output: PathBuf,
     pub docker: Option<String>,
+    pub engine: Engine,
     pub options: generate::Options,
+}
+
+/// The database that the app uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    TrixDb,
+    MySql,
+    Postgres,
 }
 
 /// One migration file: its path and its contents.
@@ -55,15 +66,18 @@ impl Config {
         };
         let file: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let folder = path.parent().unwrap_or(Path::new(""));
+        let (engine, adapter) = adapter(folder)?;
         Ok(Config {
             migrations: folder.join(file.migrations),
             output: folder.join(file.output),
             docker: file.docker,
+            engine,
             options: generate::Options {
-                adapter: adapter(folder)?,
+                adapter,
                 tables: file.tables,
                 types: file.types,
                 derive: file.derive,
+                not_null: file.not_null,
                 migrations: Vec::new(),
             },
         })
@@ -113,21 +127,26 @@ fn relative(from: &Path, to: &Path) -> String {
 }
 
 /// The adapter among the dependencies, by the name the code uses for it.
-fn adapter(folder: &Path) -> Result<String, Error> {
+fn adapter(folder: &Path) -> Result<(Engine, String), Error> {
     let start = std::env::current_dir()?.join(folder);
     let manifest = start.ancestors().map(|dir| dir.join("Cargo.toml")).find(|path| path.exists());
     let manifest = manifest.ok_or("there is no Cargo.toml here or above")?;
     let text = std::fs::read_to_string(&manifest)?;
     let table: toml::Table = text.parse().map_err(|e| format!("{}: {e}", manifest.display()))?;
     let dependencies = table.get("dependencies").and_then(|d| d.as_table());
-    let found = dependencies.into_iter().flatten().find(|(name, value)| {
-        let package = value.get("package").and_then(|p| p.as_str()).unwrap_or(name);
-        matches!(package, "queria-trixdb" | "queria-mysql")
+    let found = dependencies.into_iter().flatten().find_map(|(name, value)| {
+        let engine = match value.get("package").and_then(|p| p.as_str()).unwrap_or(name) {
+            "queria-trixdb" => Engine::TrixDb,
+            "queria-mysql" => Engine::MySql,
+            "queria-postgres" => Engine::Postgres,
+            _ => return None,
+        };
+        Some((engine, name.replace('-', "_")))
     });
     match found {
-        Some((name, _)) => Ok(name.replace('-', "_")),
+        Some(found) => Ok(found),
         None => {
-            let message = "depends on neither queria-trixdb nor queria-mysql";
+            let message = "depends on none of queria-trixdb, queria-mysql and queria-postgres";
             Err(format!("{} {message}", manifest.display()).into())
         }
     }

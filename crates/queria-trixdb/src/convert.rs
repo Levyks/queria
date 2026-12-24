@@ -28,6 +28,9 @@ pub fn to_engine(value: Value) -> Result<trixdb::Value, Error> {
         Value::Date(v) => Engine::Timestamp(i64::from(v) * DAY),
         Value::Time(v) => Engine::Time(v),
         Value::DateTime(v) | Value::Timestamp(v) => Engine::Timestamp(v),
+        Value::Array(_) => {
+            return Err(Error::Unsupported("TrixDB has no arrays in columns".to_owned()));
+        }
     })
 }
 

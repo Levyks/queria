@@ -17,14 +17,15 @@ jiff = ["queria/jiff"]
 chrono = ["queria/chrono"]
 uuid = ["queria/uuid"]
 decimal = ["queria/decimal"]
+# `Json<T>` and `serde_json::Value` for columns of JSON.
+json = ["queria/json"]
 # Encrypted connections, with `?require_ssl=true` in the URL.
 tls = ["mysql_async/default-rustls-ring"]
 
 [dependencies]
-queria.workspace = true
+queria = { workspace = true, features = ["async"] }
 queria-mysql-dialect.workspace = true
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 
 [dev-dependencies]
 rust_decimal = { version = "1", default-features = false, features = ["std"] }

@@ -43,6 +43,8 @@ pub enum ErrorKind {
     ForeignKey(Constraint),
     NotNull(Constraint),
     Check(Constraint),
+    /// Two rows that an exclusion constraint of Postgres doesn't allow together.
+    Exclusion(Constraint),
     /// Another transaction got in the way. Running the transaction again may work.
     Conflict,
     /// The commit may or may not have been saved. Never retry blindly.
@@ -54,7 +56,8 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Constraint {
     pub table: Option<String>,
-    /// The constraint, index or column. A primary key has the name `PRIMARY`.
+    /// The constraint, index or column. The primary key of MySQL and TrixDB is always
+    /// `PRIMARY`, and the one of Postgres usually `table_pkey`.
     pub name: Option<String>,
 }
 
@@ -94,7 +97,8 @@ impl Error {
                 ErrorKind::Unique(c)
                 | ErrorKind::ForeignKey(c)
                 | ErrorKind::NotNull(c)
-                | ErrorKind::Check(c),
+                | ErrorKind::Check(c)
+                | ErrorKind::Exclusion(c),
             ) => c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)),
             _ => false,
         }

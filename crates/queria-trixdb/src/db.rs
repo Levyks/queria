@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use queria::{Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer};
+use queria::{
+    Atomic, Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
+};
 use trixdb::{Outcome, Session, SessionConfig};
 
 use crate::TrixDb;
@@ -253,7 +255,7 @@ impl Reader<TrixDb> for &Db {
         Self: 'a,
     {
         let mut connection = self.take(false)?;
-        let atomic = task.atomic();
+        let atomic = task.atomic() != Atomic::No;
         if atomic {
             connection.session.begin_explicit_transaction().map_err(error)?;
         }
@@ -284,7 +286,7 @@ impl Reader<TrixDb> for &WriteTx<'_> {
     where
         Self: 'a,
     {
-        let result = if task.atomic() {
+        let result = if task.atomic() == Atomic::Write {
             self.nested(|tx| drive(&mut *tx.connection()?, task))
         } else {
             drive(&mut *self.connection()?, task)

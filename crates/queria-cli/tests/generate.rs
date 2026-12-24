@@ -1,10 +1,14 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn queria(arguments: &[&str]) -> Output {
-    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/project");
+fn queria_in(project: &str, arguments: &[&str]) -> Output {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(project);
     let program = env!("CARGO_BIN_EXE_queria");
     Command::new(program).args(arguments).current_dir(project).output().unwrap()
+}
+
+fn queria(arguments: &[&str]) -> Output {
+    queria_in("project", arguments)
 }
 
 fn passes(output: &Output) {
@@ -26,6 +30,39 @@ fn mysql_makes_the_same_file() {
     passes(&queria(&["check", "--docker", "mysql:8.4"]));
 }
 
+/// `queria-postgres/tests/generated.rs` compiles that file. This needs a server, as its other
+/// tests do.
+#[test]
+#[cfg(feature = "postgres")]
+fn postgres_makes_the_file() {
+    let url = std::env::var("QUERIA_POSTGRES_URL").expect("QUERIA_POSTGRES_URL");
+    passes(&queria_in("postgres", &["check", "--server", &url]));
+    // A mistake in a migration leaves no database behind.
+    let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mistake");
+    let write = |path: &str, text: &str| {
+        let path = project.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[dependencies]\nqueria-postgres = \"0.2\"\n");
+    write("migrations/V1__a.sql", "CREATE TABLE a (\n  id nothing\n);");
+    let program = env!("CARGO_BIN_EXE_queria");
+    let check = ["check", "--server", &url];
+    let output = Command::new(program).args(check).current_dir(&project).output().unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("`V1__a.sql`, line 2: type \"nothing\" does not exist"), "{error}");
+    assert!(!error.contains("can't drop"), "{error}");
+}
+
+/// Set `QUERIA_POSTGRES_IMAGE` to try another version.
+#[test]
+#[ignore = "needs Docker"]
+#[cfg(feature = "postgres")]
+fn postgres_makes_the_same_file_in_docker() {
+    let image = std::env::var("QUERIA_POSTGRES_IMAGE").unwrap_or("postgres:18".to_owned());
+    passes(&queria_in("postgres", &["check", "--docker", &image]));
+}
+
 #[test]
 fn mistakes_are_explained() {
     let error = |arguments: &[&str]| {
@@ -36,6 +73,8 @@ fn mistakes_are_explained() {
     assert!(error(&["make"]).contains("unknown command `make`"));
     assert!(error(&["check", "--config", "no.toml"]).contains("no.toml doesn't exist"));
     assert!(error(&["check", "--docker"]).contains("--docker needs a value"));
+    let both = ["check", "--docker", "a", "--database", "b"];
+    assert!(error(&both).contains("choose one of"));
 }
 
 #[test]

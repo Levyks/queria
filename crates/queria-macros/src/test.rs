@@ -12,12 +12,21 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
         return Err(Error::new_spanned(&function.sig, message));
     }
     let migrations = if args.is_empty() { quote!(&[]) } else { quote!(#args) };
+    let run = match function.sig.asyncness {
+        Some(_) => quote! {
+            async fn run(#inputs) #output #block
+            #rt::async_test(#migrations, run)
+        },
+        None => quote! {
+            fn run(#inputs) #output #block
+            run(#rt::test_database(#migrations))
+        },
+    };
     Ok(quote! {
         #(#attrs)*
         #[::core::prelude::v1::test]
         fn #name() #output {
-            fn run(#inputs) #output #block
-            run(#rt::test_database(#migrations))
+            #run
         }
     })
 }

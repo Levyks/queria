@@ -3,19 +3,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use queria::schema::{Column, Schema, Table};
 use queria::{Error, Kind, Result};
-
-use queria_mysql_dialect::{Column, Schema, Table};
 
 /// What the generated code should look like.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// The crate of the adapter: `queria_trixdb` or `queria_mysql`.
+    /// The crate of the adapter, such as `queria_trixdb`.
     pub adapter: String,
     /// Only these tables. Empty means all of them.
     pub tables: Vec<String>,
-    /// Rust types for columns, such as `changes.state` to `crate::State`.
+    /// Rust types for columns, such as `changes.state` to `crate::State`, or for every
+    /// column of an enum of the database.
     pub types: BTreeMap<String, String>,
+    /// Columns that are never NULL, though the database doesn't say so.
+    pub not_null: Vec<String>,
     /// Derives for every struct, besides `Clone`, `Debug` and `PartialEq`.
     pub derive: Vec<String>,
     /// Migration files to embed, by their path from the generated file.
@@ -35,16 +37,23 @@ pub fn generate(schema: &Schema, options: &Options) -> Result<String> {
     if !options.tables.is_empty() {
         tables.retain(|name, _| options.tables.iter().any(|t| t.eq_ignore_ascii_case(name)));
     }
-    let mut types = BTreeMap::new();
-    for (column, ty) in &options.types {
-        let exists = column.rsplit_once('.').is_some_and(|(table, column)| {
+    let exists = |path: &str| {
+        path.rsplit_once('.').is_some_and(|(table, column)| {
             let table = schema.tables.get(&table.to_lowercase());
             table.is_some_and(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)))
-        });
-        if !exists {
-            problems.push(format!("column `{column}`, which has a type, doesn't exist"));
+        })
+    };
+    let columns = || schema.tables.values().flat_map(|t| &t.columns);
+    let is_enum = |name: &str| columns().any(|c| enum_name(c) == Some(name));
+    let mut types = BTreeMap::new();
+    for (name, ty) in &options.types {
+        if !exists(name) && !is_enum(name) {
+            problems.push(format!("column `{name}`, which has a type, doesn't exist"));
         }
-        types.insert(column.to_lowercase(), ty.as_str());
+        types.insert(name.to_lowercase(), ty.as_str());
+    }
+    for column in options.not_null.iter().filter(|c| !exists(c)) {
+        problems.push(format!("column `{column}` in `not-null` doesn't exist"));
     }
     if !problems.is_empty() {
         return Err(Error::Schema(problems));
@@ -63,14 +72,32 @@ pub fn generate(schema: &Schema, options: &Options) -> Result<String> {
         names.insert(key.as_str(), chosen);
     }
 
+    // An enum of the database is one type, however many columns have it.
+    let mut enums = BTreeMap::new();
+    for column in tables.values().flat_map(|t| &t.columns) {
+        let Some(name) = enum_name(column) else { continue };
+        if types.contains_key(&name.to_lowercase()) || enums.contains_key(name) {
+            continue;
+        }
+        let mut chosen = pascal(name.rsplit('.').next().unwrap_or(name));
+        if used.contains(&chosen) {
+            chosen = pascal(name);
+        }
+        while !used.insert(chosen.clone()) {
+            chosen.push_str("Enum");
+        }
+        enums.insert(name, chosen);
+    }
+
     let adapter = &options.adapter;
     let mut out = format!(
         "// Written by `queria generate` from the database's schema. Changes here are lost.\n\n\
          use {adapter}::prelude::*;\n"
     );
-    let writer = Writer { tables: &tables, names: &names, types: &types, options };
+    let writer = Writer { tables: &tables, names: &names, types: &types, enums: &enums, options };
+    let mut written = BTreeSet::new();
     for (key, table) in &tables {
-        writer.table(&mut out, table, &names[key.as_str()]);
+        writer.table(&mut out, table, &names[key.as_str()], &mut written);
     }
     let _ = writeln!(out, "\n/// Every table above, for `check_schema`.");
     let _ = writeln!(out, "pub const TABLES: &[&{adapter}::TableInfo] = &[");
@@ -96,6 +123,8 @@ struct Writer<'a> {
     tables: &'a BTreeMap<&'a String, &'a Table>,
     names: &'a BTreeMap<&'a str, Names>,
     types: &'a BTreeMap<String, &'a str>,
+    /// The Rust names of the database's enums.
+    enums: &'a BTreeMap<&'a str, String>,
     options: &'a Options,
 }
 
@@ -106,8 +135,20 @@ struct Linked {
     names: BTreeSet<String>,
 }
 
-impl Writer<'_> {
-    fn table(&self, out: &mut String, table: &Table, names: &Names) {
+/// The name of a column's type, if it is an enum that has one.
+fn enum_name(column: &Column) -> Option<&str> {
+    column.type_name.as_deref().filter(|_| column.values.is_some())
+}
+
+impl<'a> Writer<'a> {
+    /// `written` has the enums that are in the file already.
+    fn table(
+        &self,
+        out: &mut String,
+        table: &'a Table,
+        names: &Names,
+        written: &mut BTreeSet<&'a str>,
+    ) {
         let Names { row, cols, .. } = names;
         let mut enums = String::new();
         out.push('\n');
@@ -122,6 +163,16 @@ impl Writer<'_> {
         let mut linked = Linked::default();
         for column in &table.columns {
             let field = field_name(&column.name);
+            let chosen = self.chosen_type(table, column);
+            let Some(ty) = chosen.or_else(|| self.usual_type(column, row)) else {
+                let ty = &column.column_type;
+                let _ = writeln!(
+                    out,
+                    "    // `{}` is left out: the type {ty} can't be read.",
+                    column.name
+                );
+                continue;
+            };
             docs(out, "    ", &column.comment);
             if table.key.contains(&column.name) {
                 out.push_str("    #[key]\n");
@@ -135,25 +186,44 @@ impl Writer<'_> {
                 let _ = writeln!(out, "    #[column(\"{}\")]", column.name);
             }
             self.link(out, table, names, column, &field, &mut linked);
-            let ty = match (self.chosen_type(table, &column.name), enum_values(column)) {
-                (Some(ty), _) => ty.to_owned(),
-                (None, Some(values)) => {
-                    let name = format!("{row}{}", pascal(&column.name));
-                    self.values(&mut enums, &name, table, column, &values);
-                    name
-                }
-                (None, None) => rust_type(column).to_owned(),
-            };
-            let ty = if column.nullable { format!("Option<{ty}>") } else { ty };
+            self.values(&mut enums, table, column, row, written);
+            let path = format!("{}.{}", table.name, column.name);
+            let not_null = self.options.not_null.iter().any(|c| c.eq_ignore_ascii_case(&path));
+            let nullable = column.nullable != Some(false) && !not_null;
+            let ty = if nullable { format!("Option<{ty}>") } else { ty };
             let _ = writeln!(out, "    pub {field}: {ty},");
         }
         out.push_str("}\n");
         out.push_str(&enums);
     }
 
-    /// The type from the configuration. A column that refers to another has its type, unless
-    /// it was given one too.
-    fn chosen_type(&self, table: &Table, column: &str) -> Option<&str> {
+    /// The type from the configuration.
+    fn chosen_type(&self, table: &Table, column: &Column) -> Option<String> {
+        if let Some(ty) = self.column_type(table, &column.name) {
+            return Some(ty.to_owned());
+        }
+        let ty = self.types.get(&enum_name(column)?.to_lowercase())?;
+        Some(if column.array { format!("Vec<{ty}>") } else { (*ty).to_owned() })
+    }
+
+    /// The type without a configuration, or `None` if nothing can hold the column.
+    fn usual_type(&self, column: &Column, row: &str) -> Option<String> {
+        if column.values.is_none() {
+            return rust_type(column);
+        }
+        let name = self.enum_type(column, row);
+        Some(if column.array { format!("Vec<{name}>") } else { name })
+    }
+
+    /// The Rust name for an enum. If it has none in the database, it belongs to its column.
+    fn enum_type(&self, column: &Column, row: &str) -> String {
+        let named = enum_name(column).and_then(|name| self.enums.get(name));
+        named.cloned().unwrap_or_else(|| format!("{row}{}", pascal(&column.name)))
+    }
+
+    /// The type given to a column. One that refers to another has its type, unless it was
+    /// given one too.
+    fn column_type(&self, table: &Table, column: &str) -> Option<&str> {
         let (mut table, mut column) = (table, column);
         // Links can form a circle.
         for _ in 0..10 {
@@ -219,18 +289,34 @@ impl Writer<'_> {
         let _ = writeln!(out, "    #[belongs_to({}{options})]", self.names[key.as_str()].row);
     }
 
-    /// The Rust enum for an `ENUM` column.
+    /// The Rust enum for a column, if it needs one that isn't there yet.
     fn values(
         &self,
         out: &mut String,
-        name: &str,
         table: &Table,
-        column: &Column,
-        values: &[String],
+        column: &'a Column,
+        row: &str,
+        written: &mut BTreeSet<&'a str>,
     ) {
-        let _ = writeln!(out, "\n/// The values of `{}.{}`.", table.name, column.name);
+        let Some(values) = &column.values else { return };
+        if self.chosen_type(table, column).is_some() {
+            return;
+        }
+        let named = enum_name(column);
+        if named.is_some_and(|name| !written.insert(name)) {
+            return;
+        }
+        let name = self.enum_type(column, row);
+        let _ = match named {
+            Some(name) => writeln!(out, "\n/// The values of the type `{name}`."),
+            None => writeln!(out, "\n/// The values of `{}.{}`.", table.name, column.name),
+        };
         let own = ["Clone", "Copy", "Debug", "PartialEq", "Eq", "Hash", "SqlEnum"];
-        let _ = writeln!(out, "#[derive({})]\npub enum {name} {{", self.derives(&own));
+        let _ = writeln!(out, "#[derive({})]", self.derives(&own));
+        if let Some(name) = named {
+            let _ = writeln!(out, "#[sql(type = {name:?})]");
+        }
+        let _ = writeln!(out, "pub enum {name} {{");
         let mut used = BTreeSet::new();
         for value in values {
             let mut variant = pascal(value);
@@ -253,31 +339,6 @@ fn docs(out: &mut String, indent: &str, comment: &str) {
     for line in comment.lines() {
         let _ = writeln!(out, "{indent}/// {line}");
     }
-}
-
-/// The values in `enum('a','it''s')`.
-fn enum_values(column: &Column) -> Option<Vec<String>> {
-    if column.data_type != "enum" {
-        return None;
-    }
-    let list = column.column_type.split_once('(')?.1.strip_suffix(')')?;
-    let mut values = Vec::new();
-    let mut chars = list.chars().peekable();
-    while chars.next()? == '\'' {
-        let mut value = String::new();
-        loop {
-            match chars.next()? {
-                '\'' if chars.next_if_eq(&'\'').is_some() => value.push('\''),
-                '\'' => break,
-                c => value.push(c),
-            }
-        }
-        values.push(value);
-        if chars.next().is_none() {
-            break;
-        }
-    }
-    Some(values)
 }
 
 struct Names {
@@ -360,20 +421,30 @@ fn field_name(column: &str) -> String {
     name
 }
 
-fn rust_type(column: &Column) -> &'static str {
-    let unsigned = column.column_type.to_lowercase().contains("unsigned");
-    match column.kinds()[0] {
+/// The usual type for a column, or `None` if none can hold it.
+fn rust_type(column: &Column) -> Option<String> {
+    let ty = match column.kinds.first()? {
+        Kind::Int if column.unsigned => "u64",
+        Kind::Array(of) => return Some(format!("Vec<{}>", rust_name(**of))),
+        kind => rust_name(*kind),
+    };
+    Some(ty.to_owned())
+}
+
+fn rust_name(kind: Kind) -> &'static str {
+    match kind {
         Kind::Bool => "bool",
-        Kind::Int if unsigned => "u64",
         Kind::Int => "i64",
         Kind::Float => "f64",
         Kind::Decimal => "rust_decimal::Decimal",
-        Kind::Text => "String",
+        Kind::Text | Kind::Named(_) | Kind::Array(_) => "String",
         Kind::Bytes => "Vec<u8>",
         Kind::Uuid => "uuid::Uuid",
         Kind::Date => "jiff::civil::Date",
         Kind::Time => "jiff::civil::Time",
-        Kind::DateTime | Kind::Timestamp => "jiff::civil::DateTime",
+        Kind::DateTime => "jiff::civil::DateTime",
+        Kind::Timestamp => "jiff::Timestamp",
+        Kind::Json => "serde_json::Value",
     }
 }
 
@@ -392,19 +463,5 @@ mod tests {
         assert_eq!(field_name("self"), "self_");
         assert_eq!(field_name("2nd-name"), "_2nd_name");
         assert_eq!(Names::new("meter_load").row, "MeterLoadRow");
-    }
-
-    #[test]
-    fn enums() {
-        let column = Column {
-            name: "state".into(),
-            data_type: "enum".into(),
-            column_type: "enum('Pending','it''s, ok','')".into(),
-            nullable: false,
-            default: false,
-            generated: false,
-            comment: String::new(),
-        };
-        assert_eq!(enum_values(&column).unwrap(), ["Pending", "it's, ok", ""]);
     }
 }

@@ -27,6 +27,14 @@ impl TableInfo {
     pub fn key(&self) -> impl Iterator<Item = &'static str> {
         self.columns.iter().filter(|c| c.key).map(|c| c.name)
     }
+
+    /// The column whose value `insert!(...).id(db)` returns: the generated key, or else the
+    /// first generated column. `#[table]` chooses its type the same way.
+    pub fn generated(&self) -> Option<&'static ColumnInfo> {
+        let mut generated = self.columns.iter().filter(|c| c.generated);
+        let first = generated.clone().next();
+        generated.find(|c| c.key).or(first)
+    }
 }
 
 /// What a query lambda receives: a table's stand-in, or a tuple of them after a join.

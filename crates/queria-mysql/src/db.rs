@@ -1,13 +1,10 @@
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Params, Pool};
+use queria::transaction::{self, Begin, BoxFuture};
 use queria::{
-    Backend, Cells, Dialect, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
+    Backend, Cells, Dialect, Done, Error, Reader, Result, Statement, Task, Value, Writer,
 };
 
 use crate::convert::{commit_error, error, from_wire, to_wire};
@@ -17,7 +14,7 @@ use crate::convert::{commit_error, error, from_wire, to_wire};
 pub struct MySql;
 
 impl Backend for MySql {
-    type Output<'a, T: Send + 'a> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+    type Output<'a, T: Send + 'a> = BoxFuture<'a, T>;
     const DIALECT: &'static dyn Dialect = &queria_mysql_dialect::MySql { rows_per_insert: 500 };
 }
 
@@ -99,48 +96,18 @@ impl Db {
         E: From<Error>,
         F: Future<Output = Result<T, E>>,
     {
-        const ATTEMPTS: u32 = 10;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let tx = self.begin().await?;
-            let result = f(tx.share()).await;
-            let conflict = tx.0.conflict.load(Ordering::Relaxed);
-            let error = match result {
-                Ok(value) => match tx.commit().await {
-                    Ok(()) => return Ok(value),
-                    Err(e) if !is_conflict(&e) => return Err(e.into()),
-                    Err(e) => e.into(),
-                },
-                Err(e) => {
-                    let undone = tx.rollback().await;
-                    if !conflict {
-                        return Err(e);
-                    }
-                    undone?;
-                    e
-                }
-            };
-            if attempt == ATTEMPTS {
-                return Err(error);
-            }
-            // Gives the other transaction time to finish: 0, 1, 2, 4, ... ms.
-            tokio::time::sleep(Duration::from_millis((1 << attempt >> 2).min(100))).await;
-        }
+        transaction::write(self, self.kind(), f).await
     }
 
     /// Starts a transaction to end with [`WriteTx::commit`]. Dropping it undoes it.
     ///
     /// Prefer [`Db::write`], which also tries again after a conflict.
     pub async fn begin(&self) -> Result<WriteTx> {
-        let isolation = self.serializable.then_some("SERIALIZABLE");
-        let connection = Connection::start(&self.pool, isolation, "START TRANSACTION").await?;
-        Ok(WriteTx(Arc::new(Shared {
-            connection: tokio::sync::Mutex::new(Some(connection)),
-            after_commit: Mutex::default(),
-            conflict: AtomicBool::new(false),
-            savepoints: AtomicU32::new(0),
-        })))
+        transaction::begin(self, self.kind()).await
+    }
+
+    fn kind(&self) -> Begin {
+        if self.serializable { Begin::Serializable } else { Begin::Write }
     }
 
     /// Runs several reads that see the same moment, whatever others write meanwhile:
@@ -158,15 +125,26 @@ impl Db {
         E: From<Error>,
         F: Future<Output = Result<T, E>>,
     {
-        let start = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
-        let connection = Connection::start(&self.pool, Some("REPEATABLE READ"), start).await?;
-        let shared = Arc::new(tokio::sync::Mutex::new(Some(connection)));
-        let result = f(ReadTx(Arc::clone(&shared))).await;
-        if let Some(connection) = shared.lock().await.take() {
-            // There is nothing to lose. If this fails, the connection isn't used again.
-            let _ = connection.end("COMMIT").await;
-        }
-        result
+        transaction::read(self, f).await
+    }
+}
+
+/// A transaction that can only read. See [`Db::read`].
+pub type ReadTx = transaction::ReadTx<Connection>;
+
+/// A transaction. See [`Db::write`].
+///
+/// Calls made at the same time, as with `join!`, wait for each other: a transaction is on
+/// one connection.
+pub type WriteTx = transaction::WriteTx<Connection>;
+
+impl transaction::Pool for Db {
+    type Connection = Connection;
+
+    async fn connection(&self) -> Result<Connection> {
+        let mut conn = self.pool.get_conn().await.map_err(error)?;
+        conn.reset_connection(true);
+        Ok(Connection { conn, altered: false })
     }
 }
 
@@ -176,225 +154,95 @@ impl Db {
 /// an open transaction and forgets variables, but also every prepared statement. So
 /// whatever stops halfway, such as a cancelled future, leaves nothing for the next user,
 /// and usually the statements stay.
-struct Connection {
+pub struct Connection {
     conn: Conn,
     /// Some statement may have changed how later ones behave.
     altered: bool,
 }
 
 impl Connection {
-    async fn get(pool: &Pool) -> Result<Self> {
-        let mut conn = pool.get_conn().await.map_err(error)?;
-        conn.reset_connection(true);
-        Ok(Connection { conn, altered: false })
-    }
-
-    async fn start(pool: &Pool, isolation: Option<&str>, start: &str) -> Result<Self> {
-        let mut connection = Connection::get(pool).await?;
-        if let Some(level) = isolation {
-            // Only for the next transaction.
-            connection.control(&format!("SET TRANSACTION ISOLATION LEVEL {level}")).await?;
-        }
-        connection.control(start).await?;
-        Ok(connection)
-    }
-
-    async fn control(&mut self, sql: &str) -> Result<()> {
+    async fn command(&mut self, sql: &str) -> Result<()> {
         self.conn.query_drop(sql).await.map_err(error)
     }
 
-    /// Ends a transaction with `COMMIT` or `ROLLBACK`.
     async fn end(mut self, how: &str) -> Result<()> {
         self.conn.query_drop(how).await.map_err(commit_error)?;
-        self.finished();
+        transaction::Connection::release(self);
         Ok(())
+    }
+}
+
+impl transaction::Connection for Connection {
+    // Only the failed statement is undone.
+    const FAILURE_SPOILS: bool = false;
+
+    async fn begin(&mut self, begin: Begin) -> Result<()> {
+        // The level is only for the next transaction.
+        let (level, start) = match begin {
+            Begin::Write => (None, "START TRANSACTION"),
+            Begin::Serializable => (Some("SERIALIZABLE"), "START TRANSACTION"),
+            Begin::Read => {
+                (Some("REPEATABLE READ"), "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            }
+        };
+        if let Some(level) = level {
+            self.command(&format!("SET TRANSACTION ISOLATION LEVEL {level}")).await?;
+        }
+        self.command(start).await
+    }
+
+    async fn savepoint(&mut self, command: &str) -> Result<()> {
+        self.command(command).await
+    }
+
+    async fn run<K: Task>(&mut self, task: K) -> Result<K::Output> {
+        drive(self, task).await
+    }
+
+    async fn commit(self) -> Result<()> {
+        self.end("COMMIT").await
+    }
+
+    async fn rollback(self) -> Result<()> {
+        self.end("ROLLBACK").await
+    }
+
+    async fn end_read(self) {
+        // If this fails, the connection isn't used again.
+        let _ = self.end("COMMIT").await;
     }
 
     /// Outside a transaction, nothing is left open.
-    fn finished(mut self) {
+    fn release(mut self) {
         self.conn.reset_connection(self.altered);
     }
 }
 
-fn is_conflict(error: &Error) -> bool {
-    matches!(error.kind(), Some(ErrorKind::Conflict))
-}
-
-/// A transaction that can only read. See [`Db::read`].
-pub struct ReadTx(Arc<tokio::sync::Mutex<Option<Connection>>>);
-
-/// A transaction. See [`Db::write`].
-///
-/// Calls made at the same time, as with `join!`, wait for each other: a transaction is on
-/// one connection.
-pub struct WriteTx(Arc<Shared>);
-
-struct Shared {
-    /// `None` once it has ended.
-    connection: tokio::sync::Mutex<Option<Connection>>,
-    after_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    /// Some statement failed because of another transaction.
-    conflict: AtomicBool,
-    /// How many `nested` are running. If one is cancelled, it stays counted, and what it
-    /// did must not be saved.
-    savepoints: AtomicU32,
-}
-
-/// The handle was kept somewhere after its closure returned.
-fn ended() -> Error {
-    Error::Unsupported("this transaction has ended".to_owned())
-}
-
-struct Savepoint {
-    depth: u32,
-    /// How many `after_commit` there were.
-    actions: usize,
-}
-
-impl WriteTx {
-    /// Does something once this transaction is saved, such as notifying someone. It is
-    /// forgotten if the transaction is undone or tried again.
-    pub fn after_commit(&self, action: impl FnOnce() + Send + 'static) {
-        self.actions().push(Box::new(action));
-    }
-
-    fn actions(&self) -> std::sync::MutexGuard<'_, Vec<Box<dyn FnOnce() + Send>>> {
-        self.0.after_commit.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Saves everything.
-    pub async fn commit(self) -> Result<()> {
-        if self.0.conflict.load(Ordering::Relaxed) {
-            return Err(Error::lost_conflict());
-        }
-        if self.0.savepoints.load(Ordering::Relaxed) > 0 {
-            let message = "part of this transaction was cancelled halfway, so it can't be saved";
-            return Err(Error::Unsupported(message.to_owned()));
-        }
-        self.take().await?.end("COMMIT").await?;
-        let actions = std::mem::take(&mut *self.actions());
-        actions.into_iter().for_each(|action| action());
-        Ok(())
-    }
-
-    /// Undoes everything. So does dropping it, a little later.
-    pub async fn rollback(self) -> Result<()> {
-        self.take().await?.end("ROLLBACK").await
-    }
-
-    fn share(&self) -> WriteTx {
-        WriteTx(Arc::clone(&self.0))
-    }
-
-    async fn take(&self) -> Result<Connection> {
-        self.0.connection.lock().await.take().ok_or_else(ended)
-    }
-
-    /// Runs part of a transaction that can fail on its own: an error undoes only what the
-    /// closure did. Don't run two at the same time.
-    pub async fn nested<T, E, F>(&self, f: impl FnOnce(WriteTx) -> F) -> Result<T, E>
-    where
-        E: From<Error>,
-        F: Future<Output = Result<T, E>>,
-    {
-        let savepoint = self.open_savepoint().await?;
-        let result = f(self.share()).await;
-        self.close_savepoint(savepoint, result.is_ok()).await?;
-        result
-    }
-
-    async fn open_savepoint(&self) -> Result<Savepoint> {
-        let depth = self.0.savepoints.fetch_add(1, Ordering::Relaxed) + 1;
-        let actions = self.actions().len();
-        self.control(format!("SAVEPOINT queria_{depth}")).await?;
-        Ok(Savepoint { depth, actions })
-    }
-
-    async fn close_savepoint(&self, savepoint: Savepoint, keep: bool) -> Result<()> {
-        let Savepoint { depth, actions } = savepoint;
-        // After a conflict, nothing of this transaction will be saved.
-        if !self.0.conflict.load(Ordering::Relaxed) {
-            if !keep {
-                self.actions().truncate(actions);
-                self.control(format!("ROLLBACK TO SAVEPOINT queria_{depth}")).await?;
-            }
-            self.control(format!("RELEASE SAVEPOINT queria_{depth}")).await?;
-        }
-        self.0.savepoints.fetch_sub(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn drive<K: Task>(&self, task: K) -> Result<K::Output> {
-        if self.0.conflict.load(Ordering::Relaxed) {
-            return Err(Error::lost_conflict());
-        }
-        let result = {
-            let mut connection = self.0.connection.lock().await;
-            drive(connection.as_mut().ok_or_else(ended)?, task).await
-        };
-        if result.as_ref().is_err_and(is_conflict) {
-            self.0.conflict.store(true, Ordering::Relaxed);
-        }
-        result
-    }
-
-    async fn control(&self, sql: String) -> Result<()> {
-        let mut connection = self.0.connection.lock().await;
-        connection.as_mut().ok_or_else(ended)?.control(&sql).await
-    }
-}
-
 impl Reader<MySql> for &Db {
-    fn run<'a, K: Task + 'a>(self, task: K) -> <MySql as Backend>::Output<'a, K::Output>
+    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(async move {
-            if !task.atomic() {
-                let mut connection = Connection::get(&self.pool).await?;
-                let result = drive(&mut connection, task).await;
-                connection.finished();
-                return result;
-            }
-            let mut connection = Connection::start(&self.pool, None, "START TRANSACTION").await?;
-            let output = match drive(&mut connection, task).await {
-                Ok(output) => output,
-                Err(e) => {
-                    // If this fails too, resetting the connection undoes it.
-                    let _ = connection.end("ROLLBACK").await;
-                    return Err(e);
-                }
-            };
-            connection.end("COMMIT").await?;
-            Ok(output)
-        })
+        Box::pin(transaction::run(self, task))
     }
 }
 impl Writer<MySql> for &Db {}
 
 impl Reader<MySql> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> <MySql as Backend>::Output<'a, K::Output>
+    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(async move { drive(self.0.lock().await.as_mut().ok_or_else(ended)?, task).await })
+        Box::pin(self.run_task(task))
     }
 }
 
 impl Reader<MySql> for &WriteTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> <MySql as Backend>::Output<'a, K::Output>
+    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(async move {
-            if !task.atomic() {
-                return self.drive(task).await;
-            }
-            let savepoint = self.open_savepoint().await?;
-            let result = self.drive(task).await;
-            self.close_savepoint(savepoint, result.is_ok()).await?;
-            result
-        })
+        Box::pin(self.run_task(task))
     }
 }
 impl Writer<MySql> for &WriteTx {}
@@ -428,7 +276,7 @@ async fn execute(
     }
     let params = match params.len() {
         0 => Params::Empty,
-        _ => Params::Positional(params.into_iter().map(to_wire).collect()),
+        _ => Params::Positional(params.into_iter().map(to_wire).collect::<Result<_>>()?),
     };
     // Prepared once for each connection, which keeps the latest ones.
     let result = connection.exec_iter(sql, params).await;

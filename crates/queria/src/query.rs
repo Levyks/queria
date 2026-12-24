@@ -6,13 +6,15 @@ use crate::expr::{Assign, Cond, Expr, IntoCond, Operand, Order, OrderBy};
 use crate::group::{Group, GroupKey, Totals};
 use crate::link::{Children, WithMany};
 use crate::node::{Body, Join, Node, Source, Subquery, Tree};
-use crate::render::Backend;
+use crate::render::{Backend, Returning};
 use crate::select::{Decode, Select};
 use crate::table::{Cols, Table};
 use crate::task::{
-    self, Change, Collect, Each, ExactlyOne, Fetch, First, Optional, Reader, Statement, Writer,
+    self, Atomic, Change, Collect, Each, ExactlyOne, Fetch, First, Optional, Reader, Statement,
+    Writer,
 };
 use crate::value::{Number, SqlType};
+use crate::write::Written;
 
 /// A query that hasn't run. It is a value: clone it, return it, or extend it in an `if`.
 ///
@@ -79,8 +81,8 @@ impl<T: Table> Query<T> {
         D: Writer<T::Backend> + 'a,
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        let statement = self.update_statement(f(self.cols));
-        db.run(Change { statement, affected: 0, atomic: false, finish: Ok })
+        let statement = self.update_statement(f(self.cols), &[]);
+        db.run(Change { statement, affected: 0, atomic: Atomic::No, finish: Ok })
     }
 
     /// Like `update`, for one row at most. Returns whether there was one. If several
@@ -94,13 +96,14 @@ impl<T: Table> Query<T> {
         D: Writer<T::Backend> + 'a,
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        let statement = self.update_statement(f(self.cols));
-        db.run(Change { statement, affected: 0, atomic: true, finish: at_most_one })
+        let statement = self.update_statement(f(self.cols), &[]);
+        db.run(Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one })
     }
 
     fn update_statement(
         &self,
         set: impl IntoIterator<Item = Assign<T::Backend>>,
+        returning: &[Tree],
     ) -> Option<Result<Statement>> {
         let mut list = Vec::new();
         for assign in set {
@@ -114,7 +117,7 @@ impl<T: Table> Query<T> {
             // Every assignment was behind an `if` that was false.
             return None;
         }
-        Some(task::renderer::<T::Backend>().update(&self.body, &list))
+        Some(task::renderer::<T::Backend>().update(&self.body, &list, returning))
     }
 
     /// Deletes the matching rows and returns how many there were. The query needs a
@@ -123,8 +126,8 @@ impl<T: Table> Query<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let statement = Some(task::renderer::<T::Backend>().delete(&self.body));
-        db.run(Change { statement, affected: 0, atomic: false, finish: Ok })
+        let statement = Some(task::renderer::<T::Backend>().delete(&self.body, &[]));
+        db.run(Change { statement, affected: 0, atomic: Atomic::No, finish: Ok })
     }
 
     /// Like `delete`, for one row at most. If several match, none is deleted and this is
@@ -133,8 +136,63 @@ impl<T: Table> Query<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let statement = Some(task::renderer::<T::Backend>().delete(&self.body));
-        db.run(Change { statement, affected: 0, atomic: true, finish: at_most_one })
+        let statement = Some(task::renderer::<T::Backend>().delete(&self.body, &[]));
+        db.run(Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one })
+    }
+
+    /// Chooses what an update or delete returns of each row, in the same statement:
+    /// `changes().filter(...).returning(|c| c.seq).update(db, |c| [...])`.
+    pub fn returning<S>(self, f: impl FnOnce(T) -> S) -> Changed<T, S::Out>
+    where
+        T::Backend: Returning,
+        S: Select<T::Backend>,
+    {
+        let mut columns = Vec::new();
+        let decoder = Arc::new(f(self.cols).columns(&mut columns));
+        Changed { query: self, columns, decoder }
+    }
+}
+
+/// An update or delete that returns something of each row. Made by [`Query::returning`].
+#[must_use = "this does nothing until `update` or `delete`"]
+pub struct Changed<T, R> {
+    query: Query<T>,
+    columns: Vec<Tree>,
+    decoder: Arc<dyn Decode<Out = R>>,
+}
+
+impl<T: Table, R: Send + 'static> Changed<T, R> {
+    /// Changes the matching rows and returns what was asked of each, as it is afterwards.
+    /// The query needs a filter, or `everything`.
+    pub fn update<'a, D, I>(
+        self,
+        db: D,
+        f: impl FnOnce(T) -> I,
+    ) -> <T::Backend as Backend>::Output<'a, Vec<R>>
+    where
+        D: Writer<T::Backend> + 'a,
+        I: IntoIterator<Item = Assign<T::Backend>>,
+    {
+        let statement = self.query.update_statement(f(self.query.cols), &self.columns);
+        db.run(self.written(statement))
+    }
+
+    /// Deletes the matching rows and returns what was asked of each. The query needs a
+    /// filter, or `everything`.
+    pub fn delete<'a, D>(self, db: D) -> <T::Backend as Backend>::Output<'a, Vec<R>>
+    where
+        D: Writer<T::Backend> + 'a,
+    {
+        let statement = task::renderer::<T::Backend>().delete(&self.query.body, &self.columns);
+        db.run(self.written(Some(statement)))
+    }
+
+    fn written(self, statement: Option<Result<Statement>>) -> Written<R, Vec<R>> {
+        Written {
+            statements: statement.into_iter().collect(),
+            decoder: self.decoder,
+            collect: Vec::new(),
+        }
     }
 }
 

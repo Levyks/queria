@@ -1,5 +1,5 @@
 use queria::function::Function;
-use queria::{Conflict, Dialect, Kind, NullOrder, quote};
+use queria::{Conflict, Dialect, Kind, LimitedWrites, NullOrder, quote};
 
 /// The SQL that MySQL 8 understands.
 #[derive(Debug)]
@@ -25,12 +25,12 @@ impl Dialect for MySql {
         " LIMIT 9223372036854775807"
     }
 
-    fn rows_per_insert(&self) -> usize {
-        self.rows_per_insert
+    fn rows_per_insert(&self, left: usize, _: bool) -> usize {
+        left.min(self.rows_per_insert)
     }
 
-    fn limited_writes(&self) -> bool {
-        true
+    fn limited_writes(&self) -> LimitedWrites {
+        LimitedWrites::Native
     }
 
     fn conflict(&self, sql: &mut String, conflict: &Conflict<'_>) {
@@ -54,7 +54,7 @@ impl Dialect for MySql {
         }
     }
 
-    fn function(&self, function: Function) -> &'static str {
+    fn function(&self, function: Function, _: Kind) -> &'static str {
         match function {
             Function::Lower => "LOWER({0})",
             Function::Upper => "UPPER({0})",

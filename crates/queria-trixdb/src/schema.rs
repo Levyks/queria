@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use queria::{Reader as _, Result, TableInfo};
-use queria_mysql_dialect::{Migrate, Migration, ReadSchema, Schema};
+use queria::schema::Schema;
+use queria::{Migration, Reader as _, Result, TableInfo};
+use queria_mysql_dialect::{Migrate, ReadSchema};
 
 use crate::Db;
 use crate::convert::error;

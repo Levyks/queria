@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use config::Config;
+use config::{Config, Engine};
 
 const HELP: &str = "\
 Writes Rust structs for the tables that your SQL migrations make.
@@ -18,9 +18,11 @@ Writes Rust structs for the tables that your SQL migrations make.
 queria generate    writes the file
 queria check       fails if the file isn't up to date, for CI
 
-The migrations run on TrixDB inside this program, unless you choose another database:
+For TrixDB and MySQL, the migrations run on TrixDB inside this program, and for Postgres on a
+container. To choose another database:
   --docker <image>     on a new container, such as mysql:8.4, removed afterwards
-  --database <url>     doesn't run them, but reads a server as it is
+  --server <url>       on a new database of a server, dropped afterwards
+  --database <url>     doesn't run them, but reads a database as it is
 
   --config <file>      instead of queria.toml, where everything is optional:
 
@@ -29,8 +31,12 @@ The migrations run on TrixDB inside this program, unless you choose another data
     docker = \"mysql:8.4\"               # as --docker
     tables = [\"meters\", \"changes\"]     # only these
     derive = [\"serde::Serialize\"]      # for every struct
+    not-null = [\"active_meters.id\"]    # never NULL, though the database doesn't say so
     [types]
     \"changes.state\" = \"crate::State\"   # your own type for a column";
+
+/// Where the migrations of a Postgres app run, unless another place is chosen.
+const POSTGRES: &str = "postgres:18";
 
 pub type Error = Box<dyn std::error::Error>;
 
@@ -54,7 +60,8 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
         }
         Some(other) => return Err(format!("unknown command `{other}`\n\n{HELP}").into()),
     };
-    let (mut path, mut docker, mut database) = (PathBuf::from("queria.toml"), None, None);
+    let mut path = PathBuf::from("queria.toml");
+    let (mut docker, mut server, mut database) = (None, None, None);
     while let Some(option) = arguments.next() {
         let value = arguments.next().ok_or_else(|| format!("{option} needs a value"))?;
         match option.as_str() {
@@ -65,6 +72,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 }
             }
             "--docker" => docker = Some(value),
+            "--server" => server = Some(value),
             "--database" => database = Some(value),
             other => return Err(format!("unknown option `{other}`\n\n{HELP}").into()),
         }
@@ -72,11 +80,22 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
 
     let mut config = Config::read(&path)?;
     let files = config.sql_files()?;
-    let schema = match (&database, docker.or(config.docker.take())) {
-        (Some(url), _) => engines::server(url)?,
-        (None, Some(image)) => engines::docker(&files, &image)?,
+    let engine = config.engine;
+    if [&docker, &server, &database].into_iter().flatten().count() > 1 {
+        return Err("choose one of --docker, --server and --database".into());
+    }
+    let schema = match (&database, &server, docker.or(config.docker.take())) {
+        (Some(url), _, _) => engines::read(engine, url)?,
+        (_, Some(url), _) => engines::server(engine, &files, url)?,
+        (_, _, Some(image)) => engines::docker(engine, &files, &image)?,
+        (_, _, None) if engine == Engine::Postgres => {
+            eprintln!("running the migrations on {POSTGRES} in Docker");
+            engines::docker(engine, &files, POSTGRES).map_err(|e| {
+                format!("{e}\n\nWithout Docker, use a server you have: --server postgres://...")
+            })?
+        }
         // Its extra types would be of no use to a program for MySQL.
-        (None, None) => engines::trixdb(&files, config.options.adapter != "queria_trixdb")?,
+        (_, _, None) => engines::trixdb(&files, engine == Engine::MySql)?,
     };
     let code = format(generate::generate(&schema, &config.options)?);
     let output = &config.output;

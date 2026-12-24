@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::expr::Assign;
+use crate::expr::{Assign, Col};
 use crate::node::{Node, Source, Tree};
 use crate::query::Query;
-use crate::render::{Backend, Conflict};
-use crate::select::Cells;
+use crate::render::{Backend, Conflict, ConflictTarget, Dialect, Renderer, Returning};
+use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
-use crate::task::{self, Done, Statement, Task, Writer};
+use crate::task::{self, Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
 use crate::value::{SqlType, Value};
 
 /// Rows to insert. Made by `insert!`.
@@ -60,15 +61,16 @@ impl<T: Table> Insert<T> {
         D: Writer<T::Backend> + 'a,
         T::Generated: SqlType,
     {
-        let generated = T::INFO.columns.iter().find(|c| c.generated).map(|c| c.name);
-        let returning = generated.filter(|_| T::Backend::DIALECT.returning());
+        let source = Source::new(T::INFO);
+        let generated = T::INFO.generated().filter(|_| T::Backend::DIALECT.returning());
+        let returning = generated.map(|c| [Tree::new(Node::Column(source, c.name))]);
         let statement = if self.rows.len() == 1 && !self.ignore {
             task::renderer::<T::Backend>().insert(
                 T::INFO,
                 &self.columns,
                 &self.rows,
                 None,
-                returning,
+                returning.as_ref().map(|columns| (source, &columns[..])),
             )
         } else {
             Err(Error::Unsupported("`id` needs an insert of exactly one row".to_owned()))
@@ -77,9 +79,35 @@ impl<T: Table> Insert<T> {
     }
 
     fn task(&self, conflict: Option<&Conflict<'_>>) -> InsertAll {
-        InsertAll {
-            statements: statements::<T::Backend>(T::INFO, &self.columns, &self.rows, conflict),
-            inserted: 0,
+        InsertAll { statements: self.statements(conflict, None), inserted: 0 }
+    }
+
+    fn statements(
+        &self,
+        conflict: Option<&Conflict<'_>>,
+        returning: Option<(Source, &[Tree])>,
+    ) -> VecDeque<Result<Statement>> {
+        let dialect = T::Backend::DIALECT;
+        statements(dialect, T::INFO, &self.columns, &self.rows, conflict, returning)
+    }
+
+    /// Also returns something of each row that was added, such as the values the database
+    /// filled in: `insert!(...).returning(|c| (c.seq, c.at)).one(db)`.
+    pub fn returning<S>(self, f: impl FnOnce(T) -> S) -> InsertReturning<S::Out, T::Backend>
+    where
+        T::Backend: Returning,
+        S: Select<T::Backend>,
+    {
+        let source = Source::new(T::INFO);
+        let mut columns = Vec::new();
+        let decoder = f(T::at(source)).columns(&mut columns);
+        let key: Vec<_> = T::INFO.key().collect();
+        let ignore = Conflict { key: &key, update: &[] };
+        InsertReturning {
+            rows: self.rows.len(),
+            statements: self.statements(self.ignore.then_some(&ignore), Some((source, &columns))),
+            decoder: Arc::new(decoder),
+            of: std::marker::PhantomData,
         }
     }
 
@@ -87,7 +115,61 @@ impl<T: Table> Insert<T> {
     #[doc(hidden)]
     pub fn upsert<const N: usize>(self, keep: impl FnOnce(T) -> [&'static str; N]) -> Upsert<T> {
         let keep = keep(self.cols).to_vec();
-        Upsert { insert: self, keep }
+        Upsert { insert: self, keep, on: T::INFO.key().collect() }
+    }
+}
+
+/// An insert that returns something of each new row. Made by [`Insert::returning`].
+#[must_use = "an insert does nothing until `one` or `to_vec`"]
+pub struct InsertReturning<R, B> {
+    rows: usize,
+    statements: VecDeque<Result<Statement>>,
+    decoder: Arc<dyn Decode<Out = R>>,
+    of: std::marker::PhantomData<fn() -> B>,
+}
+
+impl<R: Send + 'static, B: Backend> InsertReturning<R, B> {
+    /// Inserts one row and returns what was asked of it.
+    pub fn one<'a, D: Writer<B> + 'a>(self, db: D) -> B::Output<'a, R> {
+        let rows = self.rows;
+        let mut task = self.task(ExactlyOne(Optional(None)));
+        if rows != 1 {
+            let message = "`one` needs an insert of exactly one row".to_owned();
+            task.statements = [Err(Error::Unsupported(message))].into();
+        }
+        db.run(task)
+    }
+
+    /// Inserts every row, or none, and returns what was asked of the ones that were added.
+    pub fn to_vec<'a, D: Writer<B> + 'a>(self, db: D) -> B::Output<'a, Vec<R>> {
+        db.run(self.task(Vec::new()))
+    }
+
+    fn task<C: Collect<R>>(self, collect: C) -> Written<R, C> {
+        Written { statements: self.statements, decoder: self.decoder, collect }
+    }
+}
+
+/// Statements that write rows and return something of each.
+pub(crate) struct Written<R, C> {
+    pub statements: VecDeque<Result<Statement>>,
+    pub decoder: Arc<dyn Decode<Out = R>>,
+    pub collect: C,
+}
+
+impl<R: 'static, C: Collect<R>> Task for Written<R, C> {
+    type Output = C::Output;
+    fn atomic(&self) -> Atomic {
+        several(&self.statements)
+    }
+    fn next(&mut self) -> Result<Option<Statement>> {
+        self.statements.pop_front().transpose()
+    }
+    fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {
+        self.collect.push(self.decoder.decode(cells)?)
+    }
+    fn finish(self) -> Result<C::Output> {
+        self.collect.finish()
     }
 }
 
@@ -97,26 +179,69 @@ impl<T: Table> Insert<T> {
 pub struct Upsert<T> {
     insert: Insert<T>,
     keep: Vec<&'static str>,
+    /// The columns that tell whether a row exists.
+    on: Vec<&'static str>,
 }
 
 impl<T: Table> Upsert<T> {
+    /// Chooses the columns that tell whether a row exists, instead of the primary key. They
+    /// need a unique constraint: `upsert!(...).on(|m| m.asset_no).run(db)`.
+    pub fn on<K: Columns<T::Backend>>(mut self, f: impl FnOnce(T) -> K) -> Self
+    where
+        T::Backend: ConflictTarget,
+    {
+        self.on = f(self.insert.cols).names();
+        self
+    }
+
     /// Writes every row, or none.
     pub fn run<'a, D>(self, db: D) -> <T::Backend as Backend>::Output<'a, ()>
     where
         D: Writer<T::Backend> + 'a,
     {
         let key: Vec<_> = T::INFO.key().collect();
-        let update: Vec<_> = self
-            .insert
-            .columns
-            .iter()
-            .copied()
-            .filter(|c| !key.contains(c) && !self.keep.contains(c))
-            .collect();
-        let conflict = Conflict { key: &key, update: &update };
-        db.run(Quiet(self.insert.task(Some(&conflict))))
+        let columns = &self.insert.columns;
+        let fixed = |c: &&str| key.contains(c) || self.on.contains(c) || self.keep.contains(c);
+        let update: Vec<_> = columns.iter().copied().filter(|c| !fixed(c)).collect();
+        let conflict = Conflict { key: &self.on, update: &update };
+        let mut task = self.insert.task(Some(&conflict));
+        let known = !self.on.is_empty() && self.on.iter().all(|c| columns.contains(c));
+        if T::Backend::DIALECT.needs_conflict_target() && !known && !columns.is_empty() {
+            let message = "an upsert must set the columns that tell whether a row exists: the \
+                           primary key, or the ones chosen with `.on(|t| t.column)`";
+            task.statements = [Err(Error::Unsupported(message.to_owned()))].into();
+        }
+        db.run(Quiet(task))
     }
 }
+
+/// What [`Upsert::on`] accepts: a column or a tuple of them.
+#[diagnostic::on_unimplemented(message = "`{Self}` is not a column")]
+pub trait Columns<B> {
+    #[doc(hidden)]
+    fn names(&self) -> Vec<&'static str>;
+}
+
+impl<C, B> Columns<B> for Col<C, B> {
+    fn names(&self) -> Vec<&'static str> {
+        vec![self.name]
+    }
+}
+
+macro_rules! column_tuple {
+    ($($name:ident $index:tt),*) => {
+        impl<B, $($name: Columns<B>),*> Columns<B> for ($($name,)*) {
+            fn names(&self) -> Vec<&'static str> {
+                let mut all = Vec::new();
+                $(all.extend(self.$index.names());)*
+                all
+            }
+        }
+    };
+}
+column_tuple!(C0 0, C1 1);
+column_tuple!(C0 0, C1 1, C2 2);
+column_tuple!(C0 0, C1 1, C2 2, C3 3);
 
 impl<T: Table> Query<T> {
     /// Inserts whole rows, without the columns the database generates. All or none.
@@ -143,18 +268,29 @@ impl<T: Table> Query<T> {
     }
 }
 
-fn statements<B: Backend>(
+fn statements(
+    dialect: &'static dyn Dialect,
     table: &'static TableInfo,
     columns: &[&'static str],
     rows: &[Vec<Tree>],
     conflict: Option<&Conflict<'_>>,
+    returning: Option<(Source, &[Tree])>,
 ) -> VecDeque<Result<Statement>> {
-    let render =
-        |rows: &[Vec<Tree>]| task::renderer::<B>().insert(table, columns, rows, conflict, None);
+    let render = |rows: &[Vec<Tree>]| {
+        Renderer::new(dialect).insert(table, columns, rows, conflict, returning)
+    };
     // Databases allow up to 65 535 parameters.
-    let size = B::DIALECT.rows_per_insert().min(65_535 / columns.len().max(1)).max(1);
-    if size > 1 {
-        return rows.chunks(size).map(render).collect();
+    let most = (65_535 / columns.len().max(1)).max(1);
+    let overwrites = conflict.is_some_and(|c| !c.update.is_empty());
+    let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
+    if rows.len() > 1 && next(rows.len()) > 1 {
+        let (mut statements, mut left) = (VecDeque::new(), rows);
+        while !left.is_empty() {
+            let (now, later) = left.split_at(next(left.len()));
+            statements.push_back(render(now));
+            left = later;
+        }
+        return statements;
     }
     let values: Option<Vec<Vec<Value>>> = rows
         .iter()
@@ -180,6 +316,12 @@ fn statements<B: Backend>(
     }
 }
 
+fn several(statements: &VecDeque<Result<Statement>>) -> Atomic {
+    let repeats = |s: &Result<Statement>| s.as_ref().is_ok_and(|s| !s.repeat.is_empty());
+    let several = statements.len() > 1 || statements.front().is_some_and(repeats);
+    if several { Atomic::Write } else { Atomic::No }
+}
+
 struct InsertAll {
     statements: VecDeque<Result<Statement>>,
     inserted: u64,
@@ -187,12 +329,8 @@ struct InsertAll {
 
 impl Task for InsertAll {
     type Output = u64;
-    fn atomic(&self) -> bool {
-        self.statements.len() > 1
-            || self
-                .statements
-                .front()
-                .is_some_and(|s| s.as_ref().is_ok_and(|s| !s.repeat.is_empty()))
+    fn atomic(&self) -> Atomic {
+        several(&self.statements)
     }
     fn next(&mut self) -> Result<Option<Statement>> {
         self.statements.pop_front().transpose()
@@ -211,7 +349,7 @@ struct Quiet<K>(K);
 
 impl<K: Task> Task for Quiet<K> {
     type Output = ();
-    fn atomic(&self) -> bool {
+    fn atomic(&self) -> Atomic {
         self.0.atomic()
     }
     fn next(&mut self) -> Result<Option<Statement>> {

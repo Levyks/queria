@@ -33,12 +33,13 @@ mod schema;
 
 pub use db::{Db, ReadTx, WriteTx};
 pub use dialect::TrixDb;
+#[cfg(feature = "json")]
+pub use queria::Json;
 pub use queria::{
-    Assign, Case, Constraint, DatabaseError, Error, ErrorKind, FromRow, Insert, Kind, Mismatch,
-    Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert, Value, function, insert,
-    queries, row, sql_fn, table, test, upsert, value,
+    Assign, Case, Constraint, DatabaseError, Error, ErrorKind, FromRow, Insert, Kind, Migration,
+    Mismatch, Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert, Value,
+    function, insert, queries, row, sql_fn, table, test, upsert, value,
 };
-pub use queria_mysql_dialect::Migration;
 
 /// A condition on rows, such as `c.attempts >= 3`.
 pub type Cond = queria::Cond<TrixDb>;
@@ -84,6 +85,8 @@ pub mod prelude {
         Col, Cond, Db, Expr, FromRow, Many, Query, ReadTx, Reader, Result, Selected, SqlEnum,
         SqlType, WriteTx, Writer, case, insert, queries, row, sql, sql_fn, table, upsert, value,
     };
+    #[cfg(feature = "json")]
+    pub use queria::Json;
 }
 
 #[doc(hidden)]

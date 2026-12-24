@@ -7,7 +7,7 @@ use crate::expr::{Col, Expr, Operand};
 use crate::function::Function;
 use crate::node::{Node, Tree};
 use crate::render::Backend;
-use crate::value::{SqlType, Value};
+use crate::value::{Kind, SqlType, Value};
 
 /// The values of one row, in the order they were selected.
 pub struct Cells<'a> {
@@ -77,7 +77,6 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
         let condition = matches!(
             *self.tree,
             Node::Compare(..)
-                | Node::Like(..)
                 | Node::All(_)
                 | Node::Any(_)
                 | Node::Not(_)
@@ -85,7 +84,7 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
                 | Node::InQuery(..)
         );
         columns.push(if condition {
-            Tree::new(Node::Function(Function::IsTrue, vec![self.tree]))
+            Tree::new(Node::Function(Function::IsTrue, Kind::Bool, vec![self.tree]))
         } else {
             self.tree
         });

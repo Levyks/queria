@@ -7,5 +7,5 @@ mod migrate;
 mod schema;
 
 pub use dialect::MySql;
-pub use migrate::{Migrate, Migration, split_statements};
-pub use schema::{Column, Link, ReadSchema, Schema, Table};
+pub use migrate::{Migrate, split_statements};
+pub use schema::ReadSchema;

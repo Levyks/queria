@@ -1,0 +1,352 @@
+//! Transactions of asynchronous adapters. An adapter supplies a [`Pool`] of
+//! [`Connection`]s; when to begin, save, undo and try again is decided here, once.
+
+use std::future::Future;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, ErrorKind, Result};
+use crate::task::{Atomic, Task};
+
+/// What the running methods of an asynchronous adapter return.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// How a transaction behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// It only reads, and sees one moment.
+    Read,
+    /// The database's usual one.
+    Write,
+    /// As if it ran alone.
+    Serializable,
+}
+
+/// Where connections come from.
+pub trait Pool: Sync {
+    type Connection: Connection;
+
+    fn connection(&self) -> impl Future<Output = Result<Self::Connection>> + Send;
+}
+
+/// A connection taken from a pool.
+///
+/// Dropping it, for example because a future was cancelled, must undo what it was doing and
+/// keep that from the next user. `release`, `commit` and `rollback` are the orderly ends.
+pub trait Connection: Sized + Send + 'static {
+    /// Whether a failed statement makes the rest of its transaction fail too, until it goes
+    /// back to a savepoint.
+    const FAILURE_SPOILS: bool;
+
+    fn begin(&mut self, begin: Begin) -> impl Future<Output = Result<()>> + Send;
+
+    /// Runs a command about savepoints. It may wait with sending it until the next statement.
+    fn savepoint(&mut self, command: &str) -> impl Future<Output = Result<()>> + Send;
+
+    fn run<K: Task>(&mut self, task: K) -> impl Future<Output = Result<K::Output>> + Send;
+
+    fn commit(self) -> impl Future<Output = Result<()>> + Send;
+
+    fn rollback(self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Ends a transaction that only read, so there is nothing to lose if it fails.
+    fn end_read(self) -> impl Future<Output = ()> + Send;
+
+    /// Gives it back outside a transaction.
+    fn release(self);
+}
+
+/// Runs one operation, in a transaction if it needs one.
+pub async fn run<P: Pool, K: Task>(pool: &P, task: K) -> Result<K::Output> {
+    let mut connection = pool.connection().await?;
+    let begin = match task.atomic() {
+        Atomic::No => {
+            let result = connection.run(task).await;
+            connection.release();
+            return result;
+        }
+        Atomic::Read => Begin::Read,
+        Atomic::Write => Begin::Write,
+    };
+    connection.begin(begin).await?;
+    match connection.run(task).await {
+        Ok(output) if begin == Begin::Read => {
+            connection.end_read().await;
+            Ok(output)
+        }
+        Ok(output) => {
+            connection.commit().await?;
+            Ok(output)
+        }
+        Err(e) => {
+            // If this fails too, the connection isn't used again, which undoes it as well.
+            let _ = connection.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Starts a transaction to end with [`WriteTx::commit`].
+pub async fn begin<P: Pool>(pool: &P, begin: Begin) -> Result<WriteTx<P::Connection>> {
+    let mut connection = pool.connection().await?;
+    connection.begin(begin).await?;
+    Ok(WriteTx(Arc::new(Shared {
+        connection: tokio::sync::Mutex::new(Some(connection)),
+        after_commit: Mutex::default(),
+        conflict: AtomicBool::new(false),
+        spoiled: AtomicBool::new(false),
+        savepoints: AtomicU32::new(0),
+    })))
+}
+
+/// Runs a closure in a transaction, and again when another transaction got in the way.
+pub async fn write<P, T, E, F>(
+    pool: &P,
+    kind: Begin,
+    f: impl Fn(WriteTx<P::Connection>) -> F,
+) -> Result<T, E>
+where
+    P: Pool,
+    E: From<Error>,
+    F: Future<Output = Result<T, E>>,
+{
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let start = Instant::now();
+        let tx = begin(pool, kind).await?;
+        let result = f(tx.share()).await;
+        let conflict = tx.0.conflict.load(Ordering::Relaxed);
+        let error = match result {
+            Ok(value) => match tx.commit().await {
+                Ok(()) => return Ok(value),
+                Err(e) if !is_conflict(&e) => return Err(e.into()),
+                Err(e) => e.into(),
+            },
+            Err(e) => {
+                let undone = tx.rollback().await;
+                if !conflict {
+                    return Err(e);
+                }
+                undone?;
+                e
+            }
+        };
+        if attempt == ATTEMPTS {
+            return Err(error);
+        }
+        tokio::time::sleep(pause(attempt, start.elapsed())).await;
+    }
+}
+
+/// Runs a closure whose reads all see the same moment.
+pub async fn read<P, T, E, F>(pool: &P, f: impl FnOnce(ReadTx<P::Connection>) -> F) -> Result<T, E>
+where
+    P: Pool,
+    E: From<Error>,
+    F: Future<Output = Result<T, E>>,
+{
+    let mut connection = pool.connection().await?;
+    connection.begin(Begin::Read).await?;
+    let shared = Arc::new(tokio::sync::Mutex::new(Some(connection)));
+    let result = f(ReadTx(Arc::clone(&shared))).await;
+    if let Some(connection) = shared.lock().await.take() {
+        connection.end_read().await;
+    }
+    result
+}
+
+/// How long to wait before trying again. Transactions that lost to each other must not all
+/// come back at once, so it is random, and from a wider range each time.
+fn pause(attempt: u32, transaction: Duration) -> Duration {
+    // The standard library's only source of random numbers.
+    let random = RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64;
+    let range = transaction.max(Duration::from_millis(1)) * (1 << attempt.min(10));
+    range.min(Duration::from_secs(1)).mul_f64(random)
+}
+
+fn is_conflict(error: &Error) -> bool {
+    matches!(error.kind(), Some(ErrorKind::Conflict))
+}
+
+/// The handle was kept somewhere after its closure returned.
+fn ended() -> Error {
+    Error::Unsupported("this transaction has ended".to_owned())
+}
+
+/// The database would only answer that the transaction is aborted.
+fn spoiled() -> Error {
+    let message = "an earlier statement of this transaction failed, so nothing of it can be \
+                   saved; run a part that may fail inside `tx.nested(...)`";
+    Error::Unsupported(message.to_owned())
+}
+
+/// A transaction that can only read, made by `db.read`.
+pub struct ReadTx<C>(Arc<tokio::sync::Mutex<Option<C>>>);
+
+impl<C: Connection> ReadTx<C> {
+    #[doc(hidden)]
+    pub async fn run_task<K: Task>(&self, task: K) -> Result<K::Output> {
+        self.0.lock().await.as_mut().ok_or_else(ended)?.run(task).await
+    }
+}
+
+/// A transaction, made by `db.write` or `db.begin`.
+///
+/// Calls made at the same time, as with `join!`, wait for each other: a transaction is on
+/// one connection.
+pub struct WriteTx<C>(Arc<Shared<C>>);
+
+struct Shared<C> {
+    /// `None` once it has ended.
+    connection: tokio::sync::Mutex<Option<C>>,
+    after_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Some statement failed because of another transaction.
+    conflict: AtomicBool,
+    /// Some statement failed, and the database accepts no more.
+    spoiled: AtomicBool,
+    /// How many `nested` are running. If one is cancelled, it stays counted, and what it
+    /// did must not be saved.
+    savepoints: AtomicU32,
+}
+
+struct Savepoint {
+    depth: u32,
+    /// How many `after_commit` there were.
+    actions: usize,
+}
+
+impl<C: Connection> WriteTx<C> {
+    /// Does something once this transaction is saved, such as notifying someone. It is
+    /// forgotten if the transaction is undone or tried again.
+    pub fn after_commit(&self, action: impl FnOnce() + Send + 'static) {
+        self.actions().push(Box::new(action));
+    }
+
+    fn actions(&self) -> MutexGuard<'_, Vec<Box<dyn FnOnce() + Send>>> {
+        self.0.after_commit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Saves everything.
+    pub async fn commit(self) -> Result<()> {
+        let problem = if self.0.conflict.load(Ordering::Relaxed) {
+            Some(Error::lost_conflict())
+        } else if self.0.spoiled.load(Ordering::Relaxed) {
+            Some(spoiled())
+        } else if self.0.savepoints.load(Ordering::Relaxed) > 0 {
+            let message = "part of this transaction was cancelled halfway, so it can't be saved";
+            Some(Error::Unsupported(message.to_owned()))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            // If this fails too, the connection isn't used again, which undoes it as well.
+            let _ = self.rollback().await;
+            return Err(problem);
+        }
+        self.take().await?.commit().await?;
+        let actions = std::mem::take(&mut *self.actions());
+        actions.into_iter().for_each(|action| action());
+        Ok(())
+    }
+
+    /// Undoes everything. So does dropping it, a little later.
+    pub async fn rollback(self) -> Result<()> {
+        self.take().await?.rollback().await
+    }
+
+    fn share(&self) -> Self {
+        WriteTx(Arc::clone(&self.0))
+    }
+
+    async fn take(&self) -> Result<C> {
+        self.0.connection.lock().await.take().ok_or_else(ended)
+    }
+
+    /// Runs part of a transaction that can fail on its own: an error undoes only what the
+    /// closure did. Don't run two at the same time.
+    pub async fn nested<T, E, F>(&self, f: impl FnOnce(Self) -> F) -> Result<T, E>
+    where
+        E: From<Error>,
+        F: Future<Output = Result<T, E>>,
+    {
+        let savepoint = self.open_savepoint().await?;
+        let result = f(self.share()).await;
+        self.close_savepoint(savepoint, result.is_ok()).await?;
+        result
+    }
+
+    async fn open_savepoint(&self) -> Result<Savepoint> {
+        self.usable()?;
+        let depth = self.0.savepoints.fetch_add(1, Ordering::Relaxed) + 1;
+        let actions = self.actions().len();
+        self.savepoint(format!("SAVEPOINT queria_{depth}")).await?;
+        Ok(Savepoint { depth, actions })
+    }
+
+    async fn close_savepoint(&self, savepoint: Savepoint, keep: bool) -> Result<()> {
+        let Savepoint { depth, actions } = savepoint;
+        let mut result = Ok(());
+        // After a conflict, nothing of this transaction will be saved.
+        if !self.0.conflict.load(Ordering::Relaxed) {
+            // The closure may have carried on after an error.
+            let failed = self.0.spoiled.swap(false, Ordering::Relaxed);
+            if !keep || failed {
+                self.actions().truncate(actions);
+                self.savepoint(format!("ROLLBACK TO SAVEPOINT queria_{depth}")).await?;
+            }
+            if keep && failed {
+                result = Err(spoiled());
+            }
+            self.savepoint(format!("RELEASE SAVEPOINT queria_{depth}")).await?;
+        }
+        self.0.savepoints.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    async fn savepoint(&self, command: String) -> Result<()> {
+        self.0.connection.lock().await.as_mut().ok_or_else(ended)?.savepoint(&command).await
+    }
+
+    fn usable(&self) -> Result<()> {
+        if self.0.conflict.load(Ordering::Relaxed) {
+            return Err(Error::lost_conflict());
+        }
+        if self.0.spoiled.load(Ordering::Relaxed) {
+            return Err(spoiled());
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn run_task<K: Task>(&self, task: K) -> Result<K::Output> {
+        if task.atomic() != Atomic::Write {
+            return self.drive(task).await;
+        }
+        let savepoint = self.open_savepoint().await?;
+        let result = self.drive(task).await;
+        self.close_savepoint(savepoint, result.is_ok()).await?;
+        result
+    }
+
+    async fn drive<K: Task>(&self, task: K) -> Result<K::Output> {
+        let result = {
+            let mut connection = self.0.connection.lock().await;
+            // Calls that waited for this one see what became of it.
+            self.usable()?;
+            let result = connection.as_mut().ok_or_else(ended)?.run(task).await;
+            if C::FAILURE_SPOILS && matches!(result, Err(Error::Database(_))) {
+                self.0.spoiled.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        if result.as_ref().is_err_and(is_conflict) {
+            self.0.conflict.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}

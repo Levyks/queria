@@ -24,7 +24,7 @@ impl Statement {
     /// be prepared, and may change how later statements behave.
     pub fn is_about_rows(&self) -> bool {
         let start = self.sql.trim_start();
-        ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"]
+        ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "MERGE", "VALUES"]
             .iter()
             .any(|word| start.get(..word.len()).is_some_and(|text| text.eq_ignore_ascii_case(word)))
     }
@@ -41,6 +41,17 @@ pub struct Done {
     pub generated: Option<Value>,
 }
 
+/// What the statements of an operation need from each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atomic {
+    /// It sends one statement, which needs nothing.
+    No,
+    /// It only reads, and every statement must see the same moment.
+    Read,
+    /// All of its changes are saved, or none.
+    Write,
+}
+
 /// An operation, driven by an adapter in this order:
 ///
 /// 1. `next` until it returns `None`.
@@ -48,15 +59,13 @@ pub struct Done {
 ///    `false`, then `done`.
 /// 3. `finish`.
 ///
-/// After an error the adapter passes it to `failed`, and undoes what an atomic operation
-/// did.
+/// After an error the adapter passes it to `failed`, and undoes what the operation did
+/// unless it is [`Atomic::No`].
 pub trait Task: Send {
     type Output: Send;
 
-    /// Whether it may send several statements, which must see one snapshot and succeed or
-    /// fail together.
-    fn atomic(&self) -> bool {
-        false
+    fn atomic(&self) -> Atomic {
+        Atomic::No
     }
 
     /// Whether `names` is needed.
@@ -197,13 +206,13 @@ impl<T: 'static, C: Collect<T>> Task for Fetch<T, C> {
 pub(crate) struct Change<F> {
     pub statement: Option<Result<Statement>>,
     pub affected: u64,
-    pub atomic: bool,
+    pub atomic: Atomic,
     pub finish: F,
 }
 
 impl<T: Send, F: FnOnce(u64) -> Result<T> + Send> Task for Change<F> {
     type Output = T;
-    fn atomic(&self) -> bool {
+    fn atomic(&self) -> Atomic {
         self.atomic
     }
     fn next(&mut self) -> Result<Option<Statement>> {

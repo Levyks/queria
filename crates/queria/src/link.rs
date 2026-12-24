@@ -11,7 +11,7 @@ use crate::query::{Query, Selected, exists};
 use crate::render::Backend;
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Cols, Table};
-use crate::task::{self, Reader, Statement, Task};
+use crate::task::{self, Atomic, Reader, Statement, Task};
 use crate::value::{Number, SqlType, Value};
 
 /// The rows of another table that refer to this one, such as `m.changes()`.
@@ -166,7 +166,7 @@ pub struct WithMany<P, C, B> {
     children: ManySelected<C, B>,
 }
 
-/// Keys per statement when loading children.
+/// Keys per statement when loading children, where each is a parameter.
 const KEYS: usize = 1024;
 
 impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
@@ -254,8 +254,8 @@ where
 {
     type Output = T;
 
-    fn atomic(&self) -> bool {
-        true
+    fn atomic(&self) -> Atomic {
+        Atomic::Read
     }
 
     fn next(&mut self) -> Result<Option<Statement>> {
@@ -265,7 +265,8 @@ where
             return Ok(Some(statement));
         }
         self.parent_decoder = None;
-        let keys = &self.keys[self.sent..self.keys.len().min(self.sent + KEYS)];
+        let most = if B::DIALECT.lists_are_arrays() { self.keys.len() } else { KEYS };
+        let keys = &self.keys[self.sent..self.keys.len().min(self.sent + most)];
         if keys.is_empty() {
             return Ok(None);
         }
