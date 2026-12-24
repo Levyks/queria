@@ -120,13 +120,16 @@ impl Connection {
             if alone(text) {
                 self.command(&row(false)).await.map_err(error)?;
                 self.command(text).await.map_err(failed)?;
+                self.reset_settings().await.map_err(error)?;
                 let done = format!("UPDATE {table} SET finished = TRUE WHERE version = {version}");
                 self.command(&done).await.map_err(error)?;
             } else {
                 self.command("BEGIN").await.map_err(error)?;
                 self.command(text).await.map_err(failed)?;
-                // Constraints that wait for the end are checked here.
-                let end = self.command(&format!("{};COMMIT", row(true))).await;
+                // The file may have changed the role. Constraints that wait for the end are
+                // checked here.
+                let own = "SET SESSION AUTHORIZATION DEFAULT; RESET ROLE";
+                let end = self.command(&format!("{own}; {}; COMMIT", row(true))).await;
                 end.map_err(|e| {
                     Error::Migration(format!("`{}`, at its end: {}", migration.file(), error(e)))
                 })?;

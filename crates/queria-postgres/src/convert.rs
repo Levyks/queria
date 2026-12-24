@@ -432,15 +432,26 @@ pub fn commit_error(e: tokio_postgres::Error) -> Error {
     }
 }
 
-/// Whether the server can't run a prepared statement any more, because a table changed or
-/// because someone removed it. It works after preparing it again.
-pub fn is_stale(error: &tokio_postgres::Error) -> bool {
+/// Whether the server doesn't have a prepared statement any more, because someone removed it.
+pub fn is_removed(error: &tokio_postgres::Error) -> bool {
+    error.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME)
+}
+
+/// Whether the server can't run a prepared statement any more, because the columns it
+/// returns have other types now.
+pub fn is_outdated(error: &tokio_postgres::Error) -> bool {
+    // The message is translated, but not the name of the function.
     error.as_db_error().is_some_and(|e| {
-        *e.code() == SqlState::INVALID_SQL_STATEMENT_NAME
-            // The message is translated, but not the name of the function.
-            || (*e.code() == SqlState::FEATURE_NOT_SUPPORTED
-                && e.routine() == Some("RevalidateCachedQuery"))
+        *e.code() == SqlState::FEATURE_NOT_SUPPORTED && e.routine() == Some("RevalidateCachedQuery")
     })
+}
+
+/// Whether an error can come from a statement that was prepared before a table changed: its
+/// parameters keep the types that the columns had.
+pub fn may_be_outdated(error: &tokio_postgres::Error) -> bool {
+    let unfit = error.source().is_some_and(|e| e.is::<Unfit>());
+    // Class 42 has unknown names, and types that don't go together.
+    unfit || error.code().is_some_and(|code| code.code().starts_with("42"))
 }
 
 fn server_kind(e: &tokio_postgres::error::DbError) -> ErrorKind {

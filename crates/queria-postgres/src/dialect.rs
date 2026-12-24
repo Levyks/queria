@@ -101,7 +101,7 @@ impl Dialect for Postgres {
     }
 
     fn conflict(&self, sql: &mut String, conflict: &Conflict<'_>) {
-        if conflict.update.is_empty() {
+        if conflict.any {
             sql.push_str("ON CONFLICT DO NOTHING");
             return;
         }
@@ -113,6 +113,10 @@ impl Dialect for Postgres {
         };
         sql.push_str("ON CONFLICT (");
         list(sql, conflict.key, &|sql, column| quote(sql, '"', column));
+        if conflict.update.is_empty() {
+            sql.push_str(") DO NOTHING");
+            return;
+        }
         sql.push_str(") DO UPDATE SET ");
         list(sql, conflict.update, &|sql, column| {
             quote(sql, '"', column);
@@ -175,8 +179,11 @@ impl Dialect for Postgres {
             AddMonths => "{0} + MAKE_INTERVAL(months => {1}::integer)",
             SecondsSince if date => "({0} - {1}) * 86400::bigint",
             SecondsSince => "TRUNC(EXTRACT(EPOCH FROM {0} - {1}))::bigint",
-            Coalesce => "COALESCE({0}, {1})",
-            IsDistinctFrom => "{0} IS DISTINCT FROM {1}",
+            // A column of `integer` may be filled with, or compared with, a larger number.
+            Coalesce if matches!(kind, Kind::Int | Kind::Float) => "COALESCE({0}, {1})",
+            Coalesce => "COALESCE({0}, {=1})",
+            IsDistinctFrom if kind == Kind::Int => "{0} IS DISTINCT FROM {1}",
+            IsDistinctFrom => "{0} IS DISTINCT FROM {=1}",
             IsTrue => "{0} IS TRUE",
             CountDistinct => "COUNT(DISTINCT {0})",
             CountWhere => "COUNT(*) FILTER (WHERE {0})",

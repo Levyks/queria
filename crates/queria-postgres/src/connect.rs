@@ -1,6 +1,7 @@
 //! Making connections, and keeping them for the next user.
 
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
 use lru::LruCache;
@@ -25,7 +26,22 @@ pub struct Server {
 }
 
 /// The latest prepared statements of a connection, by their SQL.
-pub struct Statements(LruCache<Box<str>, Statement>);
+pub struct Statements(LruCache<Box<str>, Prepared>);
+
+#[derive(Clone)]
+pub struct Prepared {
+    pub statement: Statement,
+    /// It calls a function that changes something for the rest of the connection.
+    pub alters: bool,
+}
+
+/// Undoes what someone may have done to a connection. It is `DISCARD ALL` without the
+/// prepared statements, as the driver needs some of its own and can't make them again.
+const RESET: &str =
+    "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL; UNLISTEN *;
+    SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+/// The same for what only `SET` changes.
+pub const RESET_SETTINGS: &str = "SET SESSION AUTHORIZATION DEFAULT; RESET ROLE; RESET ALL";
 
 #[cfg(feature = "tls")]
 type Tls = tokio_postgres_rustls::MakeRustlsConnect;
@@ -237,22 +253,34 @@ impl managed::Manager for Manager {
 }
 
 impl Statements {
-    pub async fn get(
+    /// A statement that is ready, if it was prepared before.
+    pub fn get(&mut self, sql: &str) -> Option<Prepared> {
+        self.0.get(sql).cloned()
+    }
+
+    pub async fn prepare(
         &mut self,
         client: &Client,
         sql: &str,
-    ) -> Result<Statement, tokio_postgres::Error> {
-        if let Some(statement) = self.0.get(sql) {
-            return Ok(statement.clone());
-        }
-        let statement = client.prepare(sql).await?;
-        self.0.put(sql.into(), statement.clone());
-        Ok(statement)
+    ) -> Result<Prepared, tokio_postgres::Error> {
+        let prepared =
+            Prepared { statement: client.prepare(sql).await?, alters: alters_connection(sql) };
+        self.0.put(sql.into(), prepared.clone());
+        Ok(prepared)
     }
 
     pub fn forget(&mut self, sql: &str) {
         self.0.pop(sql);
     }
+}
+
+/// Whether a `SELECT` calls a function that does what `SET` or `LISTEN` do. The ones with
+/// `_xact_` end with the transaction. One reset too many does no harm.
+fn alters_connection(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    sql.contains("set_config")
+        || sql.contains("pg_advisory_lock")
+        || sql.contains("pg_try_advisory_lock")
 }
 
 impl Server {
@@ -265,30 +293,37 @@ impl Server {
     ) -> Result<(), tokio_postgres::Error> {
         self.client.batch_execute("ROLLBACK").await?;
         if altered {
-            // It also forgets the prepared statements.
-            self.statements.0.clear();
-            self.client.batch_execute("DISCARD ALL").await?;
+            self.client.batch_execute(RESET).await?;
             manager.setup(&self.client).await?;
         }
         Ok(())
     }
 }
 
-/// Gives a connection back after cleaning it, without anyone waiting for that.
-pub fn clean_later(mut server: Object<Manager>, altered: bool) {
+/// Gives a connection back after cleaning it, without anyone waiting for that. With
+/// `unread`, there are rows that nobody wanted, and they arrive first.
+pub fn clean_later(mut server: Object<Manager>, altered: bool, unread: bool) {
+    /// How long rows may still arrive. After that, a new connection is quicker.
+    const REST: Duration = Duration::from_millis(250);
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         // Nobody can clean it. Closing it undoes everything too.
         drop(Object::take(server));
         return;
     };
     runtime.spawn(async move {
-        let pool = Object::pool(&server);
-        let cleaned = match &pool {
-            Some(pool) => server.clean(pool.manager(), altered).await.is_ok(),
-            None => false,
-        };
-        if !cleaned {
+        let Some(pool) = Object::pool(&server) else {
             drop(Object::take(server));
+            return;
+        };
+        let clean = server.clean(pool.manager(), altered);
+        let cleaned = match unread {
+            true => tokio::time::timeout(REST, clean).await,
+            false => Ok(clean.await),
+        };
+        match cleaned {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => drop(Object::take(server)),
+            Err(_) => pool.manager().cancel(Object::take(server)).await,
         }
     });
 }

@@ -6,12 +6,14 @@ use deadpool::managed::{Object, PoolError};
 use futures_util::StreamExt as _;
 use futures_util::future::{join, maybe_done};
 use queria::transaction::{self, Begin, BoxFuture};
-use queria::{Cells, Done, Error, Reader, Result, Statement, Task, Value, Writer};
+use queria::{
+    Cells, DatabaseError, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
+};
 use tokio_postgres::{Config, Row, RowStream, SimpleQueryMessage};
 
 use crate::Postgres;
 use crate::connect::{self, Manager, Pool, Server, Statements};
-use crate::convert::{Cell, Param, commit_error, error, is_stale};
+use crate::convert::{Cell, Param, commit_error, error, is_outdated, is_removed, may_be_outdated};
 
 /// A pool of connections to a Postgres server. Cloning it is cheap, and every clone is the
 /// same pool.
@@ -175,7 +177,9 @@ impl transaction::Pool for Db {
             waiting: String::new(),
             open: false,
             busy: false,
+            unread: false,
             altered: false,
+            broken: false,
         })
     }
 }
@@ -190,10 +194,14 @@ pub struct Connection {
     waiting: String,
     /// The server is in a transaction.
     open: bool,
-    /// The server hasn't answered everything.
+    /// A call is waiting for the server, or was cancelled while it did.
     busy: bool,
+    /// Rows that nobody wanted may still arrive, or an error in their place.
+    unread: bool,
     /// Some statement may have changed how later ones behave.
     altered: bool,
+    /// The driver can't use it any more.
+    broken: bool,
 }
 
 impl Connection {
@@ -218,7 +226,7 @@ impl Connection {
 
     /// Undoes every `SET`.
     pub(crate) async fn reset_settings(&mut self) -> Result<(), tokio_postgres::Error> {
-        self.command("RESET ALL").await?;
+        self.command(connect::RESET_SETTINGS).await?;
         let server = self.server.as_ref().expect("it is there until dropped");
         match Object::pool(server) {
             Some(pool) => pool.manager().setup(&server.client).await,
@@ -241,10 +249,12 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let Some(server) = self.server.take() else { return };
-        if self.busy {
+        if self.broken {
+            drop(Object::take(server));
+        } else if self.busy {
             connect::stop(server);
-        } else if self.open || self.altered {
-            connect::clean_later(server, self.altered);
+        } else if self.open || self.altered || self.unread {
+            connect::clean_later(server, self.altered, self.unread);
         }
     }
 }
@@ -283,6 +293,11 @@ impl transaction::Connection for Connection {
 
     async fn commit(mut self) -> Result<()> {
         if self.open {
+            if self.unread {
+                // If those rows ended in an error, the server would undo everything and still
+                // answer `COMMIT` with success. This fails then.
+                self.wait("SELECT 1");
+            }
             self.wait("COMMIT");
             let commands = std::mem::take(&mut self.waiting);
             self.command(&commands).await.map_err(commit_error)?;
@@ -292,7 +307,7 @@ impl transaction::Connection for Connection {
     }
 
     async fn rollback(mut self) -> Result<()> {
-        if self.open && !self.busy {
+        if self.open && !self.busy && !self.unread {
             self.command("ROLLBACK").await.map_err(error)?;
             self.open = false;
         }
@@ -322,6 +337,19 @@ impl From<tokio_postgres::Error> for Failure {
 /// What statements did, and whether all of their results have arrived.
 type Outcome<T> = Result<(T, bool), Failure>;
 
+/// How far a batch came, for making sense of its error.
+#[derive(Default)]
+struct Progress {
+    /// It was preparing a statement.
+    preparing: bool,
+    /// Some statement was prepared by an earlier call.
+    reused: bool,
+    /// Some statement changes something for the rest of the connection.
+    alters: bool,
+    /// The task has rows already, so starting over would give it some twice.
+    given: bool,
+}
+
 impl Connection {
     /// Sends statements all at once, together with the commands that waited for them.
     async fn send(&mut self, batch: &[Statement], task: &mut impl Task) -> Result<Vec<Done>> {
@@ -336,13 +364,14 @@ impl Connection {
         let mut first = !self.open;
         loop {
             self.busy = true;
+            let mut progress = Progress::default();
             let commands = std::mem::take(&mut self.waiting);
             let server = self.server.as_mut().expect("it is there until dropped");
             let Server { client, statements } = &mut **server;
             let run = async {
                 match script {
                     Some(script) => run_script(client, &script.sql).await,
-                    None => run_batch(client, statements, batch, task).await,
+                    None => run_batch(client, statements, batch, task, &mut progress).await,
                 }
             };
             let outcome = if commands.is_empty() {
@@ -353,25 +382,28 @@ impl Connection {
                 let (before, outcome) = join(client.batch_execute(&commands), run).await;
                 before.map_err(Failure::from).and(outcome)
             };
+            self.busy = false;
+            self.altered |= progress.alters;
             let e = match outcome {
                 Ok((done, finished)) => {
-                    self.busy = !finished;
+                    self.unread |= !finished;
                     return Ok(done);
                 }
                 Err(Failure::Result { error, finished }) => {
-                    self.busy = !finished;
+                    self.unread |= !finished;
                     return Err(error);
                 }
                 Err(Failure::Server(e)) => e,
             };
-            self.busy = false;
-            if !is_stale(&e) {
+            // Then it was one of the driver's own statements.
+            self.broken |= is_removed(&e) && progress.preparing;
+            let surely = is_removed(&e) || is_outdated(&e);
+            if !surely && !(progress.reused && may_be_outdated(&e)) {
                 return Err(task.failed(error(e)));
             }
             batch.iter().for_each(|s| server.statements.forget(&s.sql));
-            if !first {
-                // This transaction is lost, but the next one will work.
-                return Err(Error::lost_conflict());
+            if !first || self.broken || progress.given {
+                return Err(if surely { changed(e) } else { task.failed(error(e)) });
             }
             first = false;
             if self.open {
@@ -381,6 +413,16 @@ impl Connection {
             }
         }
     }
+}
+
+/// `db.write` runs its closure again after this.
+fn changed(e: tokio_postgres::Error) -> Error {
+    Error::Database(DatabaseError {
+        kind: ErrorKind::Conflict,
+        message: "a table changed since this connection used it last; it works when run again"
+            .to_owned(),
+        source: Some(Box::new(e)),
+    })
 }
 
 /// Runs SQL that may have several statements.
@@ -400,12 +442,26 @@ async fn run_batch(
     statements: &mut Statements,
     batch: &[Statement],
     task: &mut impl Task,
+    progress: &mut Progress,
 ) -> Outcome<Vec<Done>> {
     /// How many are on their way at once, which limits the memory they need.
     const SENT: usize = 1024;
     let mut prepared = Vec::with_capacity(batch.len());
     for statement in batch {
-        prepared.push(statements.get(client, &statement.sql).await?);
+        let ready = match statements.get(&statement.sql) {
+            Some(ready) => {
+                progress.reused = true;
+                ready
+            }
+            None => {
+                progress.preparing = true;
+                let ready = statements.prepare(client, &statement.sql).await?;
+                progress.preparing = false;
+                ready
+            }
+        };
+        progress.alters |= ready.alters;
+        prepared.push(ready.statement);
     }
     let send = async |statement: &tokio_postgres::Statement, params: &[Value]| {
         client.query_raw(statement, params.iter().map(Param).collect::<Vec<_>>()).await
@@ -418,10 +474,13 @@ async fn run_batch(
             let named = task.names(&names);
             named.map_err(|error| Failure::Result { error, finished: true })?;
         }
-        let (done, finished) = read(send(statement, &only.params).await?, task).await?;
+        let (done, finished) =
+            read(send(statement, &only.params).await?, task, &mut progress.given).await?;
         return Ok((vec![done], finished));
     }
     let mut done = vec![Done::default(); batch.len()];
+    // Handed out at the end, because an error starts all of it over.
+    let mut found = Vec::new();
     let runs = batch.iter().zip(&prepared).enumerate().flat_map(|(i, (statement, prepared))| {
         let all = std::iter::once(&statement.params).chain(&statement.repeat);
         all.map(move |params| (i, prepared, params.as_slice()))
@@ -438,22 +497,34 @@ async fn run_batch(
         for (i, mut running) in sent {
             running.as_mut().await;
             let stream = running.as_mut().take_output().expect("it has finished");
-            let (one, _) = read(stream?, task).await?;
-            done[i].affected += one.affected;
+            let mut stream = pin!(stream?);
+            while let Some(row) = stream.next().await {
+                found.push(row?);
+            }
+            done[i].affected += stream.rows_affected().unwrap_or_default();
+        }
+    }
+    for row in &found {
+        match give(row, task) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => return Err(Failure::Result { error, finished: true }),
         }
     }
     Ok((done, true))
 }
 
-async fn read(stream: RowStream, task: &mut impl Task) -> Outcome<Done> {
+async fn read(stream: RowStream, task: &mut impl Task, given: &mut bool) -> Outcome<Done> {
     let mut stream = pin!(stream);
     while let Some(row) = stream.next().await {
-        let stopped = match give(&row?, task) {
+        let row = row?;
+        *given = true;
+        let stopped = match give(&row, task) {
             Ok(true) => continue,
             Ok(false) => Ok(Done::default()),
             Err(error) => Err(error),
         };
-        // Usually this was the last row, and then the connection is ready for others.
+        // Usually this was the last row.
         let finished = stream.next().await.is_none();
         return match stopped {
             Ok(done) => Ok((done, finished)),

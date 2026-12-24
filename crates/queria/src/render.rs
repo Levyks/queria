@@ -48,7 +48,8 @@ pub trait Dialect: Sync {
     }
 
     /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments. `kind` is
-    /// the type of the first.
+    /// the type of the first. For a parameter, `{=1}` leaves its type to the database, which
+    /// takes it from the other arguments.
     fn function(&self, function: Function, kind: Kind) -> &'static str;
 
     fn null_order(&self) -> NullOrder;
@@ -110,6 +111,8 @@ pub struct Conflict<'a> {
     pub key: &'a [&'static str],
     /// Columns to overwrite. Empty means keep the existing row.
     pub update: &'a [&'static str],
+    /// Leave out rows that clash with any unique columns, not only with `key`.
+    pub any: bool,
 }
 
 struct Placed {
@@ -705,12 +708,13 @@ impl Renderer {
             let (before, tail) = rest.split_at(start);
             self.sql.push_str(before);
             let argument = tail.find('}').and_then(|end| {
-                let index: usize = tail[1..end].parse().ok()?;
-                Some((end, args.get(index)?))
+                let open = tail[1..end].strip_prefix('=');
+                let index: usize = open.unwrap_or(&tail[1..end]).parse().ok()?;
+                Some((end, args.get(index)?, open.is_none()))
             });
             match argument {
-                Some((end, tree)) => {
-                    self.atom(tree, true);
+                Some((end, tree, typed)) => {
+                    self.atom(tree, typed);
                     rest = &tail[end + 1..];
                 }
                 None => {

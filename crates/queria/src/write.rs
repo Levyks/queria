@@ -51,7 +51,7 @@ impl<T: Table> Insert<T> {
         D: Writer<T::Backend> + 'a,
     {
         let key: Vec<_> = T::INFO.key().collect();
-        let ignore = Conflict { key: &key, update: &[] };
+        let ignore = Conflict { key: &key, update: &[], any: true };
         db.run(self.task(self.ignore.then_some(&ignore)))
     }
 
@@ -102,7 +102,7 @@ impl<T: Table> Insert<T> {
         let mut columns = Vec::new();
         let decoder = f(T::at(source)).columns(&mut columns);
         let key: Vec<_> = T::INFO.key().collect();
-        let ignore = Conflict { key: &key, update: &[] };
+        let ignore = Conflict { key: &key, update: &[], any: true };
         InsertReturning {
             rows: self.rows.len(),
             statements: self.statements(self.ignore.then_some(&ignore), Some((source, &columns))),
@@ -206,7 +206,7 @@ impl<T: Table> Upsert<T> {
         let columns = &self.insert.columns;
         let fixed = |c: &&str| key.contains(c) || self.on.contains(c) || self.keep.contains(c);
         let update: Vec<_> = columns.iter().copied().filter(|c| !fixed(c)).collect();
-        let conflict = Conflict { key: &self.on, update: &update };
+        let conflict = Conflict { key: &self.on, update: &update, any: false };
         let mut task = self.insert.task(Some(&conflict));
         let known = !self.on.is_empty() && self.on.iter().all(|c| columns.contains(c));
         if T::Backend::DIALECT.needs_conflict_target() && !known && !columns.is_empty() {

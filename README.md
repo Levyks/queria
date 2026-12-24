@@ -210,7 +210,8 @@ db.write(|tx| {                              // async: db.write(async |tx| { ...
 db.read(|tx| { ... })?;                      // one snapshot; writes don't compile
 ```
 
-`write` commits on `Ok` and rolls back on `Err`. After a conflict with another transaction it runs
+`write` commits on `Ok` and rolls back on `Err`, and also if one of its calls was cancelled, for example by
+a timeout. After a conflict with another transaction it runs
 the closure again, so side effects belong in `after_commit`. Two transactions can
 read the same value and overwrite each other's change. Use `for_update()` on what you read, or
 `db.serializable()`.
@@ -227,7 +228,8 @@ read the same value and overwrite each other's change. Use `for_update()` on wha
 | Settings | none needed | `postgres://...?pool_max=50` | `mysql://...?pool_min=5&pool_max=20` |
 
 Connections keep their prepared statements between calls. One that was cancelled midway, or ran
-something like `SET`, is reset or thrown away before anyone else gets it. For what this library
+something like `SET`, is reset or thrown away before anyone else gets it. On Postgres that includes
+`SELECT set_config(...)` and `pg_advisory_lock(...)`, but not a function of yours that calls them. For what this library
 doesn't cover, there is `db.session()` on TrixDB, `db.client()` on Postgres and `db.pool()` on MySQL.
 
 ## Postgres
@@ -265,7 +267,8 @@ What works differently:
   `upsert!(...).on(|j| (j.code, j.region)).run(db)`.
 - After a statement fails, Postgres accepts nothing more in that transaction, and `write` returns an error even if
   the closure goes on. Put a part that may fail in `tx.nested(async |tx| ...)`.
-- `for_update` locks the rows of the query's own tables, not the ones that links lead to.
+- `for_update` locks the rows of the first table and of a `join`, not the ones that a `left_join` or a link adds:
+  Postgres can't lock those.
 - Each migration runs in a transaction, so one that fails leaves nothing behind, and several programs may
   start at once. A statement that can't run in one, such as `CREATE INDEX CONCURRENTLY`, needs a file of its
   own that starts with the line `-- no-transaction`.

@@ -352,8 +352,13 @@ impl<C: Cols> Query<C> {
     where
         D: Reader<C::Backend> + 'a,
     {
-        let one = [Tree::new(Node::Bool(true))];
-        db.run(scalar(task::renderer::<C::Backend>().count(&self.body, &one)))
+        // Only different rows are told apart by what is in them.
+        let columns = if self.body.distinct {
+            self.body.whole_rows()
+        } else {
+            vec![Tree::new(Node::Bool(true))]
+        };
+        db.run(scalar(task::renderer::<C::Backend>().count(&self.body, &columns)))
     }
 
     /// The smallest value, or `None` without rows.
@@ -465,7 +470,8 @@ impl<T: Send + 'static, B: Backend> Selected<T, B> {
         Subquery { body: self.body, columns: self.columns }
     }
 
-    /// Locks the rows until the transaction ends.
+    /// Locks the rows until the transaction ends. Postgres can't lock the rows that links and
+    /// `left_join` add, so there it locks the others.
     pub fn for_update(mut self) -> Locked<T, B> {
         self.body.locked = true;
         Locked(self)
@@ -562,7 +568,8 @@ impl<T: Send + 'static, B: Backend> Locked<T, B> {
 impl<C: Cols + Select<C::Backend>> Query<C> {
     runners!(Reader, C::Out, C::Backend, |self| self.select(|c| c));
 
-    /// Locks the rows until the transaction ends.
+    /// Locks the rows until the transaction ends. Postgres can't lock the rows that links and
+    /// `left_join` add, so there it locks the others.
     pub fn for_update(self) -> Locked<C::Out, C::Backend> {
         self.select(|c| c).for_update()
     }

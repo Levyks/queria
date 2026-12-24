@@ -169,6 +169,17 @@ impl Body {
         std::iter::once(self.from).chain(self.joins.iter().map(|j| j.source))
     }
 
+    /// Every column of its tables, or what it is grouped by.
+    pub fn whole_rows(&self) -> Vec<Tree> {
+        if !self.group.is_empty() {
+            return self.group.clone();
+        }
+        let columns = |source: Source| {
+            source.table.columns.iter().map(move |c| Arc::new(Node::Column(source, c.name)))
+        };
+        self.sources().flat_map(columns).collect()
+    }
+
     /// Calls `f` for every tree directly in this query.
     fn trees<'a>(&'a self, f: &mut dyn FnMut(&'a Tree)) {
         self.joins.iter().for_each(|j| f(&j.on));
