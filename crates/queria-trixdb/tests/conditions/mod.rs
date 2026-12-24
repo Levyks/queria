@@ -1,7 +1,7 @@
 //! Random conditions, each as SQL and as a function in Rust. The tests of several adapters
 //! include this file, and what is above it says which one.
 
-use super::*;
+use super::{Cond, Selected, TextFunctions as _, queries, table};
 
 /// A small deterministic generator, so that a failure can be repeated.
 pub struct Random(u64);

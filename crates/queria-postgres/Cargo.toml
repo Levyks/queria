@@ -30,7 +30,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 lru = { version = "0.18", default-features = false }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", optional = true }
-tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14", optional = true, default-features = false }
 webpki-roots = { version = "1", optional = true }

@@ -5,7 +5,8 @@ use std::num::NonZeroUsize;
 use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
 use lru::LruCache;
 use queria::{Error, Result};
-use tokio_postgres::{Client, Config, Statement};
+use tokio_postgres::config::Host;
+use tokio_postgres::{Client, Config, Connection, Statement};
 
 use crate::convert::error;
 
@@ -106,6 +107,40 @@ impl Manager {
         Ok(Manager { config, tls: tls(root_certificate)?, own_time_zone })
     }
 
+    #[allow(clippy::clone_on_copy, reason = "it is only `Copy` without the feature `tls`")]
+    fn tls(&self) -> Tls {
+        self.tls.clone()
+    }
+
+    /// A name can have several addresses, as `localhost` does. The driver would try them all
+    /// and report what the last one said. This stops at the first where a server answers, so
+    /// that a wrong password isn't reported as a refused connection.
+    async fn connect(&self) -> Result<Client, tokio_postgres::Error> {
+        let mut attempts = vec![self.config.clone()];
+        let ports = self.config.get_ports();
+        if let ([Host::Tcp(name)], []) = (self.config.get_hosts(), self.config.get_hostaddrs())
+            && let port = ports.first().copied().unwrap_or(5432)
+            && let Ok(addresses) = tokio::net::lookup_host((name.as_str(), port)).await
+        {
+            let mut addresses: Vec<_> = addresses.map(|a| a.ip()).collect();
+            addresses.dedup();
+            if addresses.len() > 1 {
+                attempts = vec![self.config.clone(); addresses.len()];
+                for (config, address) in attempts.iter_mut().zip(addresses) {
+                    config.hostaddr(address);
+                }
+            }
+        }
+        let last = attempts.len() - 1;
+        for config in &attempts[..last] {
+            match config.connect(self.tls()).await {
+                Err(e) if is_unreachable(&e) => {}
+                result => return result.map(spawn),
+            }
+        }
+        attempts[last].connect(self.tls()).await.map(spawn)
+    }
+
     pub async fn setup(&self, client: &Client) -> Result<(), tokio_postgres::Error> {
         if self.own_time_zone { Ok(()) } else { client.batch_execute(SETUP).await }
     }
@@ -114,8 +149,30 @@ impl Manager {
     /// because the request may arrive late and would stop the next statement.
     pub async fn cancel(&self, server: Server) {
         // If it fails, the server finishes the statement for nobody.
-        let _ = server.client.cancel_token().cancel_query(self.tls.clone()).await;
+        let _ = server.client.cancel_token().cancel_query(self.tls()).await;
     }
+}
+
+/// Runs what does the reading and writing. When it fails, so do the calls on the client.
+fn spawn<S, T>((client, connection): (Client, Connection<S, T>)) -> Client
+where
+    Connection<S, T>: Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+{
+    tokio::spawn(connection);
+    client
+}
+
+/// Whether nothing answered at an address.
+fn is_unreachable(error: &tokio_postgres::Error) -> bool {
+    use std::io::ErrorKind::*;
+
+    let source = std::error::Error::source(error);
+    source.and_then(|e| e.downcast_ref::<std::io::Error>()).is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ConnectionRefused | TimedOut | HostUnreachable | NetworkUnreachable | AddrNotAvailable
+        )
+    })
 }
 
 #[cfg(feature = "tls")]
@@ -159,9 +216,7 @@ impl managed::Manager for Manager {
     type Error = tokio_postgres::Error;
 
     async fn create(&self) -> Result<Server, tokio_postgres::Error> {
-        let (client, connection) = self.config.connect(self.tls.clone()).await?;
-        // It does the reading and writing. When it fails, so do the calls on `client`.
-        tokio::spawn(connection);
+        let client = self.connect().await?;
         self.setup(&client).await?;
         Ok(Server { client, statements: Statements(LruCache::new(STATEMENTS)) })
     }

@@ -141,17 +141,19 @@ async fn types() {
         1
     );
     assert_eq!(samples().filter(|s| s.tags.has("a b")).count(db).await.unwrap(), 1);
+    assert_eq!(samples().filter(|s| s.tags.has_any(["x", "a b"])).count(db).await.unwrap(), 1);
+    assert_eq!(samples().filter(|s| s.tags.has_all([""; 0])).count(db).await.unwrap(), 2);
     assert_eq!(samples().filter(|s| s.tags.has("a")).count(db).await.unwrap(), 0);
     assert_eq!(samples().filter(|s| s.colors.has(s.color)).count(db).await.unwrap(), 1);
     assert_eq!(
         samples()
-            .filter(|s| s.colors.has_all(vec![Color::Red, Color::DarkBlue]))
+            .filter(|s| s.colors.has_all([Color::Red, Color::DarkBlue]))
             .count(db)
             .await
             .unwrap(),
         1
     );
-    assert_eq!(samples().filter(|s| s.sizes.has_any(vec![7, 3])).count(db).await.unwrap(), 1);
+    assert_eq!(samples().filter(|s| s.sizes.has_any(&[7, 3])).count(db).await.unwrap(), 1);
     assert_eq!(samples().filter(|s| s.sizes == vec![1, -2, 3]).count(db).await.unwrap(), 1);
     assert_eq!(samples().filter(|s| s.tags.item_count() > 3).count(db).await.unwrap(), 1);
     assert_eq!(

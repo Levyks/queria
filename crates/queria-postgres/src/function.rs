@@ -5,7 +5,7 @@ pub use queria::function::{DateFunctions, NumberFunctions, TextFunctions};
 use std::sync::Arc;
 
 use queria::private::{Node, Operand, Tree, operator, pattern, template};
-use queria::{Comparable, Element, SqlType, Value};
+use queria::{Bind, Comparable, Element, SqlType, Value};
 
 use crate::{Cond, Expr, Postgres};
 
@@ -50,6 +50,10 @@ where
 }
 impl<O: Operand<Backend = Postgres>> PostgresText for O where O::Type: SqlType<Base = String> {}
 
+fn array<T: Element>(items: Vec<Value>) -> Tree {
+    Arc::new(Node::Param(Value::Array(items), Vec::<T>::KIND))
+}
+
 /// Columns that hold an array, such as `text[]`.
 pub trait ArrayFunctions<T: Element>: Operand<Backend = Postgres>
 where
@@ -61,21 +65,28 @@ where
         match &*item {
             // Like this, it can use an index on the array.
             Node::Param(value, _) => {
-                let list = Node::Param(Value::Array(vec![value.clone()]), Vec::<T>::KIND);
-                operator(self.to_tree(), " @> ", Arc::new(list))
+                operator(self.to_tree(), " @> ", array::<T>(vec![value.clone()]))
             }
             _ => template("{1} = ANY({0})", vec![self.to_tree(), item]),
         }
     }
 
-    /// Whether the array has every one of these.
-    fn has_all<R: Comparable<Vec<T>, Postgres>>(&self, items: R) -> Cond {
-        operator(self.to_tree(), " @> ", items.into_side())
+    /// Whether the array has every one of these: `m.tags.has_all(["a", "b"])`.
+    fn has_all<I>(&self, items: I) -> Cond
+    where
+        I: IntoIterator,
+        I::Item: Bind<T>,
+    {
+        operator(self.to_tree(), " @> ", array::<T>(items.into_iter().map(Bind::bind).collect()))
     }
 
     /// Whether the array has at least one of these.
-    fn has_any<R: Comparable<Vec<T>, Postgres>>(&self, items: R) -> Cond {
-        operator(self.to_tree(), " && ", items.into_side())
+    fn has_any<I>(&self, items: I) -> Cond
+    where
+        I: IntoIterator,
+        I::Item: Bind<T>,
+    {
+        operator(self.to_tree(), " && ", array::<T>(items.into_iter().map(Bind::bind).collect()))
     }
 
     /// The number of items.
@@ -116,7 +127,7 @@ where
     /// Whether it contains this JSON at the top: every member of an object, or every item
     /// of an array. It can use a GIN index.
     fn contains_json(&self, json: serde_json::Value) -> Cond {
-        let json: Tree = Comparable::<serde_json::Value, Postgres>::into_side(json);
+        let json = Comparable::<serde_json::Value, Postgres>::into_side(json);
         operator(self.to_tree(), " @> ", json)
     }
 

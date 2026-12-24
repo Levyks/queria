@@ -1,7 +1,7 @@
 # Queria
 
-LINQ-style typed queries for Rust, on [TrixDB](https://github.com/Levyks/trixdb) (sync) and
-MySQL (async).
+LINQ-style typed queries for Rust, on [TrixDB](https://github.com/Levyks/trixdb) (sync), Postgres
+and MySQL (async).
 
 ```rust
 use queria_trixdb::prelude::*;
@@ -43,7 +43,7 @@ no lazy loading: only methods that take `db` talk to the database.
 ## Install
 
 ```sh
-cargo add queria-trixdb   # or queria-mysql
+cargo add queria-trixdb   # or queria-postgres, or queria-mysql
 ```
 
 Add only the adapter. It has everything an app needs, including the types from `queria`.
@@ -79,18 +79,25 @@ Commit that file and run `queria check` in CI, which fails when it is out of dat
 only a tool; your app doesn't depend on it.
 
 ```sh
-cargo install queria-cli                    # TrixDB, inside the program
-cargo install queria-cli --features mysql   # and MySQL
+cargo install queria-cli                             # TrixDB, inside the program
+cargo install queria-cli --features postgres,mysql   # and the others
 queria generate
 ```
 
-It finds out from `Cargo.toml` whether the app uses TrixDB or MySQL. For MySQL, TrixDB runs the
-migrations with its own extensions turned off. If MySQL accepts something that TrixDB doesn't, or
-you want the real thing, use a container, which is removed afterwards, or a server you have:
+It finds out from `Cargo.toml` which database the app uses, and runs the migrations there:
+
+| | Runs them on |
+|---|---|
+| TrixDB | TrixDB, inside the program |
+| Postgres | a container of `postgres:18`, removed afterwards |
+| MySQL | TrixDB, with its own extensions turned off |
+
+If MySQL accepts something that TrixDB doesn't, or you want another version or your own server, say so:
 
 ```sh
 queria generate --docker mysql:8.4
-queria generate --database mysql://user@localhost/meters   # only reads it
+queria generate --server postgres://me@localhost/postgres     # in a new database, dropped afterwards
+queria generate --database postgres://me@localhost/meters     # runs nothing, only reads this one
 ```
 
 Everything in `queria.toml` is optional:
@@ -98,9 +105,10 @@ Everything in `queria.toml` is optional:
 ```toml
 migrations = "migrations"          # files named V1__name.sql
 output = "src/schema.rs"
-docker = "mysql:8.4"               # always use a container
+docker = "postgres:17"             # always use this container
 tables = ["meters", "changes"]     # only these
 derive = ["serde::Serialize"]      # for every struct
+not-null = ["active_meters.id"]    # for views: Postgres doesn't say which columns can be NULL
 
 [types]
 "meters.id" = "crate::MeterId"     # your own type for a column and those that refer to it
@@ -128,7 +136,7 @@ You can also write the structs by hand.
 | `.max(db, \|c\| c.seq)`, `min`, `sum` | one value |
 | `.each(db, \|row\| Ok(()))` | nothing; the rows aren't collected |
 
-On MySQL, add `.await`.
+On Postgres and MySQL, add `.await`.
 
 ```rust
 meters()
@@ -178,7 +186,7 @@ meters().filter(|m| normalized(m.model.into()) == "x1" || soundex(m.model) == "X
 
 ```rust
 insert!(Change { meter_id, state: ChangeState::Pending }).run(db)?;          // or .id(db)
-insert!(Change { meter_id: m, state: ChangeState::Pending } for m in list).run(db)?;
+insert!(Change { meter_id: m, state: ChangeState::Pending } for m in list).run(db)?;     // all or none
 upsert!(Setting { name, body, updated: now, created: now } keep created).run(db)?;
 
 changes()
@@ -194,7 +202,7 @@ Leaving out a required column doesn't compile. `update` and `delete` need a filt
 ## Transactions
 
 ```rust
-db.write(|tx| {                              // MySQL: db.write(async |tx| { ... run(&tx).await })
+db.write(|tx| {                              // async: db.write(async |tx| { ... run(&tx).await })
     let next = changes().filter(|c| c.state == ChangeState::Pending).for_update().first(tx)?;
     tx.after_commit(|| notify());
     Ok(next)
@@ -203,7 +211,7 @@ db.read(|tx| { ... })?;                      // one snapshot; writes don't compi
 ```
 
 `write` commits on `Ok` and rolls back on `Err`. After a conflict with another transaction it runs
-the closure again, so side effects belong in `after_commit`. As in MySQL, two transactions can
+the closure again, so side effects belong in `after_commit`. Two transactions can
 read the same value and overwrite each other's change. Use `for_update()` on what you read, or
 `db.serializable()`.
 
@@ -211,21 +219,63 @@ read the same value and overwrite each other's change. Use `for_update()` on wha
 
 `Db` is cheap to clone; share it freely. It reuses connections by itself:
 
-| | TrixDB | MySQL |
-|---|---|---|
-| Calls | sync | async, on tokio |
-| `Db` holds | the engine and up to 64 idle sessions | a pool of network connections |
-| Limit | none: a call never waits for a session | 100 connections; then calls wait |
-| Settings | none needed | `mysql://...?pool_min=5&pool_max=20` |
+| | TrixDB | Postgres | MySQL |
+|---|---|---|---|
+| Calls | sync | async, on tokio | async, on tokio |
+| `Db` holds | the engine and up to 64 idle sessions | a pool of connections | a pool of connections |
+| Limit | none: a call never waits | 20 connections; then calls wait | 100 connections; then calls wait |
+| Settings | none needed | `postgres://...?pool_max=50` | `mysql://...?pool_min=5&pool_max=20` |
 
-A pool made with `mysql_async` works too: `Db::new(pool)`. Connections keep their prepared
-statements between calls. One that was cancelled midway, or ran something like `SET`, is reset or
-thrown away before anyone else gets it.
+Connections keep their prepared statements between calls. One that was cancelled midway, or ran
+something like `SET`, is reset or thrown away before anyone else gets it. For what this library
+doesn't cover, there is `db.session()` on TrixDB, `db.client()` on Postgres and `db.pool()` on MySQL.
+
+## Postgres
+
+```rust
+use queria_postgres::prelude::*;
+
+#[queries]
+async fn claim(db: &Db, count: u64) -> Result<Vec<Job>> {
+    jobs()
+        .filter(|j| j.state == JobState::Ready && j.tags.has("export"))
+        .order_by(|j| j.id)
+        .take(count)
+        .returning(|j| j)                            // the rows as they are afterwards
+        .update(db, |j| [j.state.set(JobState::Running)])
+        .await
+}
+```
+
+What it has beyond the other databases:
+
+- **`returning`** on `insert!`, `update` and `delete`, in the same statement:
+  `insert!(Job { .. }).returning(|j| (j.id, j.made)).one(db)`.
+- **Enums** made with `CREATE TYPE` become Rust enums, one for each type.
+- **Arrays** are `Vec<T>`: `tags.has("x")`, `tags.has_any(["x", "y"])`, `has_all`, `item_count`.
+- **JSON** is `serde_json::Value`, or a type of yours with `"jobs.options" = "Json<crate::Options>"` under
+  `[types]`: `options.get_text("level")`, `get`, `contains_json`, `has_key`.
+- **Text** has `contains_ignore_case`, `starts_with_ignore_case`, `eq_ignore_case` and `matches` for
+  regular expressions. Postgres tells upper from lower case, where MySQL usually doesn't.
+- **Other types**: `#[derive(SqlType)] #[sql(type = "inet")] struct Address(String);`
+
+What works differently:
+
+- An upsert looks at the primary key. For other unique columns, name them:
+  `upsert!(...).on(|j| (j.code, j.region)).run(db)`.
+- After a statement fails, Postgres accepts nothing more in that transaction, and `write` returns an error even if
+  the closure goes on. Put a part that may fail in `tx.nested(async |tx| ...)`.
+- `for_update` locks the rows of the query's own tables, not the ones that links lead to.
+- Each migration runs in a transaction, so one that fails leaves nothing behind, and several programs may
+  start at once. A statement that can't run in one, such as `CREATE INDEX CONCURRENTLY`, needs a file of its
+  own that starts with the line `-- no-transaction`.
+- Encrypted connections always check the server's certificate. For one of your own, use
+  `?sslmode=require&sslrootcert=ca.pem`.
 
 ## Raw SQL
 
 ```rust
-let rows: Vec<Report> = sql("SELECT ... WHERE day >= ?").bind(start).to_vec(db)?;
+let rows: Vec<Report> = sql("SELECT ... WHERE day >= ?").bind(start).to_vec(db)?;     // Postgres: $1
 ```
 
 `Report` derives `FromRow`. Nothing in the text is checked before it runs.
@@ -235,6 +285,9 @@ let rows: Vec<Report> = sql("SELECT ... WHERE day >= ?").bind(start).to_vec(db)?
 ```rust
 #[queria_trixdb::test(schema::MIGRATIONS)]
 fn claims_once(db: Db) { ... }               // its own database in memory
+
+#[queria_postgres::test(schema::MIGRATIONS)]
+async fn claims_once(db: Db) { ... }         // its own database on the server in QUERIA_POSTGRES_URL
 ```
 
 ## Speed
@@ -243,7 +296,13 @@ One read by key takes 2.0 µs through Queria and 0.8 µs directly on the engine.
 0.7 µs of that. It isn't cached. The same query always gives the same text, so the database can
 reuse its plan. `cargo run --release -p queria-trixdb --example speed` measures it.
 
-On MySQL the network decides: a read by key took 0.50 ms through Queria, and 0.48 ms with
+On Postgres and MySQL the network decides, so what counts is how often a call waits for the server. On
+Postgres a read or a write by itself waits once, and a transaction once for each call and once for the
+commit: `BEGIN` and savepoints travel with the next statement. Many rows go in few statements, or all at
+once without waiting in between. A list of any length is one parameter, so `is_in` always uses the same
+prepared statement.
+
+On MySQL, a read by key took 0.50 ms through Queria, and 0.48 ms with
 `mysql_async` on one connection that had prepared it already.
 
 ## Limits
@@ -254,23 +313,27 @@ On MySQL the network decides: a read by key took 0.50 ms through Queria, and 0.4
 - MySQL runs the assignments of an `update` from left to right, and can't change a table that a
   subquery of the same statement reads.
 - A table in another module needs its path: `#[belongs_to(crate::stock::Meter)]`.
-- MariaDB and Postgres aren't supported.
+- MariaDB isn't supported.
+- Inside `db.write` on Postgres, the two statements of `with_many` can see different moments. In `db.read`,
+  and used directly, they see the same one.
 
 ## Working on it
 
 ```sh
-cargo test --workspace --features queria-cli/mysql
+docker run -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres
+export QUERIA_POSTGRES_URL=postgres://postgres@127.0.0.1/postgres
+cargo test --workspace --features queria-cli/mysql,queria-cli/postgres
 ```
 
-The MySQL tests use TrixDB's MySQL server. To use a real one, set `QUERIA_MYSQL_URL`; the tests make and
-drop their own databases. `cargo test -p queria-cli --features mysql -- --ignored` needs Docker.
+The tests make and drop their own databases. The MySQL tests use TrixDB's MySQL server, or a real one in
+`QUERIA_MYSQL_URL`. `cargo test -p queria-cli --features mysql,postgres -- --ignored` needs Docker.
 
 `python publish.py` checks that every crate can be published.
 
 | Crate | Contents |
 |---|---|
-| `queria` | Queries, writes and the SQL writer, without a database |
+| `queria` | Queries, writes, the SQL writer and transactions, without a database |
 | `queria-macros` | `#[table]`, `#[queries]`, `row!`, `insert!` and the rest |
-| `queria-mysql-dialect` | What TrixDB and MySQL share: functions, migrations, reading a schema |
-| `queria-trixdb`, `queria-mysql` | The adapters that apps use |
+| `queria-mysql-dialect` | What TrixDB and MySQL share: functions, running migrations, reading a schema |
+| `queria-trixdb`, `queria-postgres`, `queria-mysql` | The adapters that apps use |
 | `queria-cli` | `queria generate` and `queria check` |

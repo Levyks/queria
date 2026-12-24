@@ -16,7 +16,15 @@ import urllib.error
 import urllib.request
 
 # Each one needs only the ones before it.
-CRATES = ["queria-macros", "queria", "queria-mysql-dialect", "queria-trixdb", "queria-mysql", "queria-cli"]
+CRATES = [
+    "queria-macros",
+    "queria",
+    "queria-mysql-dialect",
+    "queria-trixdb",
+    "queria-mysql",
+    "queria-postgres",
+    "queria-cli",
+]
 
 
 def published(name, version):

@@ -296,7 +296,7 @@ fn moment(raw: &[u8]) -> Result<i64, Failure> {
 
 /// Four decimal digits in each pair of bytes, the first of which has the given weight.
 fn numeric(raw: &[u8]) -> Result<String, Failure> {
-    let mut words = raw.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+    let mut words = raw.as_chunks().0.iter().map(|pair| u16::from_be_bytes(*pair));
     let mut header = || words.next().ok_or("a numeric value is too short");
     let (count, weight, sign, scale) = (header()?, header()? as i16, header()?, header()?);
     match sign {

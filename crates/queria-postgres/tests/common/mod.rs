@@ -6,6 +6,7 @@ use queria_postgres::{Db, sql};
 pub struct Server {
     pub db: Db,
     /// Without options.
+    #[allow(dead_code, reason = "only some of the test programs need it")]
     pub url: String,
     root: Db,
     name: String,
