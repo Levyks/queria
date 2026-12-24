@@ -68,6 +68,12 @@ pub trait Task: Send {
         Atomic::No
     }
 
+    /// Whether `next` doesn't depend on what earlier statements returned. Then an adapter may
+    /// call it until the end first, and send every statement without waiting in between.
+    fn independent(&self) -> bool {
+        false
+    }
+
     /// Whether `names` is needed.
     fn wants_names(&self) -> bool {
         false

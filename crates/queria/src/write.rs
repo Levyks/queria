@@ -162,6 +162,9 @@ impl<R: 'static, C: Collect<R>> Task for Written<R, C> {
     fn atomic(&self) -> Atomic {
         several(&self.statements)
     }
+    fn independent(&self) -> bool {
+        true
+    }
     fn next(&mut self) -> Result<Option<Statement>> {
         self.statements.pop_front().transpose()
     }
@@ -332,6 +335,9 @@ impl Task for InsertAll {
     fn atomic(&self) -> Atomic {
         several(&self.statements)
     }
+    fn independent(&self) -> bool {
+        true
+    }
     fn next(&mut self) -> Result<Option<Statement>> {
         self.statements.pop_front().transpose()
     }
@@ -351,6 +357,9 @@ impl<K: Task> Task for Quiet<K> {
     type Output = ();
     fn atomic(&self) -> Atomic {
         self.0.atomic()
+    }
+    fn independent(&self) -> bool {
+        self.0.independent()
     }
     fn next(&mut self) -> Result<Option<Statement>> {
         self.0.next()

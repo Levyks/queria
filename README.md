@@ -298,8 +298,8 @@ reuse its plan. `cargo run --release -p queria-trixdb --example speed` measures 
 
 On Postgres and MySQL the network decides, so what counts is how often a call waits for the server. On
 Postgres a read or a write by itself waits once, and a transaction once for each call and once for the
-commit: `BEGIN` and savepoints travel with the next statement. Many rows go in few statements, or all at
-once without waiting in between. A list of any length is one parameter, so `is_in` always uses the same
+commit: `BEGIN` and savepoints travel with the next statement. Many rows are sent at once, without
+waiting in between. A list of any length is one parameter, so `is_in` always uses the same
 prepared statement.
 
 On MySQL, a read by key took 0.50 ms through Queria, and 0.48 ms with

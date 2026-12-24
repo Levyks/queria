@@ -268,8 +268,15 @@ impl transaction::Connection for Connection {
 
     async fn run<K: Task>(&mut self, mut task: K) -> Result<K::Output> {
         while let Some(statement) = task.next()? {
-            let done = self.statement(statement, &mut task).await?;
-            task.done(done)?;
+            let mut batch = vec![statement];
+            while task.independent()
+                && let Some(statement) = task.next()?
+            {
+                batch.push(statement);
+            }
+            for done in self.send(&batch, &mut task).await? {
+                task.done(done)?;
+            }
         }
         task.finish()
     }
@@ -312,15 +319,19 @@ impl From<tokio_postgres::Error> for Failure {
     }
 }
 
-/// What a statement did, and whether all of its result has arrived.
-type Outcome = Result<(Done, bool), Failure>;
+/// What statements did, and whether all of their results have arrived.
+type Outcome<T> = Result<(T, bool), Failure>;
 
 impl Connection {
-    async fn statement(&mut self, statement: Statement, task: &mut impl Task) -> Result<Done> {
-        let about_rows = statement.is_about_rows();
+    /// Sends statements all at once, together with the commands that waited for them.
+    async fn send(&mut self, batch: &[Statement], task: &mut impl Task) -> Result<Vec<Done>> {
+        let about_rows = batch.iter().all(Statement::is_about_rows);
         self.altered |= !about_rows;
         // The simple protocol accepts several statements, but its results are only text.
-        let as_text = !about_rows && statement.params.is_empty() && !task.wants_names();
+        let script = match batch {
+            [only] if !about_rows && only.params.is_empty() && !task.wants_names() => Some(only),
+            _ => None,
+        };
         // Then nothing is lost by starting over.
         let mut first = !self.open;
         loop {
@@ -329,10 +340,9 @@ impl Connection {
             let server = self.server.as_mut().expect("it is there until dropped");
             let Server { client, statements } = &mut **server;
             let run = async {
-                if as_text {
-                    script(client, &statement.sql).await
-                } else {
-                    rows(client, statements, &statement, task).await
+                match script {
+                    Some(script) => run_script(client, &script.sql).await,
+                    None => run_batch(client, statements, batch, task).await,
                 }
             };
             let outcome = if commands.is_empty() {
@@ -358,7 +368,7 @@ impl Connection {
             if !is_stale(&e) {
                 return Err(task.failed(error(e)));
             }
-            server.statements.forget(&statement.sql);
+            batch.iter().for_each(|s| server.statements.forget(&s.sql));
             if !first {
                 // This transaction is lost, but the next one will work.
                 return Err(Error::lost_conflict());
@@ -374,59 +384,68 @@ impl Connection {
 }
 
 /// Runs SQL that may have several statements.
-async fn script(client: &tokio_postgres::Client, sql: &str) -> Outcome {
+async fn run_script(client: &tokio_postgres::Client, sql: &str) -> Outcome<Vec<Done>> {
     let mut done = Done::default();
     for message in client.simple_query(sql).await? {
         if let SimpleQueryMessage::CommandComplete(affected) = message {
             done.affected = affected;
         }
     }
-    Ok((done, true))
+    Ok((vec![done], true))
 }
 
-/// Runs a prepared statement once for each list of parameters.
-async fn rows(
+/// Runs prepared statements, each once for every list of its parameters.
+async fn run_batch(
     client: &tokio_postgres::Client,
     statements: &mut Statements,
-    statement: &Statement,
+    batch: &[Statement],
     task: &mut impl Task,
-) -> Outcome {
+) -> Outcome<Vec<Done>> {
     /// How many are on their way at once, which limits the memory they need.
     const SENT: usize = 1024;
-    let Statement { sql, params, repeat } = statement;
-    let prepared = statements.get(client, sql).await?;
-    if task.wants_names() {
-        let names: Vec<_> = prepared.columns().iter().map(|c| c.name().to_owned()).collect();
-        let named = task.names(&names);
-        named.map_err(|error| Failure::Result { error, finished: true })?;
+    let mut prepared = Vec::with_capacity(batch.len());
+    for statement in batch {
+        prepared.push(statements.get(client, &statement.sql).await?);
     }
-    let send = async |params: &[Value]| {
-        client.query_raw(&prepared, params.iter().map(Param).collect::<Vec<_>>()).await
+    let send = async |statement: &tokio_postgres::Statement, params: &[Value]| {
+        client.query_raw(statement, params.iter().map(Param).collect::<Vec<_>>()).await
     };
-    if repeat.is_empty() {
-        return read(send(params).await?, task).await;
+    if let ([only], [statement]) = (batch, &prepared[..])
+        && only.repeat.is_empty()
+    {
+        if task.wants_names() {
+            let names: Vec<_> = statement.columns().iter().map(|c| c.name().to_owned()).collect();
+            let named = task.names(&names);
+            named.map_err(|error| Failure::Result { error, finished: true })?;
+        }
+        let (done, finished) = read(send(statement, &only.params).await?, task).await?;
+        return Ok((vec![done], finished));
     }
-    let mut done = Done::default();
-    let all: Vec<&[Value]> = std::iter::once(params).chain(repeat).map(Vec::as_slice).collect();
-    for some in all.chunks(SENT) {
+    let mut done = vec![Done::default(); batch.len()];
+    let runs = batch.iter().zip(&prepared).enumerate().flat_map(|(i, (statement, prepared))| {
+        let all = std::iter::once(&statement.params).chain(&statement.repeat);
+        all.map(move |params| (i, prepared, params.as_slice()))
+    });
+    let runs: Vec<_> = runs.collect();
+    for some in runs.chunks(SENT) {
         let mut sent = Vec::with_capacity(some.len());
-        for params in some {
-            let mut running = Box::pin(maybe_done(send(params)));
+        for (i, statement, params) in some {
+            let mut running = Box::pin(maybe_done(send(statement, params)));
             // The first poll sends it, so they arrive in this order.
             poll_fn(|cx| Poll::Ready(_ = running.as_mut().poll(cx))).await;
-            sent.push(running);
+            sent.push((*i, running));
         }
-        for mut running in sent {
+        for (i, mut running) in sent {
             running.as_mut().await;
             let stream = running.as_mut().take_output().expect("it has finished");
             let (one, _) = read(stream?, task).await?;
-            done.affected += one.affected;
+            done[i].affected += one.affected;
         }
     }
     Ok((done, true))
 }
 
-async fn read(stream: RowStream, task: &mut impl Task) -> Outcome {
+async fn read(stream: RowStream, task: &mut impl Task) -> Outcome<Done> {
     let mut stream = pin!(stream);
     while let Some(row) = stream.next().await {
         let stopped = match give(&row?, task) {
