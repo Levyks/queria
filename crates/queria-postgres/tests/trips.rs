@@ -61,7 +61,7 @@ async fn proxy(server: String) -> u16 {
 }
 
 /// The trips of the quickest of a few runs, after one that prepares the statements.
-async fn trips(call: impl AsyncFn()) -> u128 {
+async fn trips<T>(call: impl AsyncFn() -> T) -> u128 {
     call().await;
     let mut best = Duration::MAX;
     for _ in 0..4 {
@@ -89,28 +89,25 @@ async fn calls_wait_as_little_as_possible() {
 
     let mut found = Vec::new();
     let mut note = |name: &'static str, trips: u128| found.push((name, trips));
-    note("read", trips(async || drop(one().first(db).await.unwrap())).await);
-    note(
-        "update",
-        trips(async || drop(one().update(db, |r| [r.name.set("b")]).await.unwrap())).await,
-    );
+    note("read", trips(async || one().first(db).await.unwrap()).await);
+    note("update", trips(async || one().update(db, |r| [r.name.set("b")]).await.unwrap()).await);
     // The second is for the commit.
     note(
         "update_one",
-        trips(async || drop(one().update_one(db, |r| [r.name.set("b")]).await.unwrap())).await,
+        trips(async || one().update_one(db, |r| [r.name.set("b")]).await.unwrap()).await,
     );
     note(
         "with_many",
-        trips(async || drop(one().with_many(|r| r.below()).to_vec(db).await.unwrap())).await,
+        trips(async || one().with_many(|r| r.below()).to_vec(db).await.unwrap()).await,
     );
     let read = async || db.read(async |tx| one().first(&tx).await).await.unwrap();
-    note("db.read with one call", trips(async || drop(read().await)).await);
+    note("db.read with one call", trips(async || read().await).await);
     let write = async |tx: WriteTx| {
         one().first(&tx).await?;
         tx.nested(async |tx| one().update(&tx, |r| [r.name.set("c")]).await).await?;
         one().update_one(&tx, |r| [r.name.set("d")]).await
     };
-    note("db.write with three calls", trips(async || drop(db.write(&write).await.unwrap())).await);
+    note("db.write with three calls", trips(async || db.write(&write).await.unwrap()).await);
     let list: Vec<_> =
         (10..1310).map(|id| Entry { id, parent: None, name: id.to_string() }).collect();
     let insert = async || {
