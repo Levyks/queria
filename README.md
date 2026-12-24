@@ -247,7 +247,7 @@ async fn claim(db: &Db, count: u64) -> Result<Vec<Job>> {
 }
 ```
 
-What it has beyond the other databases:
+Tested on versions 13 and 18. What it has beyond the other databases:
 
 - **`returning`** on `insert!`, `update` and `delete`, in the same statement:
   `insert!(Job { .. }).returning(|j| (j.id, j.made)).one(db)`.
