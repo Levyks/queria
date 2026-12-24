@@ -153,7 +153,7 @@ async fn types() {
             .unwrap(),
         1
     );
-    assert_eq!(samples().filter(|s| s.sizes.has_any(&[7, 3])).count(db).await.unwrap(), 1);
+    assert_eq!(samples().filter(|s| s.sizes.has_any([7, 3])).count(db).await.unwrap(), 1);
     assert_eq!(samples().filter(|s| s.sizes == vec![1, -2, 3]).count(db).await.unwrap(), 1);
     assert_eq!(samples().filter(|s| s.tags.item_count() > 3).count(db).await.unwrap(), 1);
     assert_eq!(
