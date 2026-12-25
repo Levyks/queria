@@ -23,10 +23,29 @@ impl Statement {
     /// Whether it reads or changes rows. Others, such as `CREATE` and `SET`, can't always
     /// be prepared, and may change how later statements behave.
     pub fn is_about_rows(&self) -> bool {
-        let start = self.sql.trim_start();
-        ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "MERGE", "VALUES"]
-            .iter()
-            .any(|word| start.get(..word.len()).is_some_and(|text| text.eq_ignore_ascii_case(word)))
+        let words = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "MERGE", "VALUES", "TABLE"];
+        words.iter().any(|word| self.starts_with(word))
+    }
+
+    /// Whether the first word of the SQL is this one, after comments and parentheses.
+    pub fn starts_with(&self, word: &str) -> bool {
+        let mut rest = self.sql.as_str();
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+            let end = if rest.starts_with("--") || rest.starts_with('#') {
+                rest.find('\n')
+            } else if rest.starts_with("/*") && !rest.starts_with("/*!") {
+                // `/*! ... */` is code for MySQL.
+                rest.find("*/").map(|end| end + 1)
+            } else {
+                let first = rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+                return first.is_some_and(|first| first.eq_ignore_ascii_case(word));
+            };
+            match end {
+                Some(end) => rest = &rest[end + 1..],
+                None => return false,
+            }
+        }
     }
 }
 
@@ -236,4 +255,29 @@ impl<T: Send, F: FnOnce(u64) -> Result<T> + Send> Task for Change<F> {
 
 pub(crate) fn renderer<B: Backend>() -> Renderer {
     Renderer::new(B::DIALECT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Statement;
+
+    #[test]
+    fn rows_or_something_else() {
+        let about = |sql: &str| Statement::new(sql.to_owned(), Vec::new()).is_about_rows();
+        for sql in [
+            "SELECT 1",
+            " select(1)",
+            "-- a (b\n# c\nSELECT 1",
+            "/* a */ (/* b */(Select 1) UNION SELECT 2)",
+            "TABLE notes",
+            "with x as (select 1) select 2",
+        ] {
+            assert!(about(sql), "{sql}");
+        }
+        for sql in
+            ["", "SET x = 1", "/*! SELECT */ 1", "-- SELECT", "/* SELECT", "SELECTED", "CALL f()"]
+        {
+            assert!(!about(sql), "{sql}");
+        }
+    }
 }

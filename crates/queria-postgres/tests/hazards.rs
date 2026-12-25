@@ -213,6 +213,18 @@ async fn tables_that_change() {
     let made = add(6..9).returning(|n| n.body).to_vec(db).await.unwrap();
     assert_eq!(made.len(), 3);
 
+    // Also raw SQL that doesn't begin with `SELECT`.
+    let raw = async || {
+        for text in ["-- all\nSELECT body FROM notes", "/* all */ (SELECT body FROM notes)"] {
+            sql(text).to_vec::<String>(db).await.unwrap();
+        }
+    };
+    raw().await;
+    let kept = pid(db).await;
+    sql("ALTER TABLE notes ALTER body TYPE varchar(30)").execute(other).await.unwrap();
+    raw().await;
+    assert_eq!(pid(db).await, kept);
+
     // A wider type for a parameter.
     let far = 5_000_000_000;
     assert!(note(far).count(db).await.is_err());

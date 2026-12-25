@@ -410,9 +410,8 @@ impl Connection {
             }
             // The others are probably in the same state.
             server.statements.forget_all();
-            // Anything not about rows, such as a procedure, may have saved something before it
-            // failed.
-            if !about_rows && !progress.preparing {
+            // Outside a transaction, a procedure may have saved something before it failed.
+            if !about_rows && !progress.preparing && !self.open {
                 return Err(task.failed(error(e)));
             }
             if !first || self.broken || progress.given {
@@ -487,7 +486,7 @@ async fn run_batch(
             let named = task.names(&names);
             named.map_err(|error| Failure::Result { error, finished: true })?;
         }
-        let only_reads = connect::only_reads(&only.sql);
+        let only_reads = connect::only_reads(only);
         let stream = send(statement, &only.params).await?;
         let (done, finished) = read(stream, only_reads, task, &mut progress.given).await?;
         return Ok((vec![done], finished));

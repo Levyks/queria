@@ -291,9 +291,9 @@ pub fn changes_statements(sql: &str) -> bool {
 
 /// Whether nothing is lost if the server stops halfway, as far as the text tells. A word that
 /// is there for another reason only costs time.
-pub fn only_reads(sql: &str) -> bool {
-    let sql = sql.to_ascii_lowercase();
-    sql.trim_start().starts_with("select")
+pub fn only_reads(statement: &queria::Statement) -> bool {
+    let sql = statement.sql.to_ascii_lowercase();
+    statement.starts_with("SELECT")
         || !["insert", "update", "delete", "merge", "call"].iter().any(|word| sql.contains(word))
 }
 
