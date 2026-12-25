@@ -135,6 +135,25 @@ pub struct ManySelected<T, B> {
     child: Tree,
 }
 
+impl<T: Send + 'static, B: Backend> ManySelected<T, B> {
+    /// The query for the rows of several parents.
+    fn statement(&self, keys: &[Value]) -> Result<Statement> {
+        let kind = match &*self.child {
+            Node::Column(source, name) => source
+                .table
+                .columns
+                .iter()
+                .find(|c| c.name == *name)
+                .map_or(crate::Kind::Text, |c| c.kind),
+            _ => crate::Kind::Text,
+        };
+        let list = keys.iter().map(|k| Arc::new(Node::Param(k.clone(), kind))).collect();
+        let mut body = self.query.body.clone();
+        body.filters.insert(0, Arc::new(Node::InList(self.child.clone(), list)));
+        task::renderer::<B>().select(&body, &self.query.columns)
+    }
+}
+
 /// What `with_many` accepts: `m.changes()`, filtered, sorted, or with a `select`.
 pub trait Children {
     type Row: Send + 'static;
@@ -182,6 +201,12 @@ impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
         parents.columns.push(children.parent.clone());
         children.query.columns.insert(0, children.child.clone());
         WithMany { parents, children }
+    }
+
+    /// The SQL and parameters of `to_vec`, for logging and tests: the rows, and then their
+    /// linked rows. The second needs keys that the first finds, so NULL stands for them.
+    pub fn to_sql(&self) -> Result<[Statement; 2]> {
+        Ok([self.parents.to_sql()?, self.children.statement(&[Value::Null])?])
     }
 
     /// Every row with its linked rows.
@@ -271,19 +296,7 @@ where
             return Ok(None);
         }
         self.sent += keys.len();
-        let kind = match &*self.children.child {
-            Node::Column(source, name) => source
-                .table
-                .columns
-                .iter()
-                .find(|c| c.name == *name)
-                .map_or(crate::Kind::Text, |c| c.kind),
-            _ => crate::Kind::Text,
-        };
-        let list = keys.iter().map(|k| Arc::new(Node::Param(k.clone(), kind))).collect();
-        let mut body = self.children.query.body.clone();
-        body.filters.insert(0, Arc::new(Node::InList(self.children.child.clone(), list)));
-        task::renderer::<B>().select(&body, &self.children.query.columns).map(Some)
+        self.children.statement(keys).map(Some)
     }
 
     fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {

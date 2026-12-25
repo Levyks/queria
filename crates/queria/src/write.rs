@@ -55,6 +55,14 @@ impl<T: Table> Insert<T> {
         db.run(self.task(self.ignore.then_some(&ignore)))
     }
 
+    /// The SQL and parameters of `run`, for logging and tests. A long list can need several
+    /// statements.
+    pub fn to_sql(&self) -> Result<Vec<Statement>> {
+        let key: Vec<_> = T::INFO.key().collect();
+        let ignore = Conflict { key: &key, update: &[], any: true };
+        self.statements(self.ignore.then_some(&ignore), None).into_iter().collect()
+    }
+
     /// Inserts one row and returns the value the database generated for it.
     pub fn id<'a, D>(self, db: D) -> <T::Backend as Backend>::Output<'a, T::Generated>
     where
@@ -145,6 +153,12 @@ impl<R: Send + 'static, B: Backend> InsertReturning<R, B> {
         db.run(self.task(Vec::new()))
     }
 
+    /// The SQL and parameters, for logging and tests. A long list can need several
+    /// statements.
+    pub fn to_sql(self) -> Result<Vec<Statement>> {
+        self.statements.into_iter().collect()
+    }
+
     fn task<C: Collect<R>>(self, collect: C) -> Written<R, C> {
         Written { statements: self.statements, decoder: self.decoder, collect }
     }
@@ -202,19 +216,28 @@ impl<T: Table> Upsert<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
+        db.run(Quiet(self.task()))
+    }
+
+    /// The SQL and parameters of `run`, for logging and tests. A list can need several
+    /// statements.
+    pub fn to_sql(&self) -> Result<Vec<Statement>> {
+        self.task().statements.into_iter().collect()
+    }
+
+    fn task(&self) -> InsertAll {
         let key: Vec<_> = T::INFO.key().collect();
         let columns = &self.insert.columns;
-        let fixed = |c: &&str| key.contains(c) || self.on.contains(c) || self.keep.contains(c);
-        let update: Vec<_> = columns.iter().copied().filter(|c| !fixed(c)).collect();
-        let conflict = Conflict { key: &self.on, update: &update, any: false };
-        let mut task = self.insert.task(Some(&conflict));
         let known = !self.on.is_empty() && self.on.iter().all(|c| columns.contains(c));
         if T::Backend::DIALECT.needs_conflict_target() && !known && !columns.is_empty() {
             let message = "an upsert must set the columns that tell whether a row exists: the \
                            primary key, or the ones chosen with `.on(|t| t.column)`";
-            task.statements = [Err(Error::Unsupported(message.to_owned()))].into();
+            let problem = Err(Error::Unsupported(message.to_owned()));
+            return InsertAll { statements: [problem].into(), inserted: 0 };
         }
-        db.run(Quiet(task))
+        let fixed = |c: &&str| key.contains(c) || self.on.contains(c) || self.keep.contains(c);
+        let update: Vec<_> = columns.iter().copied().filter(|c| !fixed(c)).collect();
+        self.insert.task(Some(&Conflict { key: &self.on, update: &update, any: false }))
     }
 }
 

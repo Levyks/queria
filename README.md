@@ -199,6 +199,25 @@ changes().everything().delete(db)?;
 Leaving out a required column doesn't compile. `update` and `delete` need a filter or
 `.everything()`. `update_one` returns whether it found the row, and changes nothing if it finds several.
 
+### Seeing the SQL
+
+These need no database, and give what running it would send:
+
+```rust
+let statement = found.to_sql()?;                          // also count_sql, exists_sql
+let statement = old.update_sql(|c| [c.attempts.set(0)])?; // also delete_sql
+let statements = insert!(...).to_sql()?;                  // also upsert!; a long list can need several
+println!("{statement}");
+```
+
+```text
+UPDATE "changes" t1 SET "attempts" = $1 WHERE t1."seq" < $2
+-- Int(0), Int(100)
+```
+
+`statement.sql` and `statement.params` have the parts. An update or delete without a filter is an error
+here too.
+
 ## Transactions
 
 ```rust

@@ -185,3 +185,27 @@ fn locking(db: Db) {
     let stored: String = sql("SELECT state FROM changes WHERE seq = 3").one(&db).unwrap();
     assert_eq!(stored, "gave-up");
 }
+
+#[test(MIGRATIONS)]
+#[queries]
+fn shown_sql_is_what_runs(db: Db) {
+    let many = insert!(Setting { name, body: "", created: 0, updated: 0 } for name in ["a", "b"]);
+    let shown = many.to_sql().unwrap();
+    assert_eq!((shown.len(), shown[0].repeat.len()), (1, 1));
+    assert!(shown[0].to_string().ends_with("-- and once more with other values"));
+    many.run(&db).unwrap();
+    let a = settings().filter(|s| s.name == "a");
+    for shown in [a.update_sql(|s| [s.body.set("x")]), a.delete_sql()] {
+        let shown = shown.unwrap();
+        let mut raw = sql(shown.sql);
+        for param in shown.params {
+            raw = match param {
+                queria_trixdb::Value::Text(text) => raw.bind(text),
+                other => panic!("{other:?}"),
+            };
+        }
+        assert_eq!(raw.execute(&db).unwrap(), 1);
+    }
+    assert_eq!(settings().count(&db).unwrap(), 1);
+    assert_eq!(sql(settings().count_sql().unwrap().sql).one::<i64>(&db).unwrap(), 1);
+}

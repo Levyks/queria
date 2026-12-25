@@ -140,6 +140,19 @@ impl<T: Table> Query<T> {
         db.run(Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one })
     }
 
+    /// The SQL and parameters of `update` and `update_one`, for logging and tests.
+    pub fn update_sql<I>(&self, f: impl FnOnce(T) -> I) -> Result<Statement>
+    where
+        I: IntoIterator<Item = Assign<T::Backend>>,
+    {
+        self.update_statement(f(self.cols), &[]).unwrap_or_else(sets_nothing)
+    }
+
+    /// The SQL and parameters of `delete` and `delete_one`, for logging and tests.
+    pub fn delete_sql(&self) -> Result<Statement> {
+        task::renderer::<T::Backend>().delete(&self.body, &[])
+    }
+
     /// Chooses what an update or delete returns of each row, in the same statement:
     /// `changes().filter(...).returning(|c| c.seq).update(db, |c| [...])`.
     pub fn returning<S>(self, f: impl FnOnce(T) -> S) -> Changed<T, S::Out>
@@ -187,6 +200,20 @@ impl<T: Table, R: Send + 'static> Changed<T, R> {
         db.run(self.written(Some(statement)))
     }
 
+    /// The SQL and parameters of `update`, for logging and tests.
+    pub fn update_sql<I>(&self, f: impl FnOnce(T) -> I) -> Result<Statement>
+    where
+        I: IntoIterator<Item = Assign<T::Backend>>,
+    {
+        let statement = self.query.update_statement(f(self.query.cols), &self.columns);
+        statement.unwrap_or_else(sets_nothing)
+    }
+
+    /// The SQL and parameters of `delete`, for logging and tests.
+    pub fn delete_sql(&self) -> Result<Statement> {
+        task::renderer::<T::Backend>().delete(&self.query.body, &self.columns)
+    }
+
     fn written(self, statement: Option<Result<Statement>>) -> Written<R, Vec<R>> {
         Written {
             statements: statement.into_iter().collect(),
@@ -194,6 +221,11 @@ impl<T: Table, R: Send + 'static> Changed<T, R> {
             collect: Vec::new(),
         }
     }
+}
+
+/// Running such an update does nothing, so there is no statement to show.
+fn sets_nothing() -> Result<Statement> {
+    Err(Error::Unsupported("this update sets no column, so it sends nothing".to_owned()))
 }
 
 fn at_most_one(affected: u64) -> Result<bool> {
@@ -343,8 +375,12 @@ impl<C: Cols> Query<C> {
     where
         D: Reader<C::Backend> + 'a,
     {
-        let statement = task::renderer::<C::Backend>().exists(&self.body);
-        db.run(scalar(statement))
+        db.run(scalar(self.exists_sql()))
+    }
+
+    /// The SQL and parameters of `exists`, for logging and tests.
+    pub fn exists_sql(&self) -> Result<Statement> {
+        task::renderer::<C::Backend>().exists(&self.body)
     }
 
     /// The number of rows this query returns.
@@ -352,13 +388,18 @@ impl<C: Cols> Query<C> {
     where
         D: Reader<C::Backend> + 'a,
     {
+        db.run(scalar(self.count_sql()))
+    }
+
+    /// The SQL and parameters of `count`, for logging and tests.
+    pub fn count_sql(&self) -> Result<Statement> {
         // Only different rows are told apart by what is in them.
         let columns = if self.body.distinct {
             self.body.whole_rows()
         } else {
             vec![Tree::new(Node::Bool(true))]
         };
-        db.run(scalar(task::renderer::<C::Backend>().count(&self.body, &columns)))
+        task::renderer::<C::Backend>().count(&self.body, &columns)
     }
 
     /// The smallest value, or `None` without rows.
@@ -477,7 +518,8 @@ impl<T: Send + 'static, B: Backend> Selected<T, B> {
         Locked(self)
     }
 
-    /// The SQL and parameters, for logging and tests.
+    /// The SQL and parameters of `to_vec`, for logging and tests. `first` adds `take(1)`,
+    /// and `one` and `optional` add `take(2)`.
     pub fn to_sql(&self) -> Result<Statement> {
         task::renderer::<B>().select(&self.body, &self.columns)
     }
@@ -487,12 +529,22 @@ impl<T: Send + 'static, B: Backend> Selected<T, B> {
     }
 
     pub fn exists<'a, D: Reader<B> + 'a>(self, db: D) -> B::Output<'a, bool> {
-        db.run(scalar(task::renderer::<B>().exists(&self.body)))
+        db.run(scalar(self.exists_sql()))
+    }
+
+    /// The SQL and parameters of `exists`, for logging and tests.
+    pub fn exists_sql(&self) -> Result<Statement> {
+        task::renderer::<B>().exists(&self.body)
     }
 
     /// The number of rows this query returns.
     pub fn count<'a, D: Reader<B> + 'a>(self, db: D) -> B::Output<'a, i64> {
-        db.run(scalar(task::renderer::<B>().count(&self.body, &self.columns)))
+        db.run(scalar(self.count_sql()))
+    }
+
+    /// The SQL and parameters of `count`, for logging and tests.
+    pub fn count_sql(&self) -> Result<Statement> {
+        task::renderer::<B>().count(&self.body, &self.columns)
     }
 }
 
@@ -559,7 +611,8 @@ impl<T: Send + 'static, B: Backend> Selected<T, B> {
 impl<T: Send + 'static, B: Backend> Locked<T, B> {
     runners!(Writer, T, B, |self| self.0);
 
-    /// The SQL and parameters, for logging and tests.
+    /// The SQL and parameters of `to_vec`, for logging and tests. `first` adds `take(1)`,
+    /// and `one` and `optional` add `take(2)`.
     pub fn to_sql(&self) -> Result<Statement> {
         self.0.to_sql()
     }
@@ -574,7 +627,8 @@ impl<C: Cols + Select<C::Backend>> Query<C> {
         self.select(|c| c).for_update()
     }
 
-    /// The SQL and parameters, for logging and tests.
+    /// The SQL and parameters of `to_vec`, for logging and tests. `first` adds `take(1)`,
+    /// and `one` and `optional` add `take(2)`.
     pub fn to_sql(&self) -> Result<Statement> {
         self.clone().select(|c| c).to_sql()
     }

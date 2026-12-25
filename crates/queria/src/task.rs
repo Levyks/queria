@@ -49,6 +49,23 @@ impl Statement {
     }
 }
 
+/// The SQL, and its parameters in a comment. They aren't put into the text: this is for
+/// reading, not for running.
+impl std::fmt::Display for Statement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.sql)?;
+        for (i, param) in self.params.iter().enumerate() {
+            let before = if i == 0 { "\n-- " } else { ", " };
+            write!(f, "{before}{param:?}")?;
+        }
+        match self.repeat.len() {
+            0 => Ok(()),
+            1 => f.write_str("\n-- and once more with other values"),
+            more => write!(f, "\n-- and {more} more times with other values"),
+        }
+    }
+}
+
 /// What a statement did, besides returning rows.
 #[derive(Debug, Clone, Default)]
 pub struct Done {
