@@ -74,11 +74,12 @@ impl Db {
         self
     }
 
-    /// A connection of the driver, for what this library doesn't cover, such as `COPY`.
-    /// Afterwards it is reset.
+    /// A connection of the driver, for what this library doesn't cover, such as `COPY`. It
+    /// is closed afterwards, as nobody knows what was done with it, and whatever it is still
+    /// doing is stopped.
     pub async fn client(&self) -> Result<Client> {
         let mut connection = transaction::Pool::connection(self).await?;
-        connection.altered = true;
+        connection.busy = true;
         Ok(Client(connection))
     }
 
@@ -249,10 +250,10 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let Some(server) = self.server.take() else { return };
-        if self.broken {
-            drop(Object::take(server));
-        } else if self.busy {
+        if self.busy {
             connect::stop(server);
+        } else if self.broken {
+            drop(Object::take(server));
         } else if self.open || self.altered || self.unread {
             connect::clean_later(server, self.altered, self.unread);
         }
@@ -404,13 +405,16 @@ impl Connection {
             // Then it was one of the driver's own statements.
             self.broken |= is_removed(&e) && progress.preparing;
             let surely = is_removed(&e) || is_outdated(&e);
-            // Anything else, such as a procedure, may have saved something before it failed.
-            let maybe = about_rows && progress.reused && may_be_outdated(&e);
-            if !surely && !maybe {
+            if !surely && !(progress.reused && may_be_outdated(&e)) {
                 return Err(task.failed(error(e)));
             }
             // The others are probably in the same state.
             server.statements.forget_all();
+            // Anything not about rows, such as a procedure, may have saved something before it
+            // failed.
+            if !about_rows && !progress.preparing {
+                return Err(task.failed(error(e)));
+            }
             if !first || self.broken || progress.given {
                 return Err(if surely { changed(e) } else { task.failed(error(e)) });
             }

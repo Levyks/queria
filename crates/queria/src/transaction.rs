@@ -101,7 +101,7 @@ pub async fn begin<P: Pool>(pool: &P, begin: Begin) -> Result<WriteTx<P::Connect
         running: AtomicBool::new(false),
         savepoints: AtomicU32::new(0),
     });
-    Ok(WriteTx { shared, depth: 0 })
+    Ok(WriteTx { shared, depth: 0, lent: false })
 }
 
 /// Runs a closure in a transaction, and again when another transaction got in the way.
@@ -230,6 +230,8 @@ pub struct WriteTx<C> {
     shared: Arc<Shared<C>>,
     /// How many `nested` this handle is inside of.
     depth: u32,
+    /// It was given to a closure, whose result decides whether the transaction is saved.
+    lent: bool,
 }
 
 struct Shared<C> {
@@ -264,11 +266,19 @@ impl<C: Connection> WriteTx<C> {
         self.shared.after_commit.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Saves everything.
+    /// Saves everything. Only for a transaction from `db.begin`: in `db.write` and `nested`,
+    /// return `Ok` from the closure instead.
     pub async fn commit(self) -> Result<()> {
         let mut guard = self.shared.connection.lock().await;
         let connection = guard.take().ok_or_else(ended)?;
-        if let Err(problem) = self.usable() {
+        let own = if self.lent {
+            let message = "a closure can't commit its transaction; it is saved when the closure \
+                           returns `Ok`";
+            Err(Error::Unsupported(message.to_owned()))
+        } else {
+            Ok(())
+        };
+        if let Err(problem) = own.and(self.usable()) {
             // If this fails too, the connection isn't used again, which undoes it as well.
             let _ = connection.rollback().await;
             return Err(problem);
@@ -286,7 +296,7 @@ impl<C: Connection> WriteTx<C> {
     }
 
     fn share(&self, depth: u32) -> Self {
-        WriteTx { shared: Arc::clone(&self.shared), depth }
+        WriteTx { shared: Arc::clone(&self.shared), depth, lent: true }
     }
 
     /// Runs part of a transaction that can fail on its own: an error undoes only what the

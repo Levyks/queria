@@ -75,7 +75,6 @@ async fn new_types_after_a_reset() {
     let db = single(&server);
     insert!(Note { id: 1, body: "", mood: Mood::Good }).run(&db).await.unwrap();
     let before = pid(&db).await;
-    drop(db.client().await.unwrap());
     sql("SET statement_timeout = 5000").execute(&db).await.unwrap();
     insert!(Note { id: 2, body: "", size: Size::Small }).run(&db).await.unwrap();
     assert_eq!(pid(&db).await, before);
@@ -428,6 +427,15 @@ async fn procedures_run_once() {
     sql("CALL work($1)").bind(false).execute(db).await.unwrap();
     sql("CALL work($1)").bind(true).execute(db).await.unwrap_err();
     assert_eq!(notes().count(db).await.unwrap(), 2);
+    // Fails like a prepared statement that somebody removed.
+    let other = "CREATE PROCEDURE other() LANGUAGE plpgsql AS $$ BEGIN
+        INSERT INTO notes (id, body) SELECT count(*), 'x' FROM notes;
+        COMMIT;
+        RAISE EXCEPTION USING ERRCODE = '26000';
+    END $$";
+    sql(other).execute(db).await.unwrap();
+    sql("CALL other()").execute(db).await.unwrap_err();
+    assert_eq!(notes().count(db).await.unwrap(), 3);
     db.clone().close().await.unwrap();
     server.end().await;
 }
@@ -452,4 +460,67 @@ fn a_runtime_without_timers() {
         assert_eq!(notes().select(|n| n.id).to_vec(&server.db).await.unwrap(), [2]);
         server.end().await;
     });
+}
+
+/// Only `db.write` and who called `db.begin` decide when a transaction is saved.
+#[tokio::test]
+async fn closures_cannot_commit() {
+    let server = server("commit").await;
+    let db = &server.db;
+    let nested = db
+        .write(async |tx| {
+            insert!(Note { id: 1, body: "a" }).run(&tx).await?;
+            tx.nested(async |tx| tx.commit().await).await
+        })
+        .await;
+    assert!(nested.is_err());
+    let whole = db
+        .write(async |tx| {
+            insert!(Note { id: 2, body: "a" }).run(&tx).await?;
+            tx.commit().await
+        })
+        .await;
+    assert!(whole.is_err());
+    assert_eq!(notes().count(db).await.unwrap(), 0);
+    let tx = db.begin().await.unwrap();
+    insert!(Note { id: 3, body: "a" }).run(&tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(notes().count(db).await.unwrap(), 1);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn cancelled_commands_stop_on_the_server() {
+    let server = server("stop").await;
+    let db = &single(&server);
+    let procedure = "CREATE PROCEDURE prepare_all() LANGUAGE plpgsql AS \
+                     $$ BEGIN PERFORM pg_sleep(60); END $$";
+    sql(procedure).execute(db).await.unwrap();
+    let slow = sql("CALL prepare_all()").execute(db);
+    assert!(tokio::time::timeout(Duration::from_millis(300), slow).await.is_err());
+    // Also what a client of the driver was doing.
+    let client = db.client().await.unwrap();
+    let slow = client.batch_execute("SELECT pg_sleep(60)");
+    assert!(tokio::time::timeout(Duration::from_millis(300), slow).await.is_err());
+    drop(client);
+    let working = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                   AND state = 'active' AND pid <> pg_backend_pid()";
+    let start = std::time::Instant::now();
+    while sql(working).one::<i64>(&server.db).await.unwrap() > 0 {
+        assert!(start.elapsed().as_secs() < 20, "the server is still working");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    db.clone().close().await.unwrap();
+    server.end().await;
+}
+
+/// The first row of a query that would never end.
+#[tokio::test]
+async fn first_of_a_recursive_query() {
+    let server = server("recursive").await;
+    let endless =
+        sql("WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT n FROM t");
+    let first = tokio::time::timeout(Duration::from_secs(10), endless.first::<i64>(&server.db));
+    assert_eq!(first.await.expect("it reads only the first").unwrap(), Some(1));
+    server.end().await;
 }

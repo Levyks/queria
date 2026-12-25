@@ -40,7 +40,8 @@ impl<B: Backend> Sql<B> {
         db.run(self.fetch(Vec::new()))
     }
 
-    /// The first row, or `None`.
+    /// The first row, or `None`. The rest of the result isn't waited for, so don't use this
+    /// for a `SELECT` whose functions write something.
     pub fn first<'a, T: FromRow>(self, db: impl Reader<B> + 'a) -> B::Output<'a, Option<T>> {
         db.run(self.fetch(First(None)))
     }

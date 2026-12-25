@@ -211,7 +211,7 @@ db.read(|tx| { ... })?;                      // one snapshot; writes don't compi
 ```
 
 `write` commits on `Ok` and rolls back on `Err`, and also if one of its calls was cancelled, for example by
-a timeout. After a conflict with another transaction it runs
+a timeout. After that, `read` doesn't go on either. After a conflict with another transaction it runs
 the closure again, so side effects belong in `after_commit`. Two transactions can
 read the same value and overwrite each other's change. Use `for_update()` on what you read, or
 `db.serializable()`.

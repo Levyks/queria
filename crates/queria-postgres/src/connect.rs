@@ -289,9 +289,12 @@ pub fn changes_statements(sql: &str) -> bool {
     ["prepare", "deallocate", "discard"].iter().any(|text| sql.contains(text))
 }
 
-/// Whether nothing is lost if the server stops halfway.
+/// Whether nothing is lost if the server stops halfway, as far as the text tells. A word that
+/// is there for another reason only costs time.
 pub fn only_reads(sql: &str) -> bool {
-    sql.trim_start().get(..6).is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
+    let sql = sql.to_ascii_lowercase();
+    sql.trim_start().starts_with("select")
+        || !["insert", "update", "delete", "merge", "call"].iter().any(|word| sql.contains(word))
 }
 
 impl Server {
@@ -339,12 +342,11 @@ pub fn clean_later(server: Object<Manager>, altered: bool, unread: bool) {
         drop(Object::take(server));
         return;
     };
+    let pool = Object::pool(&server);
+    // From here on, as the runtime may end before it gets to this.
+    let mut server = Unclean(Some(server));
     runtime.spawn(async move {
-        let Some(pool) = Object::pool(&server) else {
-            drop(Object::take(server));
-            return;
-        };
-        let mut server = Unclean(Some(server));
+        let Some(pool) = pool else { return };
         let clean = server.get().clean(pool.manager(), altered);
         let cleaned = match unread {
             true => tokio::time::timeout(REST, clean).await,
