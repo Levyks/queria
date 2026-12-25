@@ -308,3 +308,148 @@ async fn a_role_ends_with_its_migration() {
     assert_ne!(owner, Some(role));
     server.end().await;
 }
+
+/// The row arrives before the server finds out that it can't keep it.
+#[tokio::test]
+async fn a_late_error_isnt_lost() {
+    let server = server("late").await;
+    let db = &server.db;
+    let table = "CREATE TABLE parts (id int PRIMARY KEY, \
+                 whole int REFERENCES parts DEFERRABLE INITIALLY DEFERRED)";
+    sql(table).execute(db).await.unwrap();
+    let add = || sql("INSERT INTO parts VALUES (1, 9) RETURNING id");
+    let made: Result<Option<i64>> = add().first(db).await;
+    assert!(made.is_err());
+    // Everything is saved before the first of many rows is returned.
+    let many = sql("INSERT INTO parts SELECT i FROM generate_series(1, 20000) i RETURNING id");
+    let first: Option<i64> = many.first(db).await.unwrap();
+    assert_eq!(first, Some(1));
+    assert_eq!(sql("SELECT count(*) FROM parts").one::<i64>(db).await.unwrap(), 20_000);
+    server.end().await;
+}
+
+#[tokio::test]
+async fn calls_beside_a_nested_part() {
+    let server = server("beside").await;
+    let db = &server.db;
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    db.write(async |tx| {
+        let note = |tx: &WriteTx, name: &'static str| {
+            let told = told.clone();
+            tx.after_commit(move || told.lock().unwrap().push(name));
+        };
+        tx.nested(async |tx| {
+            note(&tx, "kept");
+            tx.nested(async |tx| {
+                note(&tx, "kept deeper");
+                Ok::<_, Error>(())
+            })
+            .await
+        })
+        .await?;
+        let (part, beside) = tokio::join!(
+            tx.nested(async |tx| {
+                note(&tx, "undone");
+                insert!(Note { id: 1, body: "a" }).run(&tx).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err::<(), _>(Error::other("no"))
+            }),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                note(&tx, "beside");
+                insert!(Note { id: 2, body: "b" }).run(&tx).await
+            }
+        );
+        assert!(part.is_err());
+        // Refused, as it would have been undone with the part.
+        assert!(beside.unwrap_err().to_string().contains("nested"));
+        insert!(Note { id: 3, body: "c" }).run(&tx).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(notes().select(|n| n.id).to_vec(db).await.unwrap(), [3]);
+    assert_eq!(*told.lock().unwrap(), ["kept", "kept deeper", "beside"]);
+    server.end().await;
+}
+
+#[tokio::test]
+#[queries]
+async fn prepared_statements_of_the_user() {
+    let server = server("prepared").await;
+    let db = &single(&server);
+    let all = async |tx: ReadTx| {
+        note(1).count(&tx).await?;
+        notes().filter(|n| n.body == "x").count(&tx).await?;
+        notes().filter(|n| n.tag == "x").count(&tx).await
+    };
+    db.read(all).await.unwrap();
+    sql("DISCARD ALL").execute(db).await.unwrap();
+    db.read(all).await.unwrap();
+    for _ in 0..2 {
+        sql("PREPARE mine AS SELECT 1").execute(db).await.unwrap();
+    }
+    db.clone().close().await.unwrap();
+    server.end().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_read_ends_its_transaction() {
+    let server = server("read").await;
+    let db = &single(&server);
+    let lock = || sql("SELECT pg_advisory_lock($1)::text").bind(7);
+    let other = server.db.client().await.unwrap();
+    other.batch_execute("SELECT pg_advisory_lock(7)").await.unwrap();
+    let later = db.read(async |tx| {
+        let waiting = lock().one::<String>(&tx);
+        assert!(tokio::time::timeout(Duration::from_millis(200), waiting).await.is_err());
+        other.batch_execute("SELECT pg_advisory_unlock(7)").await.unwrap();
+        notes().count(&tx).await
+    });
+    assert!(later.await.unwrap_err().to_string().contains("cancelled"));
+    let held =
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()";
+    assert_eq!(sql(held).one::<i64>(db).await.unwrap(), 0);
+    drop(other);
+    db.clone().close().await.unwrap();
+    server.end().await;
+}
+
+/// A procedure can save a part of its work before it fails.
+#[tokio::test]
+async fn procedures_run_once() {
+    let server = server("procedures").await;
+    let db = &single(&server);
+    let procedure = "CREATE PROCEDURE work(fails boolean) LANGUAGE plpgsql AS $$ BEGIN
+        INSERT INTO notes (id, body) SELECT count(*), 'x' FROM notes;
+        COMMIT;
+        IF fails THEN EXECUTE 'SELECT * FROM nowhere'; END IF;
+    END $$";
+    sql(procedure).execute(db).await.unwrap();
+    sql("CALL work($1)").bind(false).execute(db).await.unwrap();
+    sql("CALL work($1)").bind(true).execute(db).await.unwrap_err();
+    assert_eq!(notes().count(db).await.unwrap(), 2);
+    db.clone().close().await.unwrap();
+    server.end().await;
+}
+
+/// Without tokio's timers a connection can't be cleaned in time, so it must not come back.
+#[test]
+fn a_runtime_without_timers() {
+    let timers = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let server = timers.block_on(server("timers"));
+    let url = format!("{}?pool_max=1", server.url);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
+    runtime.block_on(async {
+        let db = Db::connect(&url).unwrap();
+        let tx = db.begin().await.unwrap();
+        insert!(Note { id: 1, body: "undone" }).run(&tx).await.unwrap();
+        let _: Option<i64> = sql("SELECT generate_series(1, 9)").first(&tx).await.unwrap();
+        drop(tx);
+        insert!(Note { id: 2, body: "saved" }).run(&db).await.unwrap();
+        db.close().await.unwrap();
+    });
+    timers.block_on(async {
+        assert_eq!(notes().select(|n| n.id).to_vec(&server.db).await.unwrap(), [2]);
+        server.end().await;
+    });
+}

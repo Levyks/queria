@@ -266,7 +266,8 @@ What works differently:
 - An upsert looks at the primary key. For other unique columns, name them:
   `upsert!(...).on(|j| (j.code, j.region)).run(db)`.
 - After a statement fails, Postgres accepts nothing more in that transaction, and `write` returns an error even if
-  the closure goes on. Put a part that may fail in `tx.nested(async |tx| ...)`.
+  the closure goes on. Put a part that may fail in `tx.nested(async |tx| ...)`. While it runs, only the
+  `tx` that its closure gets works.
 - `for_update` locks the rows of the first table and of a `join`, not the ones that a `left_join` or a link adds:
   Postgres can't lock those.
 - Each migration runs in a transaction, so one that fails leaves nothing behind, and several programs may

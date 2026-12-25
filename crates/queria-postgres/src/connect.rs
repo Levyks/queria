@@ -269,8 +269,8 @@ impl Statements {
         Ok(prepared)
     }
 
-    pub fn forget(&mut self, sql: &str) {
-        self.0.pop(sql);
+    pub fn forget_all(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -278,9 +278,20 @@ impl Statements {
 /// `_xact_` end with the transaction. One reset too many does no harm.
 fn alters_connection(sql: &str) -> bool {
     let sql = sql.to_ascii_lowercase();
-    sql.contains("set_config")
-        || sql.contains("pg_advisory_lock")
-        || sql.contains("pg_try_advisory_lock")
+    ["set_config", "pg_advisory_lock", "pg_try_advisory_lock", "into temp"]
+        .iter()
+        .any(|text| sql.contains(text))
+}
+
+/// Whether a command makes or removes prepared statements by name.
+pub fn changes_statements(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    ["prepare", "deallocate", "discard"].iter().any(|text| sql.contains(text))
+}
+
+/// Whether nothing is lost if the server stops halfway.
+pub fn only_reads(sql: &str) -> bool {
+    sql.trim_start().get(..6).is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
 }
 
 impl Server {
@@ -300,9 +311,27 @@ impl Server {
     }
 }
 
+/// A connection that doesn't go back to the pool if the cleaning ends in any unusual way,
+/// such as a panic because the runtime has no timers, or the end of the runtime.
+struct Unclean(Option<Object<Manager>>);
+
+impl Unclean {
+    fn get(&mut self) -> &mut Object<Manager> {
+        self.0.as_mut().expect("it is there until it is clean")
+    }
+}
+
+impl Drop for Unclean {
+    fn drop(&mut self) {
+        if let Some(server) = self.0.take() {
+            drop(Object::take(server));
+        }
+    }
+}
+
 /// Gives a connection back after cleaning it, without anyone waiting for that. With
 /// `unread`, there are rows that nobody wanted, and they arrive first.
-pub fn clean_later(mut server: Object<Manager>, altered: bool, unread: bool) {
+pub fn clean_later(server: Object<Manager>, altered: bool, unread: bool) {
     /// How long rows may still arrive. After that, a new connection is quicker.
     const REST: Duration = Duration::from_millis(250);
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -315,15 +344,20 @@ pub fn clean_later(mut server: Object<Manager>, altered: bool, unread: bool) {
             drop(Object::take(server));
             return;
         };
-        let clean = server.clean(pool.manager(), altered);
+        let mut server = Unclean(Some(server));
+        let clean = server.get().clean(pool.manager(), altered);
         let cleaned = match unread {
             true => tokio::time::timeout(REST, clean).await,
             false => Ok(clean.await),
         };
         match cleaned {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => drop(Object::take(server)),
-            Err(_) => pool.manager().cancel(Object::take(server)).await,
+            Ok(Ok(())) => drop(server.0.take()),
+            Ok(Err(_)) => drop(server),
+            Err(_) => {
+                if let Some(server) = server.0.take() {
+                    pool.manager().cancel(Object::take(server)).await;
+                }
+            }
         }
     });
 }

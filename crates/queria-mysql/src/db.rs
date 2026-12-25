@@ -177,18 +177,27 @@ impl transaction::Connection for Connection {
     const FAILURE_SPOILS: bool = false;
 
     async fn begin(&mut self, begin: Begin) -> Result<()> {
-        // The level is only for the next transaction.
-        let (level, start) = match begin {
-            Begin::Write => (None, "START TRANSACTION"),
-            Begin::Serializable => (Some("SERIALIZABLE"), "START TRANSACTION"),
-            Begin::Read => {
-                (Some("REPEATABLE READ"), "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        const SNAPSHOT: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
+        // A level is only for the next transaction.
+        const LEVEL: &str = "SET TRANSACTION ISOLATION LEVEL";
+        match begin {
+            Begin::Write => self.command("START TRANSACTION").await,
+            Begin::Serializable => {
+                self.command(&format!("{LEVEL} SERIALIZABLE")).await?;
+                self.command("START TRANSACTION").await
             }
-        };
-        if let Some(level) = level {
-            self.command(&format!("SET TRANSACTION ISOLATION LEVEL {level}")).await?;
+            Begin::Read => {
+                self.command(SNAPSHOT).await?;
+                // The usual level gives a snapshot. On a server that has another one, MySQL
+                // starts without it and says so in a warning.
+                if self.conn.get_warnings() > 0 {
+                    self.command("ROLLBACK").await?;
+                    self.command(&format!("{LEVEL} REPEATABLE READ")).await?;
+                    self.command(SNAPSHOT).await?;
+                }
+                Ok(())
+            }
         }
-        self.command(start).await
     }
 
     async fn savepoint(&mut self, command: &str) -> Result<()> {

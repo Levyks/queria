@@ -325,6 +325,31 @@ async fn schema() {
     server.end().await;
 }
 
+/// Reads see one moment whatever the server's usual isolation level is.
+#[tokio::test]
+async fn snapshots_at_any_level() {
+    let server = server("levels").await;
+    let add = |name: &'static str| insert!(Setting { name, body: "", created: 0, updated: 0 });
+    // TrixDB 0.2.1 ignores the snapshot at the other levels too, but without MySQL's warning.
+    let real = server.made.is_some();
+    let levels = ["REPEATABLE READ", "READ COMMITTED", "SERIALIZABLE"];
+    for level in levels.into_iter().take(if real { 3 } else { 1 }) {
+        settings().everything().delete(&server.db).await.unwrap();
+        let options = mysql_async::Opts::from_url(&server.url).unwrap();
+        let setup = vec![format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}")];
+        let options = mysql_async::OptsBuilder::from_opts(options).setup(setup);
+        let db = Db::new(mysql_async::Pool::new(options));
+        let counts = db.read(async |tx| {
+            let before = settings().count(&tx).await?;
+            add("a").run(&server.db).await?;
+            Ok((before, settings().count(&tx).await?))
+        });
+        assert_eq!(counts.await.unwrap(), (0, 0), "{level}");
+        db.close().await.unwrap();
+    }
+    server.end().await;
+}
+
 /// The next user of a connection gets nothing of the one before, not even from work that
 /// was cancelled.
 #[tokio::test]

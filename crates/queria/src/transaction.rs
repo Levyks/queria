@@ -93,14 +93,15 @@ pub async fn run<P: Pool, K: Task>(pool: &P, task: K) -> Result<K::Output> {
 pub async fn begin<P: Pool>(pool: &P, begin: Begin) -> Result<WriteTx<P::Connection>> {
     let mut connection = pool.connection().await?;
     connection.begin(begin).await?;
-    Ok(WriteTx(Arc::new(Shared {
+    let shared = Arc::new(Shared {
         connection: tokio::sync::Mutex::new(Some(connection)),
         after_commit: Mutex::default(),
         conflict: AtomicBool::new(false),
         spoiled: AtomicBool::new(false),
         running: AtomicBool::new(false),
         savepoints: AtomicU32::new(0),
-    })))
+    });
+    Ok(WriteTx { shared, depth: 0 })
 }
 
 /// Runs a closure in a transaction, and again when another transaction got in the way.
@@ -120,8 +121,8 @@ where
         attempt += 1;
         let start = Instant::now();
         let tx = begin(pool, kind).await?;
-        let result = f(tx.share()).await;
-        let conflict = tx.0.conflict.load(Ordering::Relaxed);
+        let result = f(tx.share(0)).await;
+        let conflict = tx.shared.conflict.load(Ordering::Relaxed);
         let error = match result {
             Ok(value) => match tx.commit().await {
                 Ok(()) => return Ok(value),
@@ -153,9 +154,12 @@ where
 {
     let mut connection = pool.connection().await?;
     connection.begin(Begin::Read).await?;
-    let shared = Arc::new(tokio::sync::Mutex::new(Some(connection)));
+    let shared = Arc::new(SharedRead {
+        connection: tokio::sync::Mutex::new(Some(connection)),
+        running: AtomicBool::new(false),
+    });
     let result = f(ReadTx(Arc::clone(&shared))).await;
-    if let Some(connection) = shared.lock().await.take() {
+    if let Some(connection) = shared.connection.lock().await.take() {
         connection.end_read().await;
     }
     result
@@ -181,7 +185,8 @@ fn ended() -> Error {
 
 /// Going on could save one part and lose another.
 fn cancelled() -> Error {
-    let message = "a call of this transaction was cancelled halfway, so nothing of it can be saved";
+    let message = "a call of this transaction was cancelled halfway, so it can't go on, and nothing \
+                   of it can be saved";
     Error::Unsupported(message.to_owned())
 }
 
@@ -193,12 +198,27 @@ fn spoiled() -> Error {
 }
 
 /// A transaction that can only read, made by `db.read`.
-pub struct ReadTx<C>(Arc<tokio::sync::Mutex<Option<C>>>);
+pub struct ReadTx<C>(Arc<SharedRead<C>>);
+
+struct SharedRead<C> {
+    /// `None` once it has ended.
+    connection: tokio::sync::Mutex<Option<C>>,
+    /// A call is waiting for its answer, or was cancelled while it did.
+    running: AtomicBool,
+}
 
 impl<C: Connection> ReadTx<C> {
     #[doc(hidden)]
     pub async fn run_task<K: Task>(&self, task: K) -> Result<K::Output> {
-        self.0.lock().await.as_mut().ok_or_else(ended)?.run(task).await
+        let mut guard = self.0.connection.lock().await;
+        if self.0.running.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        let connection = guard.as_mut().ok_or_else(ended)?;
+        self.0.running.store(true, Ordering::Relaxed);
+        let result = connection.run(task).await;
+        self.0.running.store(false, Ordering::Relaxed);
+        result
     }
 }
 
@@ -206,12 +226,16 @@ impl<C: Connection> ReadTx<C> {
 ///
 /// Calls made at the same time, as with `join!`, wait for each other: a transaction is on
 /// one connection.
-pub struct WriteTx<C>(Arc<Shared<C>>);
+pub struct WriteTx<C> {
+    shared: Arc<Shared<C>>,
+    /// How many `nested` this handle is inside of.
+    depth: u32,
+}
 
 struct Shared<C> {
     /// `None` once it has ended.
     connection: tokio::sync::Mutex<Option<C>>,
-    after_commit: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    after_commit: Mutex<Vec<Action>>,
     /// Some statement failed because of another transaction.
     conflict: AtomicBool,
     /// Some statement failed, and the database accepts no more.
@@ -223,117 +247,116 @@ struct Shared<C> {
     savepoints: AtomicU32,
 }
 
-struct Savepoint {
+/// Something to do after the commit, and how many `nested` it was given in.
+struct Action {
     depth: u32,
-    /// How many `after_commit` there were.
-    actions: usize,
+    run: Box<dyn FnOnce() + Send>,
 }
 
 impl<C: Connection> WriteTx<C> {
     /// Does something once this transaction is saved, such as notifying someone. It is
     /// forgotten if the transaction is undone or tried again.
     pub fn after_commit(&self, action: impl FnOnce() + Send + 'static) {
-        self.actions().push(Box::new(action));
+        self.actions().push(Action { depth: self.depth, run: Box::new(action) });
     }
 
-    fn actions(&self) -> MutexGuard<'_, Vec<Box<dyn FnOnce() + Send>>> {
-        self.0.after_commit.lock().unwrap_or_else(|e| e.into_inner())
+    fn actions(&self) -> MutexGuard<'_, Vec<Action>> {
+        self.shared.after_commit.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Saves everything.
     pub async fn commit(self) -> Result<()> {
-        let mut guard = self.0.connection.lock().await;
+        let mut guard = self.shared.connection.lock().await;
         let connection = guard.take().ok_or_else(ended)?;
-        let savepoints = self.0.savepoints.load(Ordering::Relaxed);
-        if let Err(problem) =
-            self.usable().and(if savepoints > 0 { Err(cancelled()) } else { Ok(()) })
-        {
+        if let Err(problem) = self.usable() {
             // If this fails too, the connection isn't used again, which undoes it as well.
             let _ = connection.rollback().await;
             return Err(problem);
         }
         connection.commit().await?;
         let actions = std::mem::take(&mut *self.actions());
-        actions.into_iter().for_each(|action| action());
+        actions.into_iter().for_each(|action| (action.run)());
         Ok(())
     }
 
     /// Undoes everything. So does dropping it, a little later.
     pub async fn rollback(self) -> Result<()> {
-        let connection = self.0.connection.lock().await.take();
+        let connection = self.shared.connection.lock().await.take();
         connection.ok_or_else(ended)?.rollback().await
     }
 
-    fn share(&self) -> Self {
-        WriteTx(Arc::clone(&self.0))
+    fn share(&self, depth: u32) -> Self {
+        WriteTx { shared: Arc::clone(&self.shared), depth }
     }
 
     /// Runs part of a transaction that can fail on its own: an error undoes only what the
-    /// closure did. Don't run two at the same time.
+    /// closure did. Until it ends, only the handle that the closure gets works, because
+    /// anything else done meanwhile would be undone with it.
     pub async fn nested<T, E, F>(&self, f: impl FnOnce(Self) -> F) -> Result<T, E>
     where
         E: From<Error>,
         F: Future<Output = Result<T, E>>,
     {
-        let savepoint = {
-            let mut guard = self.0.connection.lock().await;
-            self.open_savepoint(guard.as_mut().ok_or_else(ended)?).await?
-        };
-        let result = f(self.share()).await;
-        let mut guard = self.0.connection.lock().await;
+        {
+            let mut guard = self.shared.connection.lock().await;
+            self.open_savepoint(guard.as_mut().ok_or_else(ended)?).await?;
+        }
+        let result = f(self.share(self.depth + 1)).await;
+        let mut guard = self.shared.connection.lock().await;
         let connection = guard.as_mut().ok_or_else(ended)?;
-        self.close_savepoint(connection, savepoint, result.is_ok()).await?;
+        self.close_savepoint(connection, result.is_ok()).await?;
         result
     }
 
-    async fn open_savepoint(&self, connection: &mut C) -> Result<Savepoint> {
+    async fn open_savepoint(&self, connection: &mut C) -> Result<()> {
         self.usable()?;
-        let depth = self.0.savepoints.fetch_add(1, Ordering::Relaxed) + 1;
-        let actions = self.actions().len();
-        connection.savepoint(&format!("SAVEPOINT queria_{depth}")).await?;
-        Ok(Savepoint { depth, actions })
+        let depth = self.shared.savepoints.fetch_add(1, Ordering::Relaxed) + 1;
+        connection.savepoint(&format!("SAVEPOINT queria_{depth}")).await
     }
 
-    async fn close_savepoint(
-        &self,
-        connection: &mut C,
-        savepoint: Savepoint,
-        keep: bool,
-    ) -> Result<()> {
-        let Savepoint { depth, actions } = savepoint;
+    /// Ends the savepoint that this handle opened.
+    async fn close_savepoint(&self, connection: &mut C, keep: bool) -> Result<()> {
+        let depth = self.depth + 1;
         let mut result = Ok(());
-        if self.0.running.load(Ordering::Relaxed) {
+        if self.shared.running.load(Ordering::Relaxed) {
             // Whatever the closure made of it, one of its calls was cancelled.
             return Err(cancelled());
         }
         // After a conflict, nothing of this transaction will be saved.
-        if !self.0.conflict.load(Ordering::Relaxed) {
+        if !self.shared.conflict.load(Ordering::Relaxed) {
             // The closure may have carried on after an error.
-            let failed = self.0.spoiled.swap(false, Ordering::Relaxed);
+            let failed = self.shared.spoiled.swap(false, Ordering::Relaxed);
             if !keep || failed {
-                self.actions().truncate(actions);
+                self.actions().retain(|action| action.depth < depth);
                 connection.savepoint(&format!("ROLLBACK TO SAVEPOINT queria_{depth}")).await?;
             }
             if keep && failed {
                 result = Err(spoiled());
             }
+            // What is left belongs to the part around it now.
+            self.actions().iter_mut().for_each(|a| a.depth = a.depth.min(self.depth));
             connection.savepoint(&format!("RELEASE SAVEPOINT queria_{depth}")).await?;
         }
-        self.0.savepoints.fetch_sub(1, Ordering::Relaxed);
+        self.shared.savepoints.fetch_sub(1, Ordering::Relaxed);
         result
     }
 
     /// Whether the transaction can still be saved. Only for who has the connection, as
     /// otherwise a call that is `running` may just be somebody else's.
     fn usable(&self) -> Result<()> {
-        if self.0.conflict.load(Ordering::Relaxed) {
+        if self.shared.conflict.load(Ordering::Relaxed) {
             return Err(Error::lost_conflict());
         }
-        if self.0.running.load(Ordering::Relaxed) {
+        if self.shared.running.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if self.0.spoiled.load(Ordering::Relaxed) {
+        if self.shared.spoiled.load(Ordering::Relaxed) {
             return Err(spoiled());
+        }
+        if self.shared.savepoints.load(Ordering::Relaxed) != self.depth {
+            let message = "a part of this transaction is running in `nested`, or was cancelled \
+                           there; until it ends, only the `tx` that its closure gets works";
+            return Err(Error::Unsupported(message.to_owned()));
         }
         Ok(())
     }
@@ -341,29 +364,29 @@ impl<C: Connection> WriteTx<C> {
     #[doc(hidden)]
     pub async fn run_task<K: Task>(&self, task: K) -> Result<K::Output> {
         // Kept until the end, so that no other call gets between the savepoints.
-        let mut guard = self.0.connection.lock().await;
+        let mut guard = self.shared.connection.lock().await;
         let connection = guard.as_mut().ok_or_else(ended)?;
+        self.usable()?;
         if task.atomic() != Atomic::Write {
             return self.drive(connection, task).await;
         }
-        let savepoint = self.open_savepoint(connection).await?;
+        self.open_savepoint(connection).await?;
         let result = self.drive(connection, task).await;
-        self.close_savepoint(connection, savepoint, result.is_ok()).await?;
+        self.close_savepoint(connection, result.is_ok()).await?;
         result
     }
 
     async fn drive<K: Task>(&self, connection: &mut C, task: K) -> Result<K::Output> {
-        self.usable()?;
         // Stays set if this future is dropped: then nobody learned what became of the
         // statement, and it may have ended the transaction.
-        self.0.running.store(true, Ordering::Relaxed);
+        self.shared.running.store(true, Ordering::Relaxed);
         let result = connection.run(task).await;
-        self.0.running.store(false, Ordering::Relaxed);
+        self.shared.running.store(false, Ordering::Relaxed);
         if C::FAILURE_SPOILS && matches!(result, Err(Error::Database(_))) {
-            self.0.spoiled.store(true, Ordering::Relaxed);
+            self.shared.spoiled.store(true, Ordering::Relaxed);
         }
         if result.as_ref().is_err_and(is_conflict) {
-            self.0.conflict.store(true, Ordering::Relaxed);
+            self.shared.conflict.store(true, Ordering::Relaxed);
         }
         result
     }

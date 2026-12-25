@@ -338,14 +338,14 @@ impl From<tokio_postgres::Error> for Failure {
 type Outcome<T> = Result<(T, bool), Failure>;
 
 /// How far a batch came, for making sense of its error.
-#[derive(Default)]
-struct Progress {
+struct Progress<'a> {
     /// It was preparing a statement.
     preparing: bool,
     /// Some statement was prepared by an earlier call.
     reused: bool,
-    /// Some statement changes something for the rest of the connection.
-    alters: bool,
+    /// Some statement changes something for the rest of the connection. Known before it is
+    /// sent, in case this is cancelled.
+    altered: &'a mut bool,
     /// The task has rows already, so starting over would give it some twice.
     given: bool,
 }
@@ -355,6 +355,8 @@ impl Connection {
     async fn send(&mut self, batch: &[Statement], task: &mut impl Task) -> Result<Vec<Done>> {
         let about_rows = batch.iter().all(Statement::is_about_rows);
         self.altered |= !about_rows;
+        // The driver and we would go on with names that aren't there, or that are taken.
+        self.broken |= !about_rows && batch.iter().any(|s| connect::changes_statements(&s.sql));
         // The simple protocol accepts several statements, but its results are only text.
         let script = match batch {
             [only] if !about_rows && only.params.is_empty() && !task.wants_names() => Some(only),
@@ -364,10 +366,15 @@ impl Connection {
         let mut first = !self.open;
         loop {
             self.busy = true;
-            let mut progress = Progress::default();
             let commands = std::mem::take(&mut self.waiting);
             let server = self.server.as_mut().expect("it is there until dropped");
             let Server { client, statements } = &mut **server;
+            let mut progress = Progress {
+                preparing: false,
+                reused: false,
+                altered: &mut self.altered,
+                given: false,
+            };
             let run = async {
                 match script {
                     Some(script) => run_script(client, &script.sql).await,
@@ -383,7 +390,6 @@ impl Connection {
                 before.map_err(Failure::from).and(outcome)
             };
             self.busy = false;
-            self.altered |= progress.alters;
             let e = match outcome {
                 Ok((done, finished)) => {
                     self.unread |= !finished;
@@ -398,10 +404,13 @@ impl Connection {
             // Then it was one of the driver's own statements.
             self.broken |= is_removed(&e) && progress.preparing;
             let surely = is_removed(&e) || is_outdated(&e);
-            if !surely && !(progress.reused && may_be_outdated(&e)) {
+            // Anything else, such as a procedure, may have saved something before it failed.
+            let maybe = about_rows && progress.reused && may_be_outdated(&e);
+            if !surely && !maybe {
                 return Err(task.failed(error(e)));
             }
-            batch.iter().for_each(|s| server.statements.forget(&s.sql));
+            // The others are probably in the same state.
+            server.statements.forget_all();
             if !first || self.broken || progress.given {
                 return Err(if surely { changed(e) } else { task.failed(error(e)) });
             }
@@ -442,7 +451,7 @@ async fn run_batch(
     statements: &mut Statements,
     batch: &[Statement],
     task: &mut impl Task,
-    progress: &mut Progress,
+    progress: &mut Progress<'_>,
 ) -> Outcome<Vec<Done>> {
     /// How many are on their way at once, which limits the memory they need.
     const SENT: usize = 1024;
@@ -460,7 +469,7 @@ async fn run_batch(
                 ready
             }
         };
-        progress.alters |= ready.alters;
+        *progress.altered |= ready.alters;
         prepared.push(ready.statement);
     }
     let send = async |statement: &tokio_postgres::Statement, params: &[Value]| {
@@ -474,8 +483,9 @@ async fn run_batch(
             let named = task.names(&names);
             named.map_err(|error| Failure::Result { error, finished: true })?;
         }
-        let (done, finished) =
-            read(send(statement, &only.params).await?, task, &mut progress.given).await?;
+        let only_reads = connect::only_reads(&only.sql);
+        let stream = send(statement, &only.params).await?;
+        let (done, finished) = read(stream, only_reads, task, &mut progress.given).await?;
         return Ok((vec![done], finished));
     }
     let mut done = vec![Done::default(); batch.len()];
@@ -514,7 +524,12 @@ async fn run_batch(
     Ok((done, true))
 }
 
-async fn read(stream: RowStream, task: &mut impl Task, given: &mut bool) -> Outcome<Done> {
+async fn read(
+    stream: RowStream,
+    only_reads: bool,
+    task: &mut impl Task,
+    given: &mut bool,
+) -> Outcome<Done> {
     let mut stream = pin!(stream);
     while let Some(row) = stream.next().await {
         let row = row?;
@@ -524,8 +539,16 @@ async fn read(stream: RowStream, task: &mut impl Task, given: &mut bool) -> Outc
             Ok(false) => Ok(Done::default()),
             Err(error) => Err(error),
         };
-        // Usually this was the last row.
-        let finished = stream.next().await.is_none();
+        // What only reads can be left unread. Anything else is saved when it ends, and may
+        // still fail.
+        let finished = loop {
+            match stream.next().await {
+                None => break true,
+                Some(Err(e)) => return Err(Failure::Server(e)),
+                Some(Ok(_)) if only_reads => break false,
+                Some(Ok(_)) => {}
+            }
+        };
         return match stopped {
             Ok(done) => Ok((done, finished)),
             Err(error) => Err(Failure::Result { error, finished }),
