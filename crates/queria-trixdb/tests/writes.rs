@@ -209,3 +209,61 @@ fn shown_sql_is_what_runs(db: Db) {
     assert_eq!(settings().count(&db).unwrap(), 1);
     assert_eq!(sql(settings().count_sql().unwrap().sql).one::<i64>(&db).unwrap(), 1);
 }
+
+#[test(MIGRATIONS)]
+#[queries]
+fn transactions_by_hand(db: Db) {
+    /// A transaction that lives longer than one closure.
+    struct Work<'a>(queria_trixdb::WriteTx<'a>);
+    impl Work<'_> {
+        fn add(&self, name: &str) -> Result<u64> {
+            insert!(Setting { name, body: "", created: 0, updated: 0 }).run(&self.0)
+        }
+    }
+    let names = || settings().order_by(|s| s.name).select(|s| s.name).to_vec(&db).unwrap();
+    let told = Cell::new(0);
+
+    let work = Work(db.begin().unwrap());
+    work.0.after_commit(|| told.set(told.get() + names().len()));
+    work.add("a").unwrap();
+    work.add("b").unwrap();
+    assert!(names().is_empty());
+    let inner: Result<()> = work.0.nested(|tx| {
+        settings().everything().delete(tx)?;
+        Err(Error::other("no"))
+    });
+    assert!(inner.is_err());
+    work.0.commit().unwrap();
+    assert_eq!((names().len(), told.get()), (2, 2));
+
+    // Undone by hand, and by dropping it. The next user of the session gets nothing of it.
+    let work = Work(db.begin().unwrap());
+    work.add("c").unwrap();
+    work.0.rollback();
+    let work = Work(db.begin().unwrap());
+    work.0.after_commit(|| told.set(100));
+    work.add("c").unwrap();
+    drop(work);
+    assert_eq!((names().len(), told.get()), (2, 2));
+
+    // Two at the same time, of which the second loses.
+    let strict = db.clone().serializable();
+    let (one, two) = (strict.begin().unwrap(), strict.begin().unwrap());
+    let change = |tx: &queria_trixdb::WriteTx<'_>| -> Result<()> {
+        let seen = settings().filter(|s| s.name == "a").select(|s| s.updated).one(tx)?;
+        settings().filter(|s| s.name == "a").update(tx, |s| [s.updated.set(seen + 1)])?;
+        Ok(())
+    };
+    change(&one).unwrap();
+    one.commit().unwrap();
+    let late = change(&two).and_then(|()| two.commit());
+    let updated = || settings().filter(|s| s.name == "a").select(|s| s.updated).one(&db).unwrap();
+    // Either it saw the first change, or it is told about the conflict.
+    match late {
+        Ok(()) => assert_eq!(updated(), 2),
+        Err(e) => {
+            assert!(matches!(e.kind(), Some(queria_trixdb::ErrorKind::Conflict)), "{e:?}");
+            assert_eq!(updated(), 1);
+        }
+    }
+}

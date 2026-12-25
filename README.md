@@ -227,13 +227,19 @@ db.write(|tx| {                              // async: db.write(async |tx| { ...
     Ok(next)
 })?;
 db.read(|tx| { ... })?;                      // one snapshot; writes don't compile
+
+let tx = db.begin()?;                        // by hand, when it doesn't fit in a closure
+insert!(...).run(&tx)?;
+tx.commit()?;                                // dropping it undoes it
 ```
 
-`write` commits on `Ok` and rolls back on `Err`, and also if one of its calls was cancelled, for example by
-a timeout. After that, `read` doesn't go on either. After a conflict with another transaction it runs
-the closure again, so side effects belong in `after_commit`. Two transactions can
-read the same value and overwrite each other's change. Use `for_update()` on what you read, or
-`db.serializable()`.
+`write` commits on `Ok` and rolls back on `Err`. After a conflict with another transaction it runs the
+closure again, which `begin` can't, so prefer `write`, and put side effects in `after_commit`.
+
+If a call is cancelled, for example by a timeout, its transaction can't go on or be saved.
+
+Two transactions can read the same value and overwrite each other's change. Use `for_update()` on what
+you read, or `db.serializable()`.
 
 ## Connections
 
