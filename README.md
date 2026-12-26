@@ -1,7 +1,7 @@
 # Queria
 
-LINQ-style typed queries for Rust, on [TrixDB](https://github.com/Levyks/trixdb) (sync), Postgres
-and MySQL (async).
+LINQ-style typed queries for Rust, on SQLite and [TrixDB](https://github.com/Levyks/trixdb) (sync),
+Postgres and MySQL (async).
 
 ```rust
 use queria_trixdb::prelude::*;
@@ -43,7 +43,7 @@ no lazy loading: only methods that take `db` talk to the database.
 ## Install
 
 ```sh
-cargo add queria-trixdb   # or queria-postgres, or queria-mysql
+cargo add queria-sqlite   # or queria-trixdb, queria-postgres or queria-mysql
 ```
 
 Add only the adapter. It has everything an app needs, including the types from `queria`.
@@ -79,8 +79,8 @@ Commit that file and run `queria check` in CI, which fails when it is out of dat
 only a tool; your app doesn't depend on it.
 
 ```sh
-cargo install queria-cli                             # TrixDB, inside the program
-cargo install queria-cli --features postgres,mysql   # and the others
+cargo install queria-cli                                    # TrixDB and MySQL
+cargo install queria-cli --features sqlite,postgres,mysql   # and the others
 queria generate
 ```
 
@@ -88,6 +88,7 @@ It finds out from `Cargo.toml` which database the app uses, and runs the migrati
 
 | | Runs them on |
 |---|---|
+| SQLite | SQLite, inside the program |
 | TrixDB | TrixDB, inside the program |
 | Postgres | a container of `postgres:18`, removed afterwards |
 | MySQL | TrixDB, with its own extensions turned off |
@@ -98,6 +99,7 @@ If MySQL accepts something that TrixDB doesn't, or you want another version or y
 queria generate --docker mysql:8.4
 queria generate --server postgres://me@localhost/postgres     # in a new database, dropped afterwards
 queria generate --database postgres://me@localhost/meters     # runs nothing, only reads this one
+queria generate --database meters.db                          # the same for a file of SQLite
 ```
 
 Everything in `queria.toml` is optional:
@@ -245,17 +247,64 @@ you read, or `db.serializable()`.
 
 `Db` is cheap to clone; share it freely. It reuses connections by itself:
 
-| | TrixDB | Postgres | MySQL |
-|---|---|---|---|
-| Calls | sync | async, on tokio | async, on tokio |
-| `Db` holds | the engine and up to 64 idle sessions | a pool of connections | a pool of connections |
-| Limit | none: a call never waits | 20 connections; then calls wait | 100 connections; then calls wait |
-| Settings | none needed | `postgres://...?pool_max=50` | `mysql://...?pool_min=5&pool_max=20` |
+| | SQLite | TrixDB | Postgres | MySQL |
+|---|---|---|---|---|
+| Calls | sync | sync | async, on tokio | async, on tokio |
+| `Db` holds | one connection that writes, and up to 16 idle ones that read | the engine and up to 64 idle sessions | a pool of connections | a pool of connections |
+| Limit | one writes at a time; reading never waits | none: a call never waits | 20 connections; then calls wait | 100 connections; then calls wait |
+| Settings | `Db::open_with(path, \|c\| ...)` | none needed | `postgres://...?pool_max=50` | `mysql://...?pool_min=5&pool_max=20` |
 
 Connections keep their prepared statements between calls. One that was cancelled midway, or ran
 something like `SET`, is reset or thrown away before anyone else gets it. On Postgres that includes
 `SELECT set_config(...)` and `pg_advisory_lock(...)`, but not a function of yours that calls them. For what this library
-doesn't cover, there is `db.session()` on TrixDB, `db.client()` on Postgres and `db.pool()` on MySQL.
+doesn't cover, there is `db.with_connection(|c| ...)` on SQLite, `db.session()` on TrixDB, `db.client()` on Postgres and `db.pool()` on MySQL.
+
+## SQLite
+
+```rust
+use queria_sqlite::prelude::*;
+
+let db = Db::open("meters.db")?;             // or Db::in_memory()
+db.migrate(schema::MIGRATIONS)?;
+insert!(Meter { id: "m1", model: "X500" }).run(&db)?;
+```
+
+SQLite 3.55 is compiled into the program. To use the system's, version 3.46 or later, turn the feature `bundled`
+off. A file is opened with a write-ahead log and with foreign keys checked, and a call waits up to five
+seconds for other programs that write to it. The log means that a power cut can undo the last few transactions,
+but never damages the file. Your own settings go in `open_with`, which runs for every connection:
+
+```rust
+let db = Db::open_with("meters.db", |c| c.execute_batch("PRAGMA synchronous = FULL"))?;
+```
+
+`c` is a connection of [`rusqlite`](https://docs.rs/rusqlite), which is `queria_sqlite::rusqlite` too. With its
+feature `functions`, you can add SQL functions written in Rust there, and name them with `sql_fn!`.
+
+- **Reading and writing** at the same time is fine in a file: `Db` has a connection for each. In memory there is a
+  single connection, so calls wait for each other. If a thread would wait for itself, such as by using `db`
+  instead of `tx` inside `db.write`, that is an error.
+- **`returning`** and `.on(...)` work as on Postgres.
+- **Text** has `contains_ignore_case`, `starts_with_ignore_case`, `eq_ignore_case` and `glob`. `contains` tells upper
+  from lower case. SQLite only knows the case of the letters A to Z.
+- **Searching** in a virtual table made with FTS5: `notes().filter(|n| n.body.full_text("rust AND quer*"))`.
+- **JSON** columns have `get`, `get_text` and `has_key`.
+
+SQLite only has numbers, text and bytes, so Queria keeps the other types in one form, which sorts and
+compares correctly. Rows that another program wrote in a different form are read, but don't compare correctly:
+
+| Rust | In the database |
+|---|---|
+| `jiff::Timestamp` and dates | text: `2026-03-05 10:30:15.25`, in UTC, as `CURRENT_TIMESTAMP` gives |
+| `uuid::Uuid` | text: `67e55044-10b1-426f-9247-bb680e5fe0c8` |
+| `Decimal` | a floating point number; more than 15 digits is an error |
+| `bool` | 0 or 1 |
+
+`queria generate` goes by the type that a column was declared with: `DATETIME`, `BOOLEAN`, `DECIMAL(12, 3)`, `UUID` and
+`JSON` mean what they say. For a column without one, such as a computed one of a view, give it a type under
+`[types]`. Each migration runs in a transaction and foreign keys are checked at its end, so it can replace a
+table, which is how SQLite changes a column. `VACUUM` needs a file of its own that starts with
+the line `-- no-transaction`.
 
 ## Postgres
 
@@ -312,7 +361,7 @@ let rows: Vec<Report> = sql("SELECT ... WHERE day >= ?").bind(start).to_vec(db)?
 ## Tests
 
 ```rust
-#[queria_trixdb::test(schema::MIGRATIONS)]
+#[queria_sqlite::test(schema::MIGRATIONS)]   // or queria_trixdb
 fn claims_once(db: Db) { ... }               // its own database in memory
 
 #[queria_postgres::test(schema::MIGRATIONS)]
@@ -324,6 +373,17 @@ async fn claims_once(db: Db) { ... }         // its own database on the server i
 One read by key takes 2.0 µs through Queria and 0.8 µs directly on the engine. Writing the SQL text takes
 0.7 µs of that. It isn't cached. The same query always gives the same text, so the database can
 reuse its plan. `cargo run --release -p queria-trixdb --example speed` measures it.
+
+On SQLite, compared with prepared statements through `rusqlite` written by hand
+(`cargo run --release -p queria-sqlite --example sqlite_speed`):
+
+| | By hand | Queria |
+|---|---|---|
+| One row by key, in a file | 2.1 µs | 3.0 µs |
+| The same, inside a transaction | 0.4 µs | 1.2 µs |
+| 10 000 rows | 1.4 ms | 1.9 ms |
+| Insert one, in a file | 8.4 µs | 9.1 µs |
+| Insert 10 000 | 4.6 ms | 4.4 ms |
 
 On Postgres and MySQL the network decides, so what counts is how often a call waits for the server. On
 Postgres a read or a write by itself waits once, and a transaction once for each call and once for the
@@ -351,7 +411,7 @@ On MySQL, a read by key took 0.50 ms through Queria, and 0.48 ms with
 ```sh
 docker run -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres
 export QUERIA_POSTGRES_URL=postgres://postgres@127.0.0.1/postgres
-cargo test --workspace --features queria-cli/mysql,queria-cli/postgres
+cargo test --workspace --features queria-cli/mysql,queria-cli/postgres,queria-cli/sqlite
 ```
 
 The tests make and drop their own databases. The MySQL tests use TrixDB's MySQL server, or a real one in
@@ -364,5 +424,5 @@ The tests make and drop their own databases. The MySQL tests use TrixDB's MySQL 
 | `queria` | Queries, writes, the SQL writer and transactions, without a database |
 | `queria-macros` | `#[table]`, `#[queries]`, `row!`, `insert!` and the rest |
 | `queria-mysql-dialect` | What TrixDB and MySQL share: functions, running migrations, reading a schema |
-| `queria-trixdb`, `queria-postgres`, `queria-mysql` | The adapters that apps use |
+| `queria-sqlite`, `queria-trixdb`, `queria-postgres`, `queria-mysql` | The adapters that apps use |
 | `queria-cli` | `queria generate` and `queria check` |
