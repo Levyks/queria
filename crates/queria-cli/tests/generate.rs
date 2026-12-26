@@ -54,6 +54,35 @@ fn postgres_makes_the_file() {
     assert!(!error.contains("can't drop"), "{error}");
 }
 
+/// `queria-sqlite/tests/generated.rs` compiles that file.
+#[test]
+#[cfg(feature = "sqlite")]
+fn sqlite_makes_the_file() {
+    passes(&queria_in("sqlite", &["check"]));
+    let error = |arguments: &[&str]| {
+        let output = queria_in("sqlite", arguments);
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(error(&["check", "--docker", "x"]).contains("leave the option out"));
+
+    // The same from a file, which stays as it is.
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("read.sqlite");
+    let text = path.to_str().unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(error(&["check", "--database", text]).contains("unable to open database file"));
+    assert!(!path.exists());
+    let connection = queria_sqlite::rusqlite::Connection::open(&path).unwrap();
+    for file in ["V1__first.sql", "V2__changes.sql"] {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sqlite/migrations");
+        connection.execute_batch(&std::fs::read_to_string(folder.join(file)).unwrap()).unwrap();
+    }
+    drop(connection);
+    let before = std::fs::read(&path).unwrap();
+    passes(&queria_in("sqlite", &["check", "--database", text]));
+    assert!(before == std::fs::read(&path).unwrap());
+}
+
 /// Set `QUERIA_POSTGRES_IMAGE` to try another version.
 #[test]
 #[ignore = "needs Docker"]

@@ -63,7 +63,8 @@ impl<T: Table> Insert<T> {
         self.statements(self.ignore.then_some(&ignore), None).into_iter().collect()
     }
 
-    /// Inserts one row and returns the value the database generated for it.
+    /// Inserts one row and returns the value the database made for it: a generated column,
+    /// or a key with a default.
     pub fn id<'a, D>(self, db: D) -> <T::Backend as Backend>::Output<'a, T::Generated>
     where
         D: Writer<T::Backend> + 'a,
@@ -305,8 +306,7 @@ fn statements(
     let render = |rows: &[Vec<Tree>]| {
         Renderer::new(dialect).insert(table, columns, rows, conflict, returning)
     };
-    // Databases allow up to 65 535 parameters.
-    let most = (65_535 / columns.len().max(1)).max(1);
+    let most = (dialect.max_params() / columns.len().max(1)).max(1);
     let overwrites = conflict.is_some_and(|c| !c.update.is_empty());
     let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
     if rows.len() > 1 && next(rows.len()) > 1 {
@@ -400,29 +400,20 @@ struct InsertId<T> {
     id: Option<T>,
 }
 
-impl<T: SqlType> InsertId<T> {
-    fn read(&mut self, value: Value) -> Result<()> {
-        let id = T::from_value(value)
-            .map_err(|e| Error::Decode { column: "generated key".to_owned(), message: e.0 })?;
-        self.id = Some(id);
-        Ok(())
-    }
-}
-
 impl<T: SqlType> Task for InsertId<T> {
     type Output = T;
     fn next(&mut self) -> Result<Option<Statement>> {
         self.statement.take().transpose()
     }
     fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {
-        self.read(cells.raw())?;
+        self.id = Some(cells.read("generated key")?);
         Ok(true)
     }
     fn done(&mut self, done: Done) -> Result<()> {
-        match done.generated {
-            Some(value) if self.id.is_none() => self.read(value),
-            _ => Ok(()),
+        if let (Some(value), None) = (done.generated, &self.id) {
+            self.id = Some(Cells::new(&mut std::iter::once(value)).read("generated key")?);
         }
+        Ok(())
     }
     fn finish(self) -> Result<T> {
         self.id.ok_or_else(|| Error::Unsupported("the database generated no key".to_owned()))

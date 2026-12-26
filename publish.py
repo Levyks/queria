@@ -23,6 +23,7 @@ CRATES = [
     "queria-trixdb",
     "queria-mysql",
     "queria-postgres",
+    "queria-sqlite",
     "queria-cli",
 ]
 

@@ -2,7 +2,7 @@
 
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::{Column, Value as Wire};
-use queria::{Constraint, DatabaseError, Error, ErrorKind, Result, Value};
+use queria::{Constraint, DatabaseError, Error, ErrorKind, Result, Value, calendar};
 
 const SECOND: i64 = 1_000_000;
 const DAY: i64 = 86_400 * SECOND;
@@ -44,38 +44,20 @@ fn uuid_text(bytes: [u8; 16]) -> String {
     text
 }
 
-/// Microseconds since 1970 as calendar fields, by Howard Hinnant's `civil_from_days`.
+/// Microseconds since 1970 as calendar fields.
 fn date(micros: i64) -> Wire {
     let (days, time) = (micros.div_euclid(DAY), micros.rem_euclid(DAY));
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let of_era = shifted.rem_euclid(146_097);
-    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let shifted_month = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
-    let year = year + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = calendar::date(days);
     let seconds = time / SECOND;
     Wire::Date(
         year as u16,
-        month as u8,
-        day as u8,
+        month,
+        day,
         (seconds / 3600) as u8,
         (seconds / 60 % 60) as u8,
         (seconds % 60) as u8,
         (time % SECOND) as u32,
     )
-}
-
-/// Days since 1970, by Howard Hinnant's `days_from_civil`.
-fn days(year: u16, month: u8, day: u8) -> i64 {
-    let (month, day) = (i64::from(month), i64::from(day));
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let of_era = year.rem_euclid(400);
-    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
 pub fn from_wire(value: Wire, column: &Column) -> Result<Value> {
@@ -90,7 +72,7 @@ pub fn from_wire(value: Wire, column: &Column) -> Result<Value> {
             if month == 0 || day == 0 {
                 return Err(bad(format!("{year:04}-{month:02}-{day:02} isn't a date")));
             }
-            let days = days(year, month, day);
+            let days = calendar::days(year.into(), month, day);
             if column.column_type() == ColumnType::MYSQL_TYPE_DATE {
                 return Ok(Value::Date(days as i32));
             }
@@ -212,12 +194,7 @@ mod tests {
     fn dates() {
         assert_eq!(date(0), Wire::Date(1970, 1, 1, 0, 0, 0, 0));
         assert_eq!(date(-1), Wire::Date(1969, 12, 31, 23, 59, 59, 999_999));
-        for day in (-141_428..2_932_896).step_by(17) {
-            let Wire::Date(y, m, d, ..) = date(day * DAY) else { panic!() };
-            assert_eq!(days(y, m, d), day, "{y}-{m}-{d}");
-        }
         assert_eq!(date(2_932_896 * DAY), Wire::Date(9999, 12, 31, 0, 0, 0, 0));
-        assert_eq!(days(2024, 2, 29) + 1, days(2024, 3, 1));
     }
 
     #[test]

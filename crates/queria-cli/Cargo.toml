@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 readme.workspace = true
 repository.workspace = true
-keywords = ["sql", "codegen", "mysql", "postgres", "trixdb"]
+keywords = ["sql", "codegen", "mysql", "postgres", "sqlite"]
 categories = ["command-line-utilities", "database"]
 include = ["src/**", "LICENSE"]
 
@@ -23,11 +23,14 @@ trixdb = ["dep:queria-trixdb"]
 mysql = ["dep:queria-mysql", "dep:tokio"]
 # The same for Postgres.
 postgres = ["dep:queria-postgres", "dep:tokio"]
+# Runs migrations on SQLite inside this program, or reads a file.
+sqlite = ["dep:queria-sqlite"]
 
 [dependencies]
 queria.workspace = true
 queria-mysql = { workspace = true, optional = true }
 queria-postgres = { workspace = true, optional = true }
+queria-sqlite = { workspace = true, optional = true }
 queria-trixdb = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "signal", "time"], optional = true }

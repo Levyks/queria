@@ -41,6 +41,17 @@ pub trait Dialect: Sync {
         false
     }
 
+    /// The largest number of parameters in one statement.
+    fn max_params(&self) -> usize {
+        65_535
+    }
+
+    /// Whether `LIKE` has `\` for escaping and compares text as `=` does. Otherwise the
+    /// functions for searching text are used, also when the text is known.
+    fn searches_with_like(&self) -> bool {
+        true
+    }
+
     /// Whether a list of values can be sent as one array, for `= ANY(...)`. Then lists of
     /// every length share one statement.
     fn lists_are_arrays(&self) -> bool {
@@ -62,6 +73,12 @@ pub trait Dialect: Sync {
     /// How `take` works in an `UPDATE` or `DELETE`.
     fn limited_writes(&self) -> LimitedWrites;
 
+    /// Whether `FOR UPDATE` exists. A database where only one transaction writes at a time
+    /// doesn't need it.
+    fn locks_rows(&self) -> bool {
+        true
+    }
+
     /// Whether `FOR UPDATE` can lock a table on the right of a `LEFT JOIN`.
     fn locks_outer_joins(&self) -> bool {
         true
@@ -71,6 +88,11 @@ pub trait Dialect: Sync {
     /// prepared once and run for each row. `overwrites` says that existing rows are
     /// overwritten.
     fn rows_per_insert(&self, left: usize, overwrites: bool) -> usize;
+
+    /// Whether `RETURNING` knows the alias of the table, or only its name.
+    fn returning_knows_alias(&self) -> bool {
+        true
+    }
 
     /// Whether `INSERT ... RETURNING` gives the generated key.
     fn returning(&self) -> bool {
@@ -102,6 +124,8 @@ pub enum LimitedWrites {
     /// A query finds and locks the rows first, and the statement changes the ones with
     /// those keys.
     ByKey,
+    /// The statement changes the rows whose keys are in a subquery.
+    BySubquery,
 }
 
 /// What to do about rows that already exist.
@@ -118,8 +142,16 @@ pub struct Conflict<'a> {
 struct Placed {
     source: Source,
     alias: u32,
+    /// Its columns are written with the table's name instead of the alias.
+    by_name: bool,
     /// The table and its links are already written, so links can be used as joins.
     ready: bool,
+}
+
+/// What goes in front of a column.
+enum Qualifier {
+    Alias(u32),
+    Name(&'static str),
 }
 
 #[derive(Default)]
@@ -244,20 +276,26 @@ impl Renderer {
     /// With `take`, and where that isn't possible in the statement itself, writes the query
     /// that finds the rows.
     fn pick(&mut self, body: &Body) -> bool {
-        if !body.sliced() || self.dialect.limited_writes() == LimitedWrites::Native {
+        if !body.sliced() || self.dialect.limited_writes() != LimitedWrites::ByKey {
             return false;
         }
-        let key = |name| Tree::new(Node::Column(body.from, name));
-        let keys: Vec<_> = body.from.table.key().map(key).collect();
-        if keys.is_empty() {
-            self.problem = Some("`take` in an update or delete needs a table with a `#[key]`");
-        }
+        let keys = self.keys(body);
         // Locked, so that nobody changes them in between.
         let body = Body { locked: true, ..body.clone() };
         self.sql.push_str("WITH picked AS MATERIALIZED (");
         self.query(&body, &keys, true);
         self.sql.push_str(") ");
         true
+    }
+
+    /// The primary key, for finding the rows of a limited write.
+    fn keys(&mut self, body: &Body) -> Vec<Tree> {
+        let key = |name| Tree::new(Node::Column(body.from, name));
+        let keys: Vec<_> = body.from.table.key().map(key).collect();
+        if keys.is_empty() {
+            self.problem = Some("`take` in an update or delete needs a table with a `#[key]`");
+        }
+        keys
     }
 
     fn write_target(&mut self, body: &Body) -> Result<()> {
@@ -272,9 +310,11 @@ impl Renderer {
             self.problem = Some("this database can't update or delete with `skip`");
         }
         let alias = self.alias();
-        self.table(body.from.table, alias);
+        self.table_name(body.from.table);
+        // Some databases insist on `AS` here.
+        let _ = write!(self.sql, " AS t{alias}");
         // Never ready: these statements have no joins, so links become subqueries.
-        let placed = Placed { source: body.from, alias, ready: false };
+        let placed = Placed { source: body.from, alias, by_name: false, ready: false };
         self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
         Ok(())
     }
@@ -287,6 +327,18 @@ impl Renderer {
                 self.column(body.from, key);
                 let _ = write!(self.sql, " = picked.c{i}");
             }
+            return;
+        }
+        if body.sliced() && self.dialect.limited_writes() == LimitedWrites::BySubquery {
+            self.sql.push_str(" WHERE (");
+            let keys = self.keys(body);
+            self.separated(", ", &keys, |r, key| r.node(key, true));
+            self.sql.push_str(") IN (");
+            // Its tables get aliases of their own, so the scope outside isn't in the way.
+            let outer = std::mem::take(&mut self.scopes);
+            self.query(body, &keys, false);
+            self.scopes = outer;
+            self.sql.push(')');
             return;
         }
         self.conditions(" WHERE ", &body.filters);
@@ -327,7 +379,7 @@ impl Renderer {
             self.dialect.conflict(&mut self.sql, conflict);
         }
         if let Some((source, columns)) = returning {
-            let placed = Placed { source, alias: 1, ready: false };
+            let placed = Placed { source, alias: 1, by_name: false, ready: false };
             self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
             self.returning(columns);
         }
@@ -336,6 +388,9 @@ impl Renderer {
 
     fn returning(&mut self, columns: &[Tree]) {
         if !columns.is_empty() {
+            if !self.dialect.returning_knows_alias() {
+                self.scope().tables.iter_mut().for_each(|t| t.by_name = true);
+            }
             self.sql.push_str(" RETURNING ");
             self.separated(", ", columns, |r, column| r.node(column, true));
         }
@@ -367,7 +422,7 @@ impl Renderer {
             if self.scopes.iter().any(|s| s.tables.iter().any(|t| t.source.id == source.id)) {
                 self.problem = Some("a query contains a clone of itself; build the inner one anew");
             }
-            scope.tables.push(Placed { source, alias: self.alias(), ready: false });
+            scope.tables.push(Placed { source, alias: self.alias(), by_name: false, ready: false });
         }
         // Links are written as joins in FROM, so they must be known before it.
         let mut note = |source: Source| {
@@ -419,7 +474,7 @@ impl Renderer {
         self.conditions(" HAVING ", &body.having);
         self.order(&body.order);
         self.slice(body);
-        if body.locked {
+        if body.locked && self.dialect.locks_rows() {
             self.sql.push_str(" FOR UPDATE");
             let links = !self.scope().links.is_empty();
             let outer = links || body.joins.iter().any(|j| j.left);
@@ -548,18 +603,28 @@ impl Renderer {
         let found = self.scopes.iter().rev().find_map(|scope| {
             let table = scope.tables.iter().find(|t| t.source.id == source.id)?;
             Some(match source.path {
-                None => Some(table.alias),
+                None if table.by_name => Some(Qualifier::Name(table.source.table.name)),
+                None => Some(Qualifier::Alias(table.alias)),
                 Some(path) if table.ready => scope
                     .links
                     .iter()
                     .find(|(id, p, _)| *id == source.id && std::ptr::eq(*p, path))
-                    .map(|l| l.2),
+                    .map(|l| Qualifier::Alias(l.2)),
                 Some(_) => None,
             })
         });
         match (found, source.path) {
-            (Some(Some(alias)), _) => {
-                let _ = write!(self.sql, "t{alias}.");
+            (Some(Some(qualifier)), _) => {
+                match qualifier {
+                    Qualifier::Alias(alias) => {
+                        let _ = write!(self.sql, "t{alias}");
+                    }
+                    // Without the schema in front.
+                    Qualifier::Name(table) => {
+                        self.name(table.rsplit('.').next().unwrap_or(table));
+                    }
+                }
+                self.sql.push('.');
                 self.name(name);
             }
             // No join to use here: look the value up on its own.

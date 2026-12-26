@@ -31,17 +31,17 @@ fn writes_show_their_sql() {
     let old = || jobs().filter(|j| j.runs > 3);
     assert_eq!(
         shown(old().update_sql(|j| [j.runs.set(j.runs + 1), j.code.set("x")])),
-        r#"UPDATE "jobs" t1 SET "runs" = t1."runs" + $1, "code" = $2 WHERE t1."runs" > $3
+        r#"UPDATE "jobs" AS t1 SET "runs" = t1."runs" + $1, "code" = $2 WHERE t1."runs" > $3
 -- Int(1), Text("x"), Int(3)"#
     );
     assert_eq!(
         shown(old().returning(|j| j.id).delete_sql()),
-        "DELETE FROM \"jobs\" t1 WHERE t1.\"runs\" > $1 RETURNING t1.\"id\"\n-- Int(3)"
+        "DELETE FROM \"jobs\" AS t1 WHERE t1.\"runs\" > $1 RETURNING t1.\"id\"\n-- Int(3)"
     );
     assert!(shown(old().returning(|j| j.id).update_sql(|j| [j.runs.set(0)])).contains("RETURNING"));
     // The mistakes that running it would report.
     assert!(matches!(jobs().delete_sql(), Err(Error::Unfiltered)));
-    assert_eq!(shown(jobs().everything().delete_sql()), "DELETE FROM \"jobs\" t1");
+    assert_eq!(shown(jobs().everything().delete_sql()), "DELETE FROM \"jobs\" AS t1");
     assert!(old().update_sql(|_| []).unwrap_err().to_string().contains("sets no column"));
 
     let one = insert!(Job { code: "a" });

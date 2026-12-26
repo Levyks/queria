@@ -220,9 +220,8 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
         many => quote!((#(#many,)*)),
     };
     // As `TableInfo::generated` chooses it.
-    let mut generated = columns.iter().filter(|c| c.generated);
-    let first_generated = generated.clone().next();
-    let generated = match generated.find(|c| c.key).or(first_generated) {
+    let made_key = columns.iter().find(|c| c.key && (c.generated || c.default));
+    let generated = match made_key.or_else(|| columns.iter().find(|c| c.generated)) {
         Some(Column { ty, .. }) => quote!(#ty),
         None => quote!(()),
     };

@@ -2,28 +2,18 @@
 //! [`Connection`]s; when to begin, save, undo and try again is decided here, once.
 
 use std::future::Future;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::error::{Error, ErrorKind, Result};
+pub use crate::blocking::Begin;
+use crate::blocking::{ATTEMPTS, is_conflict, pause};
+use crate::error::{Error, Result};
 use crate::task::{Atomic, Task};
 
 /// What the running methods of an asynchronous adapter return.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-
-/// How a transaction behaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Begin {
-    /// It only reads, and sees one moment.
-    Read,
-    /// The database's usual one.
-    Write,
-    /// As if it ran alone.
-    Serializable,
-}
 
 /// Where connections come from.
 pub trait Pool: Sync {
@@ -115,7 +105,6 @@ where
     E: From<Error>,
     F: Future<Output = Result<T, E>>,
 {
-    const ATTEMPTS: u32 = 10;
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -163,19 +152,6 @@ where
         connection.end_read().await;
     }
     result
-}
-
-/// How long to wait before trying again. Transactions that lost to each other must not all
-/// come back at once, so it is random, and from a wider range each time.
-fn pause(attempt: u32, transaction: Duration) -> Duration {
-    // The standard library's only source of random numbers.
-    let random = RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64;
-    let range = transaction.max(Duration::from_millis(1)) * (1 << attempt.min(10));
-    range.min(Duration::from_secs(1)).mul_f64(random)
-}
-
-fn is_conflict(error: &Error) -> bool {
-    matches!(error.kind(), Some(ErrorKind::Conflict))
 }
 
 /// The handle was kept somewhere after its closure returned.

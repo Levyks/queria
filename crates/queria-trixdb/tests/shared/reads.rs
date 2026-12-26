@@ -1,8 +1,5 @@
-mod common;
-
-use common::*;
-use queria_trixdb::prelude::*;
-use queria_trixdb::{Error, test};
+use super::*;
+use crate::adapter::{Error, test};
 
 fn filled(db: &Db) {
     fill(db).unwrap();
@@ -315,15 +312,15 @@ fn functions(db: Db) {
 }
 
 sql_fn! {
-    /// The text backwards.
-    fn reverse(text: String) -> String = "REVERSE({0})";
+    /// Every 2 twice.
+    fn doubled(text: String) -> String = "REPLACE({0}, '2', '22')";
 }
 
 #[test(MIGRATIONS)]
 #[queries]
 fn own_functions_and_raw_sql(db: Db) {
     filled(&db);
-    let found = meters().filter(|m| reverse(m.id) == "2m").select(|m| m.id).one(&db).unwrap();
+    let found = meters().filter(|m| doubled(m.id) == "m22").select(|m| m.id).one(&db).unwrap();
     assert_eq!(found, "m2");
 
     #[derive(FromRow, Debug, PartialEq)]

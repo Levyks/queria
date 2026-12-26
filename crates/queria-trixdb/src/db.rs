@@ -1,10 +1,7 @@
-use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use queria::{
-    Atomic, Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
-};
+use queria::blocking::{self, Begin, Savepoint};
+use queria::{Cells, Done, Error, Reader, Result, Statement, Task, Value, Writer};
 use trixdb::{Outcome, Session, SessionConfig};
 
 use crate::TrixDb;
@@ -72,21 +69,6 @@ impl Db {
         self.database.session_with(config).map_err(error)
     }
 
-    fn take(&self, read_only: bool) -> Result<Connection> {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let session = idle[usize::from(read_only)].pop();
-        drop(idle);
-        let session = match session {
-            Some(session) => session,
-            None => {
-                let mut session = self.session()?;
-                session.set_read_only(read_only);
-                session
-            }
-        };
-        Ok(Connection { session: Some(session), altered: false, db: self.clone() })
-    }
-
     /// Runs a transaction. It is saved if the closure returns `Ok`, and undone if it
     /// returns `Err` or panics.
     ///
@@ -103,52 +85,18 @@ impl Db {
         &self,
         f: impl Fn(&WriteTx<'env>) -> Result<T, E>,
     ) -> Result<T, E> {
-        const ATTEMPTS: u32 = 10;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let tx = self.begin()?;
-            let result = f(&tx);
-            let conflict = tx.conflict.get();
-            let error = match result {
-                Ok(value) => match tx.commit() {
-                    Ok(()) => return Ok(value),
-                    Err(e) if !is_conflict(&e) => return Err(e.into()),
-                    Err(e) => e.into(),
-                },
-                Err(e) => {
-                    drop(tx);
-                    if !conflict {
-                        return Err(e);
-                    }
-                    e
-                }
-            };
-            if attempt == ATTEMPTS {
-                return Err(error);
-            }
-            // Gives the other transaction time to finish: 0, 1, 2, 4, ... ms.
-            std::thread::sleep(Duration::from_millis((1 << attempt >> 2).min(100)));
-        }
+        blocking::write(self, self.kind(), f)
     }
 
     /// Starts a transaction to end with [`WriteTx::commit`]. Dropping it undoes it.
     ///
     /// Prefer [`Db::write`], which also tries again after a conflict.
     pub fn begin<'env>(&self) -> Result<WriteTx<'env>> {
-        let mut connection = self.take(false)?;
-        let session = connection.session();
-        if self.serializable {
-            let set = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE";
-            session.execute(set, &[]).map_err(error)?;
-        }
-        session.begin_explicit_transaction().map_err(error)?;
-        Ok(WriteTx {
-            connection: RefCell::new(connection),
-            after_commit: RefCell::default(),
-            conflict: Cell::new(false),
-            savepoints: Cell::new(0),
-        })
+        blocking::begin(self, self.kind())
+    }
+
+    fn kind(&self) -> Begin {
+        if self.serializable { Begin::Serializable } else { Begin::Write }
     }
 
     /// Runs several reads that see the same moment, whatever others write meanwhile.
@@ -161,15 +109,39 @@ impl Db {
         &self,
         f: impl FnOnce(&ReadTx) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut connection = self.take(true)?;
-        connection.session().begin_explicit_transaction().map_err(error)?;
-        f(&ReadTx { connection: RefCell::new(connection) })
+        blocking::read(self, f)
+    }
+}
+
+/// A transaction that can only read. See [`Db::read`].
+pub type ReadTx = blocking::ReadTx<Connection>;
+
+/// A transaction. See [`Db::write`] and [`Db::begin`].
+pub type WriteTx<'env> = blocking::WriteTx<'env, Connection>;
+
+impl blocking::Pool for Db {
+    type Connection = Connection;
+
+    fn connection(&self, begin: Begin) -> Result<Connection> {
+        let read_only = begin == Begin::Read;
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let session = idle[usize::from(read_only)].pop();
+        drop(idle);
+        let session = match session {
+            Some(session) => session,
+            None => {
+                let mut session = self.session()?;
+                session.set_read_only(read_only);
+                session
+            }
+        };
+        Ok(Connection { session: Some(session), altered: false, db: self.clone() })
     }
 }
 
 /// A session in use. Dropping it undoes what wasn't committed, and keeps it for the next
 /// call.
-struct Connection {
+pub struct Connection {
     /// `None` only while dropping it.
     session: Option<Session>,
     /// Handwritten SQL may have changed the session's settings, so nobody else gets it.
@@ -198,90 +170,34 @@ impl Drop for Connection {
     }
 }
 
-fn is_conflict(error: &Error) -> bool {
-    matches!(error.kind(), Some(ErrorKind::Conflict))
-}
-
-/// A transaction that can only read. See [`Db::read`].
-pub struct ReadTx {
-    connection: RefCell<Connection>,
-}
-
-/// A transaction. See [`Db::write`] and [`Db::begin`].
-pub struct WriteTx<'env> {
-    connection: RefCell<Connection>,
-    after_commit: RefCell<Vec<Box<dyn FnOnce() + 'env>>>,
-    /// Some statement failed because of another transaction.
-    conflict: Cell<bool>,
-    savepoints: Cell<u32>,
-}
-
-impl<'env> WriteTx<'env> {
-    /// Does something once this transaction is saved, such as notifying someone. It is
-    /// forgotten if the transaction is undone or tried again.
-    pub fn after_commit(&self, action: impl FnOnce() + 'env) {
-        self.after_commit.borrow_mut().push(Box::new(action));
+impl blocking::Connection for Connection {
+    fn begin(&mut self, begin: Begin) -> Result<()> {
+        let session = self.session();
+        if begin == Begin::Serializable {
+            let set = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+            session.execute(set, &[]).map_err(error)?;
+        }
+        session.begin_explicit_transaction().map(drop).map_err(error)
     }
 
-    /// Saves everything. Only for a transaction from [`Db::begin`].
-    pub fn commit(self) -> Result<()> {
-        if self.conflict.get() {
-            return Err(Error::lost_conflict());
+    fn savepoint(&mut self, step: Savepoint, number: u32) -> Result<()> {
+        let name = format!("queria_{number}");
+        let session = self.session();
+        match step {
+            Savepoint::Open => session.savepoint(&name),
+            Savepoint::Undo => session.rollback_to_savepoint(&name),
+            Savepoint::Release => session.release_savepoint(&name),
         }
-        if self.savepoints.get() > 0 {
-            // Its closure panicked, and somebody caught that.
-            let message = "a part of this transaction stopped halfway, so it can't be saved";
-            return Err(Error::Unsupported(message.to_owned()));
-        }
-        let mut connection = self.connection.into_inner();
-        connection.session().commit().map_err(error)?;
-        // The actions may use the database, and get this session.
-        drop(connection);
-        self.after_commit.into_inner().into_iter().for_each(|action| action());
-        Ok(())
+        .map_err(error)
     }
 
-    /// Undoes everything. So does dropping it.
-    pub fn rollback(self) {}
-
-    /// Runs part of a transaction that can fail on its own: an error undoes only what the
-    /// closure did.
-    pub fn nested<T, E: From<Error>>(&self, f: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
-        let depth = self.savepoints.get() + 1;
-        let name = format!("queria_{depth}");
-        let actions = self.after_commit.borrow().len();
-        self.connection()?.session().savepoint(&name).map_err(error)?;
-        self.savepoints.set(depth);
-        let result = f(self);
-        self.savepoints.set(depth - 1);
-        if self.conflict.get() {
-            // Nothing of this transaction will be saved.
-            return result;
-        }
-        let mut connection = self.connection()?;
-        let session = connection.session();
-        if result.is_err() {
-            self.after_commit.borrow_mut().truncate(actions);
-            session.rollback_to_savepoint(&name).map_err(error)?;
-        }
-        session.release_savepoint(&name).map_err(error)?;
-        result
+    fn run<K: Task>(&mut self, task: K) -> Result<K::Output> {
+        drive(self, task)
     }
 
-    fn connection(&self) -> Result<std::cell::RefMut<'_, Connection>> {
-        if self.conflict.get() {
-            return Err(Error::lost_conflict());
-        }
-        borrow(&self.connection)
+    fn commit(&mut self) -> Result<()> {
+        self.session().commit().map(drop).map_err(error)
     }
-}
-
-fn borrow(connection: &RefCell<Connection>) -> Result<std::cell::RefMut<'_, Connection>> {
-    connection.try_borrow_mut().map_err(|_| {
-        let message =
-            "the transaction is busy: inside `each`, collect the rows first with `to_vec`";
-        Error::Unsupported(message.to_owned())
-    })
 }
 
 impl Reader<TrixDb> for &Db {
@@ -289,16 +205,8 @@ impl Reader<TrixDb> for &Db {
     where
         Self: 'a,
     {
-        let mut connection = self.take(false)?;
-        let atomic = task.atomic() != Atomic::No;
-        if atomic {
-            connection.session().begin_explicit_transaction().map_err(error)?;
-        }
-        let output = drive(&mut connection, task)?;
-        if atomic {
-            connection.session().commit().map_err(error)?;
-        }
-        Ok(output)
+        let mut connection = blocking::Pool::connection(self, Begin::Write)?;
+        blocking::run(&mut connection, task)
     }
 }
 impl Writer<TrixDb> for &Db {}
@@ -308,7 +216,7 @@ impl Reader<TrixDb> for &ReadTx {
     where
         Self: 'a,
     {
-        drive(&mut *borrow(&self.connection)?, task)
+        self.run_task(task)
     }
 }
 
@@ -317,15 +225,7 @@ impl Reader<TrixDb> for &WriteTx<'_> {
     where
         Self: 'a,
     {
-        let result = if task.atomic() == Atomic::Write {
-            self.nested(|tx| drive(&mut *tx.connection()?, task))
-        } else {
-            drive(&mut *self.connection()?, task)
-        };
-        if result.as_ref().is_err_and(is_conflict) {
-            self.conflict.set(true);
-        }
-        result
+        self.run_task(task)
     }
 }
 impl Writer<TrixDb> for &WriteTx<'_> {}

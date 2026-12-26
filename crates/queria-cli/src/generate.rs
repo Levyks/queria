@@ -165,12 +165,12 @@ impl<'a> Writer<'a> {
             let field = field_name(&column.name);
             let chosen = self.chosen_type(table, column);
             let Some(ty) = chosen.or_else(|| self.usual_type(column, row)) else {
-                let ty = &column.column_type;
-                let _ = writeln!(
-                    out,
-                    "    // `{}` is left out: the type {ty} can't be read.",
-                    column.name
-                );
+                let why = if column.untyped {
+                    "SQLite doesn't say its type, so give it one under [types]".to_owned()
+                } else {
+                    format!("the type {} can't be read", column.column_type)
+                };
+                let _ = writeln!(out, "    // `{}` is left out: {why}.", column.name);
                 continue;
             };
             docs(out, "    ", &column.comment);

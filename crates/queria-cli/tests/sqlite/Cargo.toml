@@ -1,0 +1,5 @@
+# Never built: only tells the program which adapter is used.
+[package]
+name = "project"
+[dependencies]
+queria-sqlite = "0.2"

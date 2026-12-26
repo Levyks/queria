@@ -346,6 +346,15 @@ where
     }
 }
 
+/// The types of columns that hold JSON.
+#[cfg(feature = "json")]
+#[diagnostic::on_unimplemented(message = "`{Self}` is not JSON")]
+pub trait JsonType: SqlType {}
+#[cfg(feature = "json")]
+impl JsonType for serde_json::Value {}
+#[cfg(feature = "json")]
+impl<T> JsonType for Json<T> where Json<T>: SqlType {}
+
 /// Marks the types date functions accept.
 #[diagnostic::on_unimplemented(message = "`{Self}` is not a date")]
 pub trait Temporal: SqlType {}

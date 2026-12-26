@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::render::Backend;
-use crate::select::Cells;
+use crate::select::{Cells, Convert};
 use crate::task::{
     Atomic, Change, Collect, Each, ExactlyOne, First, Optional, Reader, Statement, Task, Writer,
 };
@@ -102,6 +102,7 @@ impl Bind<String> for &str {
 pub struct RawRow {
     names: Arc<[String]>,
     values: Vec<Value>,
+    convert: Convert,
 }
 
 impl RawRow {
@@ -125,7 +126,7 @@ impl RawRow {
                 message: format!("the query returns {} columns", self.values.len()),
             });
         };
-        let value = std::mem::replace(value, Value::Null);
+        let value = (self.convert)(std::mem::replace(value, Value::Null), T::KIND);
         T::from_value(value).map_err(|e| Error::Decode { column: column(), message: e.0 })
     }
 }
@@ -184,7 +185,8 @@ impl<T: FromRow, C: Collect<T>> Task for FetchRaw<T, C> {
     }
     fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {
         let values = (0..self.names.len()).map(|_| cells.raw()).collect();
-        self.collect.push(T::from_row(&mut RawRow { names: self.names.clone(), values })?)
+        let mut row = RawRow { names: self.names.clone(), values, convert: cells.convert };
+        self.collect.push(T::from_row(&mut row)?)
     }
     fn finish(self) -> Result<C::Output> {
         self.collect.finish()

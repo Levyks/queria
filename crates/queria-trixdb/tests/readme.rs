@@ -1,9 +1,14 @@
 //! The examples of the README compile and do what it says.
 
-mod common;
-
-use common::*;
+use queria_trixdb as adapter;
 use queria_trixdb::prelude::*;
+
+pub const MIGRATIONS: &[queria_trixdb::Migration] =
+    queria_trixdb::migrations!["migrations/V1__schema.sql"];
+
+#[path = "shared/fixtures.rs"]
+mod fixtures;
+use fixtures::*;
 
 #[queries]
 mod repo {

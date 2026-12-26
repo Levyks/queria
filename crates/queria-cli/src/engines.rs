@@ -1,13 +1,13 @@
 //! The databases that can tell what a list of migrations makes.
 
-#[cfg(any(feature = "trixdb", feature = "mysql", feature = "postgres"))]
+#[cfg(any(feature = "trixdb", feature = "mysql", feature = "postgres", feature = "sqlite"))]
 use queria::Migration;
 use queria::schema::Schema;
 
 use crate::Error;
 use crate::config::{Engine, SqlFile};
 
-#[cfg(any(feature = "trixdb", feature = "mysql", feature = "postgres"))]
+#[cfg(any(feature = "trixdb", feature = "mysql", feature = "postgres", feature = "sqlite"))]
 fn list(files: &[SqlFile]) -> Vec<(String, &str)> {
     let name = |path: &std::path::Path| {
         path.file_name().unwrap_or_default().to_string_lossy().into_owned()
@@ -42,6 +42,21 @@ pub fn trixdb(_: &[SqlFile], _: bool) -> Result<Schema, Error> {
         .into())
 }
 
+/// Runs the migrations on an SQLite database in memory.
+#[cfg(feature = "sqlite")]
+pub fn sqlite(files: &[SqlFile]) -> Result<Schema, Error> {
+    let db = queria_sqlite::Db::in_memory()?;
+    let files = list(files);
+    let migrations: Vec<_> = files.iter().map(|(name, sql)| Migration { name, sql }).collect();
+    db.migrate(&migrations)?;
+    Ok(db.schema()?)
+}
+
+#[cfg(not(feature = "sqlite"))]
+pub fn sqlite(files: &[SqlFile]) -> Result<Schema, Error> {
+    unsupported(Engine::Sqlite, files)
+}
+
 /// Runs the migrations on a new container, which is gone afterwards.
 pub fn docker(engine: Engine, files: &[SqlFile], image: &str) -> Result<Schema, Error> {
     match engine {
@@ -71,6 +86,13 @@ pub fn read(engine: Engine, url: &str) -> Result<Schema, Error> {
         Engine::MySql => remote::read::<queria_mysql::Db>(url),
         #[cfg(feature = "postgres")]
         Engine::Postgres => remote::read::<queria_postgres::Db>(url),
+        #[cfg(feature = "sqlite")]
+        Engine::Sqlite => {
+            let path = url.strip_prefix("sqlite:").unwrap_or(url);
+            let path = path.strip_prefix("//").unwrap_or(path);
+            Ok(queria_sqlite::__private::schema_of(path.as_ref())
+                .map_err(|e| format!("can't read {path}: {e}"))?)
+        }
         _ => unsupported(engine, url),
     }
 }
@@ -83,6 +105,12 @@ fn unsupported<T>(engine: Engine, _: T) -> Result<Schema, Error> {
         }
         Engine::MySql => "mysql",
         Engine::Postgres => "postgres",
+        #[cfg(feature = "sqlite")]
+        Engine::Sqlite => {
+            return Err("SQLite runs inside this program; leave the option out".into());
+        }
+        #[cfg(not(feature = "sqlite"))]
+        Engine::Sqlite => "sqlite",
     };
     Err(format!("this needs another build: cargo install queria-cli --features {feature}").into())
 }

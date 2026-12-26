@@ -18,11 +18,11 @@ Writes Rust structs for the tables that your SQL migrations make.
 queria generate    writes the file
 queria check       fails if the file isn't up to date, for CI
 
-For TrixDB and MySQL, the migrations run on TrixDB inside this program, and for Postgres on a
-container. To choose another database:
+For TrixDB, MySQL and SQLite, the migrations run inside this program (on TrixDB for MySQL), and
+for Postgres on a container. To choose another database:
   --docker <image>     on a new container, such as mysql:8.4, removed afterwards
   --server <url>       on a new database of a server, dropped afterwards
-  --database <url>     doesn't run them, but reads a database as it is
+  --database <url>     doesn't run them, but reads a database as it is; the file of an SQLite one
 
   --config <file>      instead of queria.toml, where everything is optional:
 
@@ -94,6 +94,7 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
                 format!("{e}\n\nWithout Docker, use a server you have: --server postgres://...")
             })?
         }
+        (_, _, None) if engine == Engine::Sqlite => engines::sqlite(&files)?,
         // Its extra types would be of no use to a program for MySQL.
         (_, _, None) => engines::trixdb(&files, engine == Engine::MySql)?,
     };

@@ -99,20 +99,11 @@ impl<T: Element, O: Operand<Backend = Postgres>> ArrayFunctions<T> for O where
 {
 }
 
-/// The types of columns that hold JSON.
-#[cfg(feature = "json")]
-#[diagnostic::on_unimplemented(message = "`{Self}` is not JSON")]
-pub trait JsonType: SqlType {}
-#[cfg(feature = "json")]
-impl JsonType for serde_json::Value {}
-#[cfg(feature = "json")]
-impl<T> JsonType for queria::Json<T> where queria::Json<T>: SqlType {}
-
 /// Columns of `jsonb`.
 #[cfg(feature = "json")]
 pub trait JsonFunctions: Operand<Backend = Postgres>
 where
-    <Self::Type as SqlType>::Base: JsonType,
+    <Self::Type as SqlType>::Base: queria::JsonType,
 {
     /// A member of an object, NULL if it has none with this name.
     fn get<R: Comparable<String, Postgres>>(&self, key: R) -> Expr<Option<serde_json::Value>> {
@@ -137,4 +128,7 @@ where
     }
 }
 #[cfg(feature = "json")]
-impl<O: Operand<Backend = Postgres>> JsonFunctions for O where <O::Type as SqlType>::Base: JsonType {}
+impl<O: Operand<Backend = Postgres>> JsonFunctions for O where
+    <O::Type as SqlType>::Base: queria::JsonType
+{
+}

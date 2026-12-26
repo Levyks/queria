@@ -8,6 +8,9 @@
 //! hold column names instead of data, so `m.phases.eq(3)` returns a description of a
 //! comparison. Descriptions are kept as a tree and written as SQL when the query runs.
 
+pub mod blocking;
+#[doc(hidden)]
+pub mod calendar;
 pub mod error;
 mod expr;
 pub mod function;
@@ -43,12 +46,12 @@ pub use raw::{Bind, FromRow, RawRow, Sql, sql};
 pub use render::{
     Backend, Conflict, ConflictTarget, Dialect, LimitedWrites, NullOrder, Returning, quote,
 };
-pub use select::{Cells, Decode, Select};
+pub use select::{Cells, Convert, Decode, Select};
 pub use table::{Cols, ColumnInfo, Row, Table, TableInfo};
 pub use task::{Atomic, Done, Reader, Statement, Task, Writer};
-#[cfg(feature = "json")]
-pub use value::Json;
 pub use value::{Element, Kind, Mismatch, Number, SqlType, Temporal, Value};
+#[cfg(feature = "json")]
+pub use value::{Json, JsonType};
 pub use write::{Columns, Insert, InsertReturning, Upsert};
 
 pub use queria_macros::{

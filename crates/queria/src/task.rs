@@ -147,7 +147,8 @@ pub trait Reader<B: Backend>: Copy {
 
 /// A database or a transaction that can also write.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't write",
+    message = "only a `Db`, or a transaction that writes, can run this",
+    label = "this can't write",
     note = "use `db.write(|tx| ...)` for a transaction that writes"
 )]
 pub trait Writer<B: Backend>: Reader<B> {}

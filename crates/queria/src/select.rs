@@ -12,11 +12,21 @@ use crate::value::{Kind, SqlType, Value};
 /// The values of one row, in the order they were selected.
 pub struct Cells<'a> {
     values: &'a mut dyn Iterator<Item = Value>,
+    pub(crate) convert: Convert,
 }
+
+/// Turns a value into the one that a type of this kind is read from.
+pub type Convert = fn(Value, Kind) -> Value;
 
 impl<'a> Cells<'a> {
     pub fn new(values: &'a mut dyn Iterator<Item = Value>) -> Self {
-        Cells { values }
+        Cells { values, convert: |value, _| value }
+    }
+
+    /// For a database without some of the types, such as dates in SQLite, which arrive as
+    /// text. `convert` leaves alone what it can't read, and that is an error then.
+    pub fn converting(values: &'a mut dyn Iterator<Item = Value>, convert: Convert) -> Self {
+        Cells { values, convert }
     }
 
     #[doc(hidden)]
@@ -27,7 +37,7 @@ impl<'a> Cells<'a> {
     /// Reads the next value. `name` is only used in an error.
     #[doc(hidden)]
     pub fn read<T: SqlType>(&mut self, name: &str) -> Result<T> {
-        T::from_value(self.raw())
+        T::from_value((self.convert)(self.raw(), T::KIND))
             .map_err(|e| Error::Decode { column: name.to_owned(), message: e.0 })
     }
 }
@@ -82,6 +92,10 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
                 | Node::Not(_)
                 | Node::InList(..)
                 | Node::InQuery(..)
+                | Node::Function(
+                    Function::Contains | Function::StartsWith | Function::EndsWith,
+                    ..
+                )
         );
         columns.push(if condition {
             Tree::new(Node::Function(Function::IsTrue, Kind::Bool, vec![self.tree]))

@@ -51,6 +51,7 @@ pub enum Engine {
     TrixDb,
     MySql,
     Postgres,
+    Sqlite,
 }
 
 /// One migration file: its path and its contents.
@@ -139,6 +140,7 @@ fn adapter(folder: &Path) -> Result<(Engine, String), Error> {
             "queria-trixdb" => Engine::TrixDb,
             "queria-mysql" => Engine::MySql,
             "queria-postgres" => Engine::Postgres,
+            "queria-sqlite" => Engine::Sqlite,
             _ => return None,
         };
         Some((engine, name.replace('-', "_")))
@@ -146,7 +148,7 @@ fn adapter(folder: &Path) -> Result<(Engine, String), Error> {
     match found {
         Some(found) => Ok(found),
         None => {
-            let message = "depends on none of queria-trixdb, queria-mysql and queria-postgres";
+            let message = "depends on no adapter, such as queria-mysql or queria-sqlite";
             Err(format!("{} {message}", manifest.display()).into())
         }
     }

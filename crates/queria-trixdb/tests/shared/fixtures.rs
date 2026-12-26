@@ -1,10 +1,10 @@
+//! Tables and rows for the tests of blocking adapters.
+
 #![allow(dead_code)]
 
+use crate::adapter::Statement;
+use crate::adapter::prelude::*;
 use jiff::civil::{DateTime, date};
-use queria_trixdb::prelude::*;
-use queria_trixdb::{Migration, Statement};
-
-pub const MIGRATIONS: &[Migration] = queria_trixdb::migrations!["../migrations/V1__schema.sql"];
 
 #[table("boxes")]
 #[derive(Clone, Debug, PartialEq)]

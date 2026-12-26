@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::expr::{Comparable, Cond, Expr, IntoExpr, Operand};
 use crate::node::{Node, Tree};
+use crate::render::Backend as _;
 use crate::value::{Kind, Number, SqlType, Temporal, Value};
 
 /// The functions every database has under some name. Each adapter supplies the SQL, which
@@ -109,7 +110,8 @@ fn search<O: Operand>(
     before: &str,
     after: &str,
 ) -> Cond<O::Backend> {
-    match pattern(&text, before, after) {
+    let like = O::Backend::DIALECT.searches_with_like();
+    match pattern(&text, before, after).filter(|_| like) {
         Some(pattern) => Expr::of(Node::Compare(" LIKE ", operand.to_tree(), pattern)),
         None => call2(function, operand, text),
     }

@@ -211,7 +211,7 @@ println!("{statement}");
 ```
 
 ```text
-UPDATE "changes" t1 SET "attempts" = $1 WHERE t1."seq" < $2
+UPDATE "changes" AS t1 SET "attempts" = $1 WHERE t1."seq" < $2
 -- Int(0), Int(100)
 ```
 

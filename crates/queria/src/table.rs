@@ -28,12 +28,11 @@ impl TableInfo {
         self.columns.iter().filter(|c| c.key).map(|c| c.name)
     }
 
-    /// The column whose value `insert!(...).id(db)` returns: the generated key, or else the
-    /// first generated column. `#[table]` chooses its type the same way.
+    /// The column whose value `insert!(...).id(db)` returns: the key if the database can make
+    /// it, or else the first generated column. `#[table]` chooses its type the same way.
     pub fn generated(&self) -> Option<&'static ColumnInfo> {
-        let mut generated = self.columns.iter().filter(|c| c.generated);
-        let first = generated.clone().next();
-        generated.find(|c| c.key).or(first)
+        let key = self.columns.iter().find(|c| c.key && (c.generated || c.default));
+        key.or_else(|| self.columns.iter().find(|c| c.generated))
     }
 }
 

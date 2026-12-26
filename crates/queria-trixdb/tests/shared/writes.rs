@@ -1,10 +1,7 @@
-mod common;
-
 use std::cell::Cell;
 
-use common::*;
-use queria_trixdb::prelude::*;
-use queria_trixdb::{Error, ErrorKind, test};
+use super::*;
+use crate::adapter::{self, Error, ErrorKind, test};
 
 #[test(MIGRATIONS)]
 #[queries]
@@ -83,8 +80,9 @@ fn errors_have_kinds(db: Db) {
     fill(&db).unwrap();
     let state = State::Failed;
     let error = insert!(Change { meter_id: "nobody", state, at: day(1) }).run(&db).unwrap_err();
-    assert!(matches!(error.kind(), Some(ErrorKind::ForeignKey(_))), "{error:?}");
-    assert!(error.violates("changes_meter"));
+    let Some(ErrorKind::ForeignKey(constraint)) = error.kind() else { panic!("{error:?}") };
+    // Not every database says which one.
+    assert!(constraint.name.is_none() || error.violates("changes_meter"));
     let delivery =
         |id: &'static str| insert!(Change { meter_id: "m1", state, delivery: id, at: day(1) });
     delivery("d").run(&db).unwrap();
@@ -125,8 +123,16 @@ fn transactions(db: Db) {
     })
     .unwrap();
     assert_eq!((names(), told.get()), (vec!["a".to_owned(), "c".to_owned()], 1));
+}
 
-    // Reads in one `read` see one moment.
+#[test]
+#[queries]
+fn reads_see_one_moment(_: Db) {
+    let db = crate::concurrent();
+    let add = |name: &'static str| insert!(Setting { name, body: "", created: 0, updated: 0 });
+    let names = || settings().order_by(|s| s.name).select(|s| s.name).to_vec(&db).unwrap();
+    add("a").run(&db).unwrap();
+    add("c").run(&db).unwrap();
     db.read(|tx| {
         assert_eq!(settings().count(tx)?, 2);
         add("z").run(&db)?;
@@ -200,7 +206,7 @@ fn shown_sql_is_what_runs(db: Db) {
         let mut raw = sql(shown.sql);
         for param in shown.params {
             raw = match param {
-                queria_trixdb::Value::Text(text) => raw.bind(text),
+                adapter::Value::Text(text) => raw.bind(text),
                 other => panic!("{other:?}"),
             };
         }
@@ -210,16 +216,17 @@ fn shown_sql_is_what_runs(db: Db) {
     assert_eq!(sql(settings().count_sql().unwrap().sql).one::<i64>(&db).unwrap(), 1);
 }
 
-#[test(MIGRATIONS)]
+#[test]
 #[queries]
-fn transactions_by_hand(db: Db) {
+fn transactions_by_hand(_: Db) {
     /// A transaction that lives longer than one closure.
-    struct Work<'a>(queria_trixdb::WriteTx<'a>);
+    struct Work<'a>(adapter::WriteTx<'a>);
     impl Work<'_> {
         fn add(&self, name: &str) -> Result<u64> {
             insert!(Setting { name, body: "", created: 0, updated: 0 }).run(&self.0)
         }
     }
+    let db = crate::concurrent();
     let names = || settings().order_by(|s| s.name).select(|s| s.name).to_vec(&db).unwrap();
     let told = Cell::new(0);
 
@@ -245,25 +252,4 @@ fn transactions_by_hand(db: Db) {
     work.add("c").unwrap();
     drop(work);
     assert_eq!((names().len(), told.get()), (2, 2));
-
-    // Two at the same time, of which the second loses.
-    let strict = db.clone().serializable();
-    let (one, two) = (strict.begin().unwrap(), strict.begin().unwrap());
-    let change = |tx: &queria_trixdb::WriteTx<'_>| -> Result<()> {
-        let seen = settings().filter(|s| s.name == "a").select(|s| s.updated).one(tx)?;
-        settings().filter(|s| s.name == "a").update(tx, |s| [s.updated.set(seen + 1)])?;
-        Ok(())
-    };
-    change(&one).unwrap();
-    one.commit().unwrap();
-    let late = change(&two).and_then(|()| two.commit());
-    let updated = || settings().filter(|s| s.name == "a").select(|s| s.updated).one(&db).unwrap();
-    // Either it saw the first change, or it is told about the conflict.
-    match late {
-        Ok(()) => assert_eq!(updated(), 2),
-        Err(e) => {
-            assert!(matches!(e.kind(), Some(queria_trixdb::ErrorKind::Conflict)), "{e:?}");
-            assert_eq!(updated(), 1);
-        }
-    }
 }

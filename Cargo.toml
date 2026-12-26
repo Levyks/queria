@@ -16,6 +16,7 @@ queria-macros = { version = "0.2.0", path = "crates/queria-macros" }
 queria-mysql = { version = "0.2.0", path = "crates/queria-mysql" }
 queria-mysql-dialect = { version = "0.2.0", path = "crates/queria-mysql-dialect" }
 queria-postgres = { version = "0.2.0", path = "crates/queria-postgres" }
+queria-sqlite = { version = "0.2.0", path = "crates/queria-sqlite" }
 queria-trixdb = { version = "0.2.0", path = "crates/queria-trixdb" }
 trixdb = { version = "0.2.1", default-features = false }
 trixdb-sql = { version = "0.2.1", default-features = false }
