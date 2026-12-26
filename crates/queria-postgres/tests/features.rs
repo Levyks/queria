@@ -347,6 +347,32 @@ async fn returning_and_upserts() {
 }
 
 /// Postgres can't lock the optional side of a join, which is what a link becomes.
+/// Rows of nothing but defaults, and which column `id` returns.
+#[tokio::test]
+#[queries]
+async fn defaults() {
+    #[table("seats")]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Seat {
+        #[key]
+        #[default]
+        tenant: String,
+        #[key]
+        #[generated]
+        number: i64,
+    }
+    let server = Server::new("defaults").await;
+    let db = &server.db;
+    let create = "CREATE TABLE seats (tenant text DEFAULT 'eu',
+                  number bigint GENERATED ALWAYS AS IDENTITY, PRIMARY KEY (tenant, number))";
+    sql(create).execute(db).await.unwrap();
+    assert_eq!(insert!(Seat {}).id(db).await.unwrap(), 1);
+    assert_eq!(insert!(Seat {} for _ in 0..3).run(db).await.unwrap(), 3);
+    let made = insert!(Seat {}).returning(|s| (s.tenant, s.number)).one(db).await.unwrap();
+    assert_eq!(made, ("eu".to_owned(), 5));
+    server.end().await;
+}
+
 #[tokio::test]
 #[queries]
 async fn locks_with_links() {

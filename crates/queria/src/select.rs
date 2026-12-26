@@ -96,7 +96,9 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
                     Function::Contains | Function::StartsWith | Function::EndsWith,
                     ..
                 )
-        );
+        ) || (matches!(*self.tree, Node::Template(..))
+            && T::KIND == Kind::Bool
+            && !T::NULLABLE);
         columns.push(if condition {
             Tree::new(Node::Function(Function::IsTrue, Kind::Bool, vec![self.tree]))
         } else {

@@ -314,6 +314,7 @@ fn functions(db: Db) {
 sql_fn! {
     /// Every 2 twice.
     fn doubled(text: String) -> String = "REPLACE({0}, '2', '22')";
+    fn one_of(text: String, a: String, b: String) -> bool = "{0} = {1} OR {0} = {2}";
 }
 
 #[test(MIGRATIONS)]
@@ -322,6 +323,11 @@ fn own_functions_and_raw_sql(db: Db) {
     filled(&db);
     let found = meters().filter(|m| doubled(m.id) == "m22").select(|m| m.id).one(&db).unwrap();
     assert_eq!(found, "m2");
+    // Its `OR` doesn't reach the condition beside it.
+    let none = meters().filter(|m| m.model == "none" && one_of(m.id, "m1", "m2"));
+    assert_eq!(none.count(&db).unwrap(), 0);
+    let none = meters().filter(|m| m.model == "none").filter(|m| one_of(m.id, "m1", "m2"));
+    assert_eq!(none.count(&db).unwrap(), 0);
 
     #[derive(FromRow, Debug, PartialEq)]
     struct Busy {

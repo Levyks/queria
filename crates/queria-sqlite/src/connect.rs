@@ -6,20 +6,22 @@
 //!
 //! A database in memory belongs to a single connection, which everybody shares.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use queria::{Error, Result};
 use rusqlite::Connection;
 
-use crate::convert::error;
+use crate::convert::{error, is_busy};
 
 /// Prepared statements that each connection keeps.
 const STATEMENTS: usize = 256;
 /// Connections for reading that stay open while nobody uses them.
 const READERS: usize = 16;
+/// How long to wait for other programs that use the file.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 type Setup = Box<dyn Fn(&Connection) -> rusqlite::Result<()> + Send + Sync>;
 
@@ -47,6 +49,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Database {
     pub fn open(path: Option<PathBuf>, setup: Setup) -> Result<Self> {
+        let named = |path: &PathBuf| path.to_str().is_some_and(|p| p.starts_with("file:"));
+        let path = match path {
+            // The program may change its current folder before it opens another connection.
+            Some(path) if !(named(&path) || is_private(&path)) => {
+                Some(std::path::absolute(&path).unwrap_or(path))
+            }
+            other => other.filter(|path| !is_private(path)),
+        };
         let database = Database {
             path,
             setup,
@@ -55,7 +65,14 @@ impl Database {
             readers: Mutex::default(),
         };
         // Now, so that a wrong path is reported by `open`.
-        let writer = database.new_writer()?;
+        let writer = match &database.path {
+            Some(path) => Connection::open(path).and_then(|connection| {
+                use_log(&connection)?;
+                database.prepare(connection)
+            }),
+            None => database.connect(),
+        };
+        let writer = writer.map_err(error)?;
         *lock(&database.writer) = Writer::Free(writer);
         Ok(database)
     }
@@ -64,23 +81,21 @@ impl Database {
         self.path.is_none()
     }
 
-    fn new_writer(&self) -> Result<Connection> {
-        self.connect().map_err(error)
-    }
-
     fn connect(&self) -> rusqlite::Result<Connection> {
-        let connection = match &self.path {
+        self.prepare(match &self.path {
             Some(path) => Connection::open(path)?,
             None => Connection::open_in_memory()?,
-        };
+        })
+    }
+
+    fn prepare(&self, connection: Connection) -> rusqlite::Result<Connection> {
         connection.set_prepared_statement_cache_capacity(STATEMENTS);
         // For other programs that write to the same file.
-        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.busy_timeout(PATIENCE)?;
         if self.path.is_some() {
-            // With a write-ahead log, reading and writing don't wait for each other, and it
-            // is enough to wait for the disk now and then. A crash of the computer can undo
-            // the latest transactions, but never damages the file.
-            connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL")?;
+            // With a write-ahead log it is enough to wait for the disk now and then. A crash
+            // of the computer can undo the latest transactions, but never damages the file.
+            connection.execute_batch("PRAGMA synchronous = NORMAL")?;
         }
         connection.execute_batch("PRAGMA foreign_keys = ON")?;
         (self.setup)(&connection)?;
@@ -96,7 +111,11 @@ impl Database {
                 Writer::Free(connection) => return Ok(connection),
                 Writer::Absent => {
                     drop(writer);
-                    return self.new_writer().inspect_err(|_| self.give_back_writer(None));
+                    // Whatever happens, `setup` panicking included, the next one gets a turn.
+                    let mut turn = Turn(Some(self));
+                    let connection = self.connect().map_err(error)?;
+                    turn.0 = None;
+                    return Ok(connection);
                 }
                 Writer::Taken(owner) => {
                     *writer = Writer::Taken(owner);
@@ -119,7 +138,7 @@ impl Database {
         if let Some(connection) = lock(&self.readers).pop() {
             return Ok(connection);
         }
-        let connection = self.new_writer()?;
+        let connection = self.connect().map_err(error)?;
         connection.execute_batch("PRAGMA query_only = ON").map_err(error)?;
         Ok(connection)
     }
@@ -128,6 +147,43 @@ impl Database {
         let mut readers = lock(&self.readers);
         if readers.len() < READERS {
             readers.push(connection);
+        }
+    }
+}
+
+/// Gives the turn to write to the next one when dropped, unless it is empty.
+struct Turn<'a>(Option<&'a Database>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Some(database) = self.0 {
+            database.give_back_writer(None);
+        }
+    }
+}
+
+/// Whether every connection to this path would get a database of its own.
+fn is_private(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+        || path.to_str().is_some_and(|path| {
+            path == ":memory:"
+                || path.starts_with("file:")
+                    && (path.contains(":memory:") || path.contains("mode=memory"))
+        })
+}
+
+/// Makes the file use a write-ahead log, so that reading and writing don't wait for each other.
+/// The file remembers it.
+fn use_log(connection: &Connection) -> rusqlite::Result<()> {
+    let start = Instant::now();
+    loop {
+        match connection.execute_batch("PRAGMA journal_mode = WAL") {
+            // Another program is doing the same, or uses the file without one. SQLite doesn't
+            // wait for that by itself.
+            Err(e) if is_busy(&e) && start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
         }
     }
 }

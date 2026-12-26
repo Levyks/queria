@@ -17,6 +17,10 @@ impl Dialect for MySql {
         sql.push('?');
     }
 
+    fn default_row(&self) -> &'static str {
+        " () VALUES ()"
+    }
+
     fn null_order(&self) -> NullOrder {
         NullOrder::Emulated
     }

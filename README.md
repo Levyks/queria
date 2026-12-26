@@ -288,7 +288,8 @@ feature `functions`, you can add SQL functions written in Rust there, and name t
 - **Text** has `contains_ignore_case`, `starts_with_ignore_case`, `eq_ignore_case` and `glob`. `contains` tells upper
   from lower case. SQLite only knows the case of the letters A to Z.
 - **Searching** in a virtual table made with FTS5: `notes().filter(|n| n.body.full_text("rust AND quer*"))`.
-- **JSON** columns have `get`, `get_text` and `has_key`.
+- **JSON** columns have `get`, `get_text` and `has_key`. In a column declared as `JSON`, SQLite keeps a document that is only a
+  number as its own kind of number: `1.0` becomes `1`, and more than 19 digits are rounded.
 
 SQLite only has numbers, text and bytes, so Queria keeps the other types in one form, which sorts and
 compares correctly. Rows that another program wrote in a different form are read, but don't compare correctly:
@@ -304,7 +305,7 @@ compares correctly. Rows that another program wrote in a different form are read
 `JSON` mean what they say. For a column without one, such as a computed one of a view, give it a type under
 `[types]`. Each migration runs in a transaction and foreign keys are checked at its end, so it can replace a
 table, which is how SQLite changes a column. `VACUUM` needs a file of its own that starts with
-the line `-- no-transaction`.
+the line `-- no-transaction`. While it runs, a lock file next to the database makes other programs wait.
 
 ## Postgres
 
@@ -379,11 +380,11 @@ On SQLite, compared with prepared statements through `rusqlite` written by hand
 
 | | By hand | Queria |
 |---|---|---|
-| One row by key, in a file | 2.1 µs | 3.0 µs |
-| The same, inside a transaction | 0.4 µs | 1.2 µs |
-| 10 000 rows | 1.4 ms | 1.9 ms |
-| Insert one, in a file | 8.4 µs | 9.1 µs |
-| Insert 10 000 | 4.6 ms | 4.4 ms |
+| One row by key, in a file | 2.2 µs | 3.1 µs |
+| The same, inside a transaction | 0.4 µs | 1.3 µs |
+| 10 000 rows | 1.3 ms | 2.0 ms |
+| Insert one, in a file | 8.6 µs | 9.4 µs |
+| Insert 10 000 | 4.5 ms | 4.4 ms |
 
 On Postgres and MySQL the network decides, so what counts is how often a call waits for the server. On
 Postgres a read or a write by itself waits once, and a transaction once for each call and once for the
@@ -401,6 +402,8 @@ On MySQL, a read by key took 0.50 ms through Queria, and 0.48 ms with
 - `filter` and `order_by` can't follow `take` or `skip`.
 - MySQL runs the assignments of an `update` from left to right, and can't change a table that a
   subquery of the same statement reads.
+- A list in `is_in` can have 32,766 values on SQLite and 65,535 on MySQL, less the other values of the query. SQLite also
+  refuses more than 1,000 conditions in one `Cond::any`.
 - A table in another module needs its path: `#[belongs_to(crate::stock::Meter)]`.
 - MariaDB isn't supported.
 - Inside `db.write` on Postgres, the two statements of `with_many` can see different moments. In `db.read`,

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use queria::blocking::{Begin, Connection as _, Pool as _};
 use queria::migrate::{Applied, needed, sorted};
@@ -9,7 +11,8 @@ use queria::{Error, Kind, Migration, Result, TableInfo};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::Db;
-use crate::convert::error;
+use crate::convert::{error, is_busy};
+use crate::db::run_script;
 
 /// Puts SQL files into the program. Paths are relative to the file this is in.
 ///
@@ -23,7 +26,8 @@ macro_rules! migrations {
 
 impl Db {
     /// Applies the migrations this database doesn't have yet, and returns how many. Several
-    /// programs may do this at once: one does the work while the others wait.
+    /// programs may do this at once: one does the work while the others wait, however long it
+    /// takes.
     ///
     /// Each file runs in a transaction, so one that fails leaves nothing behind. Foreign keys
     /// are checked at its end, so it can replace a table that others refer to. For a
@@ -33,18 +37,28 @@ impl Db {
     /// Changing a file that was applied is an error.
     pub fn migrate(&self, migrations: &[Migration<'_>]) -> Result<usize> {
         let migrations = sorted(migrations)?;
-        self.with_connection(|connection| {
-            let checked: bool =
-                connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
-            // This does nothing inside a transaction.
-            connection.execute_batch("PRAGMA foreign_keys = OFF")?;
-            let result = migrate(connection, &migrations, checked);
-            if !connection.is_autocommit() {
-                connection.execute_batch("ROLLBACK")?;
-            }
-            connection.pragma_update(None, "foreign_keys", checked)?;
-            Ok(result)
-        })?
+        let mut connection = self.connection(Begin::Write)?;
+        let history = applied(connection.inner()).map_err(error)?;
+        if up_to_date(&migrations, &history)? {
+            // The usual case, in which nobody has to be waited for.
+            return Ok(0);
+        }
+        // This changes settings, and so may the files.
+        connection.altered = true;
+        let connection = connection.inner();
+        let checked: bool =
+            connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).map_err(error)?;
+        // This does nothing inside a transaction.
+        connection.execute_batch("PRAGMA foreign_keys = OFF").map_err(error)?;
+        // Other programs look at the history while a file runs that has no transaction.
+        connection.busy_timeout(Duration::from_secs(60)).map_err(error)?;
+        let result = migrate(connection, &migrations, &history, checked);
+        if !connection.is_autocommit() {
+            connection.execute_batch("ROLLBACK").map_err(error)?;
+        }
+        // A database in memory goes on with this connection.
+        connection.pragma_update(None, "foreign_keys", checked).map_err(error)?;
+        result
     }
 
     /// The tables and views this database has.
@@ -61,47 +75,60 @@ impl Db {
     }
 }
 
+const CREATE: &str = "CREATE TABLE IF NOT EXISTS queria_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    finished BOOLEAN NOT NULL
+)";
+
 fn migrate(
     connection: &Connection,
     migrations: &[(i64, &Migration<'_>)],
+    history: &[Applied],
     check_keys: bool,
 ) -> Result<usize> {
+    begin(connection)?;
+    connection.execute_batch(CREATE).map_err(error)?;
+    connection.execute_batch("COMMIT").map_err(error)?;
     let mut count = 0;
     for (version, migration) in migrations {
-        // Now it is this program's turn, and what the others did can be seen.
-        connection.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
-        let applied = applied(connection).map_err(error)?;
-        if !needed(*version, migration, &applied)? {
-            connection.execute_batch("COMMIT").map_err(error)?;
-            continue;
-        }
-        let create = "CREATE TABLE IF NOT EXISTS queria_migrations (
-            version INTEGER PRIMARY KEY,
-            name TEXT NOT NULL,
-            checksum TEXT NOT NULL,
-            finished BOOLEAN NOT NULL
-        )";
-        connection.execute_batch(create).map_err(error)?;
         let file = migration.file();
         // Some editors start a file with this mark, which isn't SQL.
         let text = migration.sql.trim_start_matches('\u{feff}');
         let alone = text.lines().next().is_some_and(|line| {
             line.trim().strip_prefix("--").is_some_and(|text| text.trim() == "no-transaction")
         });
-        let started = "INSERT INTO queria_migrations VALUES (?, ?, ?, ?)";
-        let row = params![version, file, migration.checksum(), !alone];
-        connection.execute(started, row).map_err(error)?;
+        let had = history.iter().any(|a| a.version == *version && a.finished);
+        let running = match alone && !had {
+            true => Running::start(connection, *version)?,
+            false => None,
+        };
+        if !start(connection, *version, migration, running.is_some())? {
+            continue;
+        }
         if alone {
             connection.execute_batch("COMMIT").map_err(error)?;
         }
-        connection.execute_batch(text).map_err(|e| Error::Migration(explain(file, text, e)))?;
+        run_script(connection, text).map_err(|e| Error::Migration(explain(file, text, e)))?;
+        match (alone, connection.is_autocommit()) {
+            (true, false) => {
+                let message = "leaves a transaction open, which was undone";
+                return Err(Error::Migration(format!("`{file}` {message}")));
+            }
+            // It has a `COMMIT` of its own.
+            (false, true) => begin(connection)?,
+            _ => {}
+        }
         if check_keys {
             check_foreign_keys(connection, file)?;
         }
-        if alone {
-            let done = "UPDATE queria_migrations SET finished = TRUE WHERE version = ?";
-            connection.execute(done, [version]).map_err(error)?;
-        } else {
+        let done = "UPDATE queria_migrations SET finished = TRUE WHERE version = ?";
+        if connection.execute(done, [version]).map_err(error)? == 0 {
+            let message = "has a `ROLLBACK`, which undid the transaction it runs in";
+            return Err(Error::Migration(format!("`{file}` {message}")));
+        }
+        if !alone {
             connection
                 .execute_batch("COMMIT")
                 .map_err(|e| Error::Migration(format!("`{file}`, at its end: {}", error(e))))?;
@@ -109,6 +136,105 @@ fn migrate(
         count += 1;
     }
     Ok(count)
+}
+
+/// Whether every migration was applied. An error if one can't be any more.
+fn up_to_date(migrations: &[(i64, &Migration<'_>)], history: &[Applied]) -> Result<bool> {
+    if history.iter().any(|a| !a.finished) {
+        // Another program may be at it.
+        return Ok(false);
+    }
+    let mut all = true;
+    for (version, migration) in migrations {
+        all &= !needed(*version, migration, history)?;
+    }
+    Ok(all)
+}
+
+/// Begins a transaction once no other program is writing.
+fn begin(connection: &Connection) -> Result<()> {
+    loop {
+        match connection.execute_batch("BEGIN IMMEDIATE") {
+            // It waited for as long as the settings say already. A migration can take longer.
+            Err(e) if is_busy(&e) => std::thread::sleep(Duration::from_millis(5)),
+            result => return result.map_err(error),
+        }
+    }
+}
+
+/// If the file has to run, leaves a transaction open in which it is noted as unfinished.
+/// `alone` says that this program holds the lock for files without a transaction.
+fn start(
+    connection: &Connection,
+    version: i64,
+    migration: &Migration<'_>,
+    alone: bool,
+) -> Result<bool> {
+    let mut waited = alone.then_some(version);
+    let applied = loop {
+        begin(connection)?;
+        let applied = applied(connection).map_err(error)?;
+        // Another program may be at a file without a transaction.
+        match applied.iter().find(|a| !a.finished).map(|a| a.version) {
+            Some(unfinished) if waited != Some(unfinished) => {
+                connection.execute_batch("ROLLBACK").map_err(error)?;
+                Running::wait(connection, unfinished)?;
+                waited = Some(unfinished);
+            }
+            _ => break applied,
+        }
+    };
+    if !needed(version, migration, &applied)? {
+        connection.execute_batch("COMMIT").map_err(error)?;
+        return Ok(false);
+    }
+    let started = "INSERT INTO queria_migrations VALUES (?, ?, ?, FALSE)";
+    let row = params![version, migration.file(), migration.checksum()];
+    connection.execute(started, row).map_err(error)?;
+    Ok(true)
+}
+
+/// Tells other programs that a file without a transaction is running, by a lock on a file next
+/// to the database. The system takes the lock away if this program dies, so the others can tell
+/// one that is still running from one that stopped halfway.
+struct Running {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Running {
+    /// `None` for a database in memory.
+    fn path(connection: &Connection, version: i64) -> Option<PathBuf> {
+        let database = connection.path().filter(|path| !path.is_empty())?;
+        Some(PathBuf::from(format!("{database}-migration-{version}")))
+    }
+
+    fn start(connection: &Connection, version: i64) -> Result<Option<Self>> {
+        let Some(path) = Self::path(connection, version) else { return Ok(None) };
+        let lock = File::create(&path).and_then(|file| file.lock().map(|()| file));
+        let lock = lock.map_err(|e| Self::failed(&path, &e))?;
+        Ok(Some(Running { path, _lock: lock }))
+    }
+
+    /// Returns when no program runs this version any more.
+    fn wait(connection: &Connection, version: i64) -> Result<()> {
+        let Some(path) = Self::path(connection, version) else { return Ok(()) };
+        match File::open(&path).and_then(|file| file.lock()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Self::failed(&path, &e)),
+            _ => Ok(()),
+        }
+    }
+
+    fn failed(path: &Path, e: &std::io::Error) -> Error {
+        Error::Migration(format!("can't lock {}: {e}", path.display()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Whoever waits for it has it open, and looks at the history next.
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn applied(connection: &Connection) -> rusqlite::Result<Vec<Applied>> {
@@ -135,7 +261,7 @@ fn check_foreign_keys(connection: &Connection, file: &str) -> Result<()> {
     let Some(row) = rows.next().map_err(error)? else { return Ok(()) };
     let name = |i| row.get::<_, String>(i).map_err(error);
     Err(Error::Migration(format!(
-        "`{file}` leaves a row in `{}` that refers to a missing row of `{}`",
+        "after `{file}`, `{}` has a row that refers to a missing row of `{}`",
         name(0)?,
         name(2)?
     )))
@@ -164,76 +290,41 @@ pub fn schema_of(path: &Path) -> Result<Schema> {
 fn read(connection: &Connection) -> rusqlite::Result<Schema> {
     let mut schema = Schema::default();
     // What belongs to SQLite, or to a virtual table, isn't for apps.
-    let ours = "m.schema = 'main' AND m.type IN ('table', 'view', 'virtual')
-                AND substr(m.name, 1, 7) <> 'sqlite_'";
-    let sql = format!(
-        "SELECT m.name, m.type = 'view', c.name, c.type, c.\"notnull\", c.dflt_value IS NOT NULL,
-                c.pk, c.hidden, m.wr, m.type = 'virtual'
-         FROM pragma_table_list m JOIN pragma_table_xinfo(m.name) c
-         WHERE {ours} ORDER BY m.name, c.cid"
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query([])?;
-    let mut keys: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-    let mut without_rowid = Vec::new();
-    while let Some(row) = rows.next()? {
-        let (name, view): (String, bool) = (row.get(0)?, row.get(1)?);
-        let (column, declared): (String, String) = (row.get(2)?, row.get(3)?);
-        let (key, hidden): (i64, i64) = (row.get(6)?, row.get(7)?);
-        let lower = name.to_lowercase();
-        let table = schema.tables.entry(lower.clone()).or_insert_with(|| Table {
-            name: name.clone(),
-            view,
-            ..Table::default()
-        });
-        if row.get(8)? && !without_rowid.contains(&lower) {
-            without_rowid.push(lower.clone());
+    let mut tables = connection.prepare(
+        "SELECT name, type FROM pragma_table_list
+         WHERE schema = 'main' AND type IN ('table', 'view', 'virtual')
+             AND substr(name, 1, 7) <> 'sqlite_'",
+    )?;
+    let tables = tables.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for table in tables.collect::<rusqlite::Result<Vec<(String, String)>>>()? {
+        let (name, kind) = table;
+        let view = kind == "view";
+        let columns = match columns(connection, &name, &kind) {
+            Ok(columns) => columns,
+            // It uses a table that was dropped, so nobody can read it.
+            Err(_) if view => continue,
+            Err(e) => return Err(e),
+        };
+        let mut table = Table { name: name.clone(), view, ..Table::default() };
+        let mut key = Vec::new();
+        for (column, place) in columns {
+            if place > 0 {
+                key.push((place, column.name.clone()));
+            }
+            table.columns.push(column);
         }
-        // The columns that a virtual table has for commands.
-        if hidden == 1 {
-            continue;
-        }
-        if key > 0 {
-            keys.entry(lower).or_default().push((key, column.clone()));
-        }
-        // Searching in text is what most virtual tables are for, and they declare no types.
-        let kinds =
-            if declared.is_empty() && row.get(9)? { &[Kind::Text] } else { kinds(&declared) };
-        table.columns.push(Column {
-            name: column,
-            untyped: declared.is_empty() || kinds.is_empty(),
-            kinds: kinds.to_vec(),
-            column_type: if declared.is_empty() { "untyped".to_owned() } else { declared },
-            // SQLite allows NULL in most primary keys, which nobody wants.
-            nullable: (!view).then_some(!row.get::<_, bool>(4)? && key == 0),
-            default: row.get(5)?,
-            // `GENERATED ALWAYS AS`.
-            generated: matches!(hidden, 2 | 3),
-            ..Column::default()
-        });
-    }
-    for (name, mut key) in keys {
-        let Some(table) = schema.tables.get_mut(&name) else { continue };
         key.sort_unstable();
         table.key = key.into_iter().map(|(_, column)| column).collect();
-        // SQLite makes the value of such a key when none is given.
-        if let [only] = &table.key[..]
-            && !without_rowid.contains(&name)
-            && let Some(column) = table.columns.iter_mut().find(|c| c.name == *only)
-            && column.column_type.eq_ignore_ascii_case("INTEGER")
-        {
-            column.default = true;
-        }
+        schema.tables.insert(name.to_lowercase(), table);
     }
 
-    let sql = format!(
+    let mut links = connection.prepare(
         "SELECT m.name, f.\"from\", f.\"table\", f.\"to\"
-         FROM pragma_table_list m JOIN pragma_foreign_key_list(m.name) f
-         WHERE {ours}
-         GROUP BY m.name, f.id HAVING COUNT(*) = 1 ORDER BY m.name, f.id DESC"
-    );
-    let mut statement = connection.prepare(&sql)?;
-    let mut rows = statement.query([])?;
+         FROM pragma_table_list m JOIN pragma_foreign_key_list(m.name, 'main') f
+         WHERE m.schema = 'main' AND m.type = 'table'
+         GROUP BY m.name, f.id HAVING COUNT(*) = 1 ORDER BY m.name, f.id DESC",
+    )?;
+    let mut rows = links.query([])?;
     while let Some(row) = rows.next()? {
         let (name, column): (String, String) = (row.get(0)?, row.get(1)?);
         let (table, to): (String, Option<String>) = (row.get(2)?, row.get(3)?);
@@ -247,6 +338,46 @@ fn read(connection: &Connection) -> rusqlite::Result<Schema> {
     Ok(schema)
 }
 
+/// The columns of a table, each with its place in the primary key, or 0.
+fn columns(
+    connection: &Connection,
+    table: &str,
+    table_kind: &str,
+) -> rusqlite::Result<Vec<(Column, i64)>> {
+    // SQLite makes the value of a key that is the number of the row. Any other key has an index.
+    let indexed = "SELECT COUNT(*) > 0 FROM pragma_index_list(?, 'main') WHERE origin = 'pk'";
+    let indexed: bool = connection.prepare_cached(indexed)?.query_row([table], |row| row.get(0))?;
+    // The hidden ones that are left out are the ones a virtual table has for commands.
+    let mut statement = connection.prepare_cached(
+        "SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk, hidden
+         FROM pragma_table_xinfo(?, 'main') WHERE hidden <> 1 ORDER BY cid",
+    )?;
+    let columns = statement.query_map([table], |row| {
+        let (declared, key): (String, i64) = (row.get(1)?, row.get(4)?);
+        // Searching in text is what most virtual tables are for, and they declare no types.
+        let kinds = if declared.is_empty() && table_kind == "virtual" {
+            &[Kind::Text]
+        } else {
+            kinds(&declared)
+        };
+        let counted = key > 0 && !indexed;
+        let column = Column {
+            name: row.get(0)?,
+            untyped: declared.is_empty() || kinds.is_empty(),
+            kinds: kinds.to_vec(),
+            // SQLite allows NULL in most primary keys, which nobody wants.
+            nullable: (table_kind != "view").then_some(!row.get::<_, bool>(2)? && key == 0),
+            default: counted || row.get(3)?,
+            // `GENERATED ALWAYS AS`.
+            generated: matches!(row.get(5)?, 2 | 3),
+            column_type: if declared.is_empty() { "untyped".to_owned() } else { declared },
+            ..Column::default()
+        };
+        Ok((column, key))
+    })?;
+    columns.collect()
+}
+
 /// The kinds of Rust type that can hold a column, by the type it was declared with, which
 /// SQLite accepts whatever it is. The first is the usual one. Empty when it says nothing.
 fn kinds(declared: &str) -> &'static [Kind] {
@@ -254,6 +385,7 @@ fn kinds(declared: &str) -> &'static [Kind] {
     let has = |words: &[&str]| words.iter().any(|word| declared.contains(word));
     match () {
         _ if has(&["BOOL", "TINYINT(1)"]) => &[Kind::Bool, Kind::Int],
+        _ if has(&["TIMESTAMPTZ", "WITH TIME ZONE"]) => &[Kind::Timestamp, Kind::DateTime],
         _ if has(&["DATETIME", "TIMESTAMP"]) => &[Kind::DateTime, Kind::Timestamp],
         _ if declared.starts_with("DATE") => &[Kind::Date],
         _ if declared.starts_with("TIME") => &[Kind::Time],
@@ -279,7 +411,10 @@ fn kinds(declared: &str) -> &'static [Kind] {
 
 /// A database in memory for one test. Migrations run once per list; each test gets a copy.
 pub fn test_database(migrations: &'static [Migration<'static>]) -> Db {
-    static TEMPLATES: OnceLock<Mutex<HashMap<usize, Vec<u8>>>> = OnceLock::new();
+    type Templates = HashMap<(usize, usize), Vec<u8>>;
+    static TEMPLATES: OnceLock<Mutex<Templates>> = OnceLock::new();
+    // Part of a list can start where the whole one does.
+    let key = (migrations.as_ptr() as usize, migrations.len());
     let prepare = || -> Result<Db> {
         let db = Db::in_memory()?;
         if migrations.is_empty() {
@@ -288,7 +423,7 @@ pub fn test_database(migrations: &'static [Migration<'static>]) -> Db {
         let mut templates =
             TEMPLATES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
         let mut connection = db.connection(Begin::Write)?;
-        match templates.get(&(migrations.as_ptr() as usize)) {
+        match templates.get(&key) {
             Some(template) => {
                 let inner = connection.inner_mut();
                 inner
@@ -300,7 +435,7 @@ pub fn test_database(migrations: &'static [Migration<'static>]) -> Db {
                 db.migrate(migrations)?;
                 connection = db.connection(Begin::Write)?;
                 let template = connection.inner_mut().serialize("main").map_err(error)?.to_vec();
-                templates.insert(migrations.as_ptr() as usize, template);
+                templates.insert(key, template);
             }
         }
         drop(connection);

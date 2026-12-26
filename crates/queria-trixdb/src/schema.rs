@@ -43,14 +43,16 @@ impl Db {
 
 /// A database for one test. Migrations run once per list; each test gets a copy.
 pub fn test_database(migrations: &'static [Migration<'static>]) -> Db {
-    static TEMPLATES: OnceLock<Mutex<HashMap<usize, trixdb::MemoryTemplate>>> = OnceLock::new();
+    type Templates = HashMap<(usize, usize), trixdb::MemoryTemplate>;
+    static TEMPLATES: OnceLock<Mutex<Templates>> = OnceLock::new();
     let prepare = || -> Result<Db> {
         if migrations.is_empty() {
             return Db::in_memory();
         }
         let mut templates =
             TEMPLATES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
-        let key = migrations.as_ptr() as usize;
+        // Part of a list can start where the whole one does.
+        let key = (migrations.as_ptr() as usize, migrations.len());
         if let std::collections::hash_map::Entry::Vacant(e) = templates.entry(key) {
             let db = Db::in_memory()?;
             db.migrate(migrations)?;

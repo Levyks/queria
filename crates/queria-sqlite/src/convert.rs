@@ -26,6 +26,8 @@ impl ToSql for Param<'_> {
                     small.map_err(|_| bad(format!("SQLite has no numbers as large as {v}")));
                 return to.assign_int(small?);
             }
+            // SQLite would keep NULL.
+            Value::Float(v) if v.is_nan() => return Err(bad("SQLite has no NaN".to_owned())),
             Value::Float(v) => return to.assign_real(*v),
             Value::Decimal(v) => return to.assign_real(decimal(v).map_err(bad)?),
             Value::Text(v) => return v.to_sql(to),
@@ -42,8 +44,11 @@ impl ToSql for Param<'_> {
 
 /// SQLite keeps 15 digits of a decimal number. More would be lost without anyone noticing.
 fn decimal(text: &str) -> Result<f64, String> {
-    let digits = text.bytes().filter(u8::is_ascii_digit).skip_while(|digit| *digit == b'0');
-    if digits.count() > 15 {
+    let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_digit).collect();
+    // Zeros at either end only say how large it is.
+    let first = digits.iter().position(|digit| *digit != b'0').unwrap_or(0);
+    let last = digits.iter().rposition(|digit| *digit != b'0').unwrap_or(0);
+    if last - first >= 15 {
         return Err(format!("SQLite can't keep all digits of {text}; use a column of text"));
     }
     text.parse().map_err(|_| format!("`{text}` is not a decimal number"))
@@ -130,10 +135,18 @@ pub fn convert(value: Value, kind: Kind) -> Value {
             .map(|(micros, offset)| Value::Timestamp(micros - offset.unwrap_or_default())),
         (Value::Text(text), Kind::Time) => read_time(text).map(Value::Time),
         (Value::Text(text), Kind::Decimal) => Some(Value::Decimal(text.clone())),
-        (Value::Float(v), Kind::Decimal) => Some(Value::Decimal(v.to_string())),
+        (Value::Float(v), Kind::Decimal) => Some(Value::Decimal(fifteen_digits(*v).to_string())),
+        // A column declared as JSON makes a number of a document that is only a number.
+        (Value::Int(v), Kind::Json) => Some(Value::Text(v.to_string())),
+        (Value::Float(v), Kind::Json) => Some(Value::Text(format!("{v:?}"))),
         _ => None,
     };
     found.unwrap_or(value)
+}
+
+/// Without what computing added at the end, as in 0.1 + 0.2 = 0.30000000000000004.
+fn fifteen_digits(number: f64) -> f64 {
+    format!("{number:.14e}").parse().unwrap_or(number)
 }
 
 /// `2026-03-05`, or with a time after a space or a `T`, and then perhaps `Z` or an offset such
@@ -162,14 +175,23 @@ fn read_moment(text: &str) -> Option<(i64, Option<i64>)> {
             let offset = match &time[at..] {
                 "Z" | "z" => 0,
                 signed => {
-                    let micros = read_time(&signed[1..])?;
+                    let micros = read_offset(&signed[1..])?;
                     if signed.starts_with('-') { -micros } else { micros }
                 }
             };
-            (&time[..at], Some(offset))
+            (time[..at].trim_end(), Some(offset))
         }
     };
     Some((days * DAY + read_time(time)?, offset))
+}
+
+/// `03:00`, `0300` or `03`, in microseconds.
+fn read_offset(text: &str) -> Option<i64> {
+    match (text.len(), number(text)) {
+        (2, Some(hours)) => read_time(&format!("{hours}:00")),
+        (4, Some(both)) => read_time(&format!("{}:{}", both / 100, both % 100)),
+        _ => read_time(text),
+    }
 }
 
 /// `10:30`, `10:30:15` or `10:30:15.25`, in microseconds.
@@ -201,6 +223,12 @@ fn read_time(text: &str) -> Option<i64> {
 fn number(text: &str) -> Option<i64> {
     let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     digits.then(|| text.parse().ok())?
+}
+
+/// Whether another program had the file.
+pub fn is_busy(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(error.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
 }
 
 pub fn error(error: rusqlite::Error) -> Error {
@@ -241,6 +269,10 @@ fn server_kind(code: i32, message: &str) -> ErrorKind {
         ffi::SQLITE_CONSTRAINT_NOTNULL => ErrorKind::NotNull(of_columns()),
         // SQLite doesn't say which.
         ffi::SQLITE_CONSTRAINT_FOREIGNKEY => ErrorKind::ForeignKey(Constraint::default()),
+        // `ON DELETE RESTRICT`.
+        ffi::SQLITE_CONSTRAINT_TRIGGER if message == "FOREIGN KEY constraint failed" => {
+            ErrorKind::ForeignKey(Constraint::default())
+        }
         ffi::SQLITE_CONSTRAINT_CHECK => ErrorKind::Check(named(what.map(str::to_owned), None)),
         // Another program is writing, and didn't finish in time.
         _ if matches!(code & 0xff, ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED) => ErrorKind::Conflict,
@@ -276,6 +308,10 @@ mod tests {
         assert_eq!(read_moment("2026-03-05 10:30"), Some((half, None)));
         assert_eq!(read_moment("2026-03-05T10:30:00Z"), Some((half, Some(0))));
         let offset = -3 * 3600 * SECOND;
+        for text in ["-03", "-0300", " -03:00"] {
+            let text = format!("2026-03-05 10:30:00{text}");
+            assert_eq!(read_moment(&text), Some((half, Some(offset))), "{text}");
+        }
         assert_eq!(read_moment("2026-03-05T10:30:00.000-03:00"), Some((half, Some(offset))));
         assert_eq!(read_moment("2026-03-05 10:30:00.1234567"), Some((half + 123_456, None)));
         for wrong in [
@@ -304,6 +340,11 @@ mod tests {
         assert_eq!(decimal("-0.00125"), Ok(-0.00125));
         assert_eq!(decimal("123456789012.345"), Ok(123_456_789_012.345));
         assert!(decimal("1234567890123.4567").is_err());
+        assert_eq!(decimal("1.0000000000000000"), Ok(1.0));
+        assert_eq!(decimal("-10000000000000000"), Ok(-1e16));
+        assert_eq!(decimal("0.00"), Ok(0.0));
+        let sum = convert(Value::Float(0.1 + 0.2), Kind::Decimal);
+        assert_eq!(sum, Value::Decimal("0.3".into()));
         assert_eq!(convert(Value::Float(12.5), Kind::Decimal), Value::Decimal("12.5".into()));
     }
 

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use queria::blocking::{self, Begin, Savepoint};
 use queria::{Atomic, Cells, Done, Error, Reader, Result, Statement, Task, Value, Writer};
+use rusqlite::fallible_iterator::FallibleIterator;
 
 use crate::Sqlite;
 use crate::connect::Database;
@@ -48,7 +49,7 @@ impl Db {
         Ok(Db { database: Arc::new(Database::open(path, Box::new(setup))?) })
     }
 
-    /// A new database that disappears with its last handle.
+    /// A new database that disappears with its last handle. The path `:memory:` does the same.
     pub fn in_memory() -> Result<Self> {
         Db::in_memory_with(|_| Ok(()))
     }
@@ -145,7 +146,7 @@ pub struct Connection {
     database: Arc<Database>,
     writes: bool,
     /// Handwritten SQL may have changed its settings, so nobody else gets it.
-    altered: bool,
+    pub(crate) altered: bool,
 }
 
 impl Drop for Connection {
@@ -231,8 +232,10 @@ fn only_reads(statement: &Statement) -> bool {
         return true;
     }
     let writes = || {
-        let sql = statement.sql.to_ascii_lowercase();
-        ["insert", "update", "delete", "replace"].iter().any(|word| sql.contains(word))
+        let mut words = statement.sql.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        words.any(|word| {
+            ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|w| w.eq_ignore_ascii_case(word))
+        })
     };
     statement.starts_with("WITH") && !writes()
 }
@@ -246,7 +249,7 @@ fn execute(
     if params.is_empty() && !statement.is_about_rows() && !task.wants_names() {
         // This may be several statements.
         let before = connection.total_changes();
-        connection.execute_batch(sql).map_err(|e| task.failed(error(e)))?;
+        run_script(connection, sql).map_err(|e| task.failed(error(e)))?;
         let affected = connection.total_changes() - before;
         return Ok(Done { affected, ..Done::default() });
     }
@@ -258,11 +261,27 @@ fn execute(
         let message = format!("the SQL has {count} parameters, and {given} values were bound");
         return Err(Error::Unsupported(message));
     }
+    let before = connection.total_changes();
     let mut done = Done::default();
     for params in std::iter::once(params).chain(repeat) {
         done.affected += once(connection, &mut prepared, params, task)?;
     }
+    if connection.total_changes() == before {
+        // SQLite only counts for some statements, and still tells the number of the one
+        // before after others.
+        done.affected = 0;
+    }
     Ok(done)
+}
+
+/// Runs any number of statements, each to its end.
+pub(crate) fn run_script(connection: &rusqlite::Connection, sql: &str) -> rusqlite::Result<()> {
+    let mut statements = rusqlite::Batch::new(connection, sql);
+    while let Some(mut statement) = statements.next()? {
+        let mut rows = statement.raw_query();
+        while rows.next()?.is_some() {}
+    }
+    Ok(())
 }
 
 /// Runs a prepared statement with one list of parameters. Returns how many rows it changed.

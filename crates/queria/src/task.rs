@@ -23,7 +23,8 @@ impl Statement {
     /// Whether it reads or changes rows. Others, such as `CREATE` and `SET`, can't always
     /// be prepared, and may change how later statements behave.
     pub fn is_about_rows(&self) -> bool {
-        let words = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "MERGE", "VALUES", "TABLE"];
+        let words =
+            ["SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "MERGE", "VALUES", "TABLE"];
         words.iter().any(|word| self.starts_with(word))
     }
 

@@ -167,7 +167,8 @@ pub struct WriteTx<'env, C> {
     after_commit: RefCell<Vec<Box<dyn FnOnce() + 'env>>>,
     /// Some statement failed because of another transaction.
     conflict: Cell<bool>,
-    /// The database ended it after an error, so later statements would run outside it.
+    /// The database ended it after an error, or a `COMMIT` in handwritten SQL did, so later
+    /// statements would run outside it.
     ended: Cell<bool>,
     savepoints: Cell<u32>,
 }
@@ -203,7 +204,8 @@ impl<'env, C: Connection> WriteTx<'env, C> {
             return Err(Error::lost_conflict());
         }
         if self.ended.get() {
-            let message = "the database undid this transaction after an error, so it can't go on";
+            let message = "this transaction ended early, through an error or handwritten SQL, so it can't \
+                           go on";
             return Err(Error::Unsupported(message.to_owned()));
         }
         Ok(())
@@ -249,8 +251,8 @@ impl<'env, C: Connection> WriteTx<'env, C> {
         let result = connection.run(task);
         if let Err(e) = &result {
             self.conflict.set(self.conflict.get() || is_conflict(e));
-            self.ended.set(!connection.is_open());
         }
+        self.ended.set(!connection.is_open());
         result
     }
 }

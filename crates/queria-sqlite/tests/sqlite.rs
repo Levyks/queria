@@ -212,8 +212,83 @@ fn functions(db: Db) {
     assert_eq!(found(|o| o.name.starts_with_ignore_case("aN")), 1);
     assert_eq!(found(|o| o.name.contains("nN")), 0);
     // A search in NULL finds nothing, also in a result.
-    let nothing = samples().select(|s| s.meta.get_text("x").contains("a")).one(&db).unwrap();
-    assert!(!nothing);
+    let nothing = samples().select(|s| {
+        let none = s.meta.get_text("x");
+        (none.contains("a"), none.contains_ignore_case("a"), none.eq_ignore_case("a"))
+    });
+    assert_eq!(nothing.one(&db).unwrap(), (false, false, false));
+    // An `OR` in handwritten SQL stays in its place.
+    let both = samples().filter(|s| s.label == "no" && either(s.label, s.label));
+    assert_eq!(both.count(&db).unwrap(), 0);
+}
+
+sql_fn! {
+    fn either(a: String, b: String) -> bool = "{0} = {1} OR 1 = 1";
+}
+
+/// Any name is a name, and never a path.
+#[test]
+#[queries]
+fn json(db: Db) {
+    #[table("docs")]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Doc {
+        #[key]
+        id: i64,
+        body: Json<serde_json::Value>,
+    }
+    sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSON NOT NULL)").execute(&db).unwrap();
+    let names = [
+        "a",
+        "a.b",
+        "$",
+        "$id",
+        "",
+        "[0]",
+        "0",
+        "a\"b",
+        "back\\s",
+        "with space",
+        "ção",
+        "\n",
+        "'",
+        "\u{1}",
+    ];
+    let object: serde_json::Map<_, _> =
+        names.iter().enumerate().map(|(i, name)| ((*name).to_owned(), json!(i))).collect();
+    let bodies = [
+        json!(object),
+        json!(5),
+        json!(1.5),
+        json!("text"),
+        json!(null),
+        json!(true),
+        json!([1]),
+        json!({"yes": true, "no": false, "null": null, "in": {"x": 1}}),
+    ];
+    for (id, body) in (0..).zip(&bodies) {
+        insert!(Doc { id, body: Json(body.clone()) }).run(&db).unwrap();
+        assert_eq!(docs().filter(|d| d.id == id).one(&db).unwrap().body.0, *body);
+    }
+    let first = docs().filter(|d| d.id == 0);
+    for (i, name) in names.iter().enumerate() {
+        let got = first.clone().select(|d| (d.body.get(*name), d.body.has_key(*name)));
+        assert_eq!(got.one(&db).unwrap(), (Some(json!(i)), true), "{name:?}");
+    }
+    let last = docs().filter(|d| d.id == 7).select(|d| {
+        (
+            d.body.get_text("yes"),
+            d.body.get_text("no"),
+            d.body.get_text("null"),
+            d.body.has_key("null"),
+        )
+    });
+    let text = |text: &str| Some(text.to_owned());
+    assert_eq!(last.one(&db).unwrap(), (text("true"), text("false"), None, true));
+    let missing =
+        docs().select(|d| (d.body.has_key("x"), d.body.get_text("in"))).to_vec(&db).unwrap();
+    assert_eq!(missing[1], (false, None));
+    assert_eq!(missing[7], (false, text("{\"x\":1}")));
 }
 
 #[test(MIGRATIONS)]
@@ -258,6 +333,13 @@ fn returning_and_upserts(db: Db) {
     let first = pairs().order_by(|p| (p.a, p.b)).take(2);
     assert_eq!(first.update(&db, |p| [p.n.set(p.b * 10)]).unwrap(), 2);
     assert_eq!(pairs().select(|p| p.n).to_vec(&db).unwrap(), [10, 20, 0]);
+    // Without a limit, and a list too long to be padded.
+    assert_eq!(pairs().take(u64::MAX).to_vec(&db).unwrap().len(), 3);
+    for count in [20_000, 32_766] {
+        let numbers: Vec<i64> = (0..count).collect();
+        let found = pairs().filter(|p| p.b.is_in(&numbers)).count(&db);
+        assert_eq!(found.unwrap(), 3);
+    }
     // The same key twice in one list: the last one wins, as in a loop.
     upsert!(Pair { a: "z", b: 1, n } for n in [1, 2]).run(&db).unwrap();
     assert_eq!(pairs().filter(|p| p.a == "z").one(&db).unwrap().n, 2);
@@ -279,6 +361,13 @@ fn errors(db: Db) {
     assert!(matches!(kind(missing), ErrorKind::NotNull(c) if c.name.as_deref() == Some("name")));
     let orphan = insert!(Sample { label: "x", owner: 99 }).run(&db);
     assert!(matches!(kind(orphan), ErrorKind::ForeignKey(_)));
+    sql("CREATE TABLE kept (o INTEGER REFERENCES owners ON DELETE RESTRICT);
+         CREATE TABLE plain (id INTEGER PRIMARY KEY, n INT DEFAULT 3)")
+    .execute(&db)
+    .unwrap();
+    sql("INSERT INTO kept VALUES (1)").execute(&db).unwrap();
+    let restricted = owners().filter(|o| o.id.eq(1)).delete(&db);
+    assert!(matches!(kind(restricted), ErrorKind::ForeignKey(_)));
     let check = sql("INSERT INTO samples (label, ok) VALUES ('x', 2)").execute(&db);
     assert!(matches!(kind(check), ErrorKind::Check(c) if c.name.as_deref() == Some("flag")));
 }
@@ -292,7 +381,7 @@ fn a_transaction_that_sqlite_ended(db: Db) {
         assert!(sql(clash).execute(tx).is_err());
         insert!(Owner { name: "b" }).run(tx)
     });
-    assert!(result.unwrap_err().to_string().contains("undid this transaction"));
+    assert!(result.unwrap_err().to_string().contains("this transaction ended early"));
     assert_eq!(owners().count(&db).unwrap(), 0);
 }
 
@@ -399,6 +488,15 @@ fn raw_sql(_: Db) {
     assert_eq!(sql("WITH n AS (SELECT 5) SELECT * FROM n").one::<i64>(&db).unwrap(), 5);
     assert_eq!(sql("EXPLAIN SELECT 1").execute(&db).unwrap(), 0);
     assert_eq!(sql("SELECT COUNT(*) FROM t").one::<i64>(&db).unwrap(), 4);
+    assert_eq!(sql("REPLACE INTO t VALUES (9)").execute(&db).unwrap(), 1);
+    sql("DELETE FROM t WHERE a = 9").execute(&db).unwrap();
+    assert_eq!(sql("ATTACH ? AS other").bind(":memory:").execute(&db).unwrap(), 0);
+    // Handwritten SQL that ends the transaction isn't followed by more.
+    let ended = db.write(|tx| {
+        sql("COMMIT").execute(tx)?;
+        sql("INSERT INTO t VALUES (7)").execute(tx)
+    });
+    assert!(error(ended).contains("this transaction ended early"));
     // A temporary table is gone with its call.
     db.write(|tx| {
         sql("CREATE TEMP TABLE passing (a)").execute(tx)?;
@@ -528,10 +626,150 @@ fn migrations(_: Db) {
 
     let orphan = Migration { name: "V4__d.sql", sql: "INSERT INTO b VALUES (2, 77);" };
     let error = message(&[good, replace, vacuum, orphan]);
-    assert!(error.contains("`V4__d.sql` leaves a row in `b` that refers to a missing"), "{error}");
+    assert!(
+        error.contains("after `V4__d.sql`, `b` has a row that refers to a missing row"),
+        "{error}"
+    );
     let changed = Migration { sql: "SELECT 2;", ..good };
     assert!(message(&[changed]).contains("`V1__a.sql` was changed after it ran"));
     let halfway = Migration { name: "V4__d.sql", sql: "-- no-transaction\nCREATE TABLE a (x);" };
     message(&[good, replace, vacuum, halfway]);
     assert!(message(&all).contains("`V4__d.sql` stopped halfway earlier"));
+}
+
+/// Files with a `COMMIT` or `ROLLBACK` of their own, which never count as done when they aren't.
+#[test]
+fn migrations_that_end_their_transaction(_: Db) {
+    let run = |name: &str, sql: &'static str| {
+        let db = Db::open(files::new(name)).unwrap();
+        let list = [Migration { name: "V1__a.sql", sql }];
+        let result = |r: Result<usize>| r.map_err(|e| e.to_string());
+        (result(db.migrate(&list)), result(db.migrate(&list)))
+    };
+    let halfway = |result: &Result<usize, String>| {
+        assert!(result.as_ref().unwrap_err().contains("stopped halfway earlier"), "{result:?}");
+    };
+    let (first, second) = run("own1", "CREATE TABLE a (x); COMMIT; CREATE TABLE b (x); nonsense");
+    assert!(first.unwrap_err().contains("syntax error"));
+    halfway(&second);
+    assert_eq!(run("own2", "CREATE TABLE a (x); COMMIT;"), (Ok(1), Ok(0)));
+    let (first, second) = run("own3", "ROLLBACK; BEGIN; CREATE TABLE b (x);");
+    assert!(first.unwrap_err().contains("has a `ROLLBACK`"));
+    assert!(second.unwrap_err().contains("has a `ROLLBACK`"));
+    let (first, second) = run("own4", "-- no-transaction\nBEGIN; CREATE TABLE a (x);");
+    assert!(first.unwrap_err().contains("leaves a transaction open"));
+    halfway(&second);
+}
+
+/// Programs that start together, on a file that isn't there yet, with a long migration.
+#[test]
+fn several_programs_start(_: Db) {
+    let many = "INSERT INTO a VALUES (1);\n".repeat(3000);
+    let slow = format!("-- no-transaction\nCREATE TABLE a (x);\n{many}");
+    let list = [
+        Migration { name: "V1__a.sql", sql: "CREATE TABLE first (x);" },
+        Migration { name: "V2__b.sql", sql: &slow },
+        Migration { name: "V3__c.sql", sql: "CREATE TABLE last (x);" },
+    ];
+    for round in 0..5 {
+        let path = files::new(&format!("start{round}"));
+        let barrier = std::sync::Barrier::new(4);
+        let applied: Vec<usize> = std::thread::scope(|scope| {
+            let programs: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        // Too little to wait for the others by itself.
+                        let quick = |c: &rusqlite::Connection| c.busy_timeout(Duration::ZERO);
+                        Db::open_with(&path, quick).unwrap().migrate(&list).unwrap()
+                    })
+                })
+                .collect();
+            programs.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        assert_eq!(applied.iter().sum::<usize>(), 3);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(sql("SELECT COUNT(*) FROM a").one::<i64>(&db).unwrap(), 3000);
+        let lock = format!("{}-migration-2", path.display());
+        assert!(!std::path::Path::new(&lock).exists());
+        // Nothing to do, so whoever writes isn't waited for.
+        let tx = db.begin().unwrap();
+        assert_eq!(Db::open(&path).unwrap().migrate(&list).unwrap(), 0);
+        drop(tx);
+    }
+}
+
+#[test]
+fn unusual_paths(_: Db) {
+    for path in [":memory:", "file::memory:", "file:x?mode=memory"] {
+        let db = Db::open(path).unwrap();
+        sql("CREATE TABLE t (a)").execute(&db).unwrap();
+        assert_eq!(sql("SELECT COUNT(*) FROM t").one::<i64>(&db).unwrap(), 0, "{path}");
+    }
+}
+
+/// What `open_with` does can fail or panic, and the next call works.
+#[test]
+fn a_setup_that_panics(_: Db) {
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let db = Db::open_with(files::new("setup"), |_| match MODE.load(Ordering::Relaxed) {
+        0 => Ok(()),
+        1 => panic!("on purpose"),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    })
+    .unwrap();
+    let write = || sql("CREATE TABLE IF NOT EXISTS t (a)").execute(&db);
+    // This connection isn't used again.
+    sql("PRAGMA cache_size = 1").execute(&db).unwrap();
+    MODE.store(1, Ordering::Relaxed);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_err());
+    MODE.store(2, Ordering::Relaxed);
+    assert!(write().is_err());
+    MODE.store(0, Ordering::Relaxed);
+    std::thread::scope(|scope| scope.spawn(write).join().unwrap()).unwrap();
+}
+
+#[test]
+#[queries]
+fn unusual_tables(db: Db) {
+    #[table("blanks")]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Blank {
+        #[key]
+        #[default]
+        id: i64,
+        #[default]
+        n: i64,
+    }
+    sql("CREATE TABLE blanks (id INTEGER PRIMARY KEY, n INTEGER NOT NULL DEFAULT 3);
+         CREATE TABLE gone (a); CREATE VIEW broken AS SELECT a FROM gone; DROP TABLE gone;
+         CREATE TABLE backwards (id INTEGER PRIMARY KEY DESC, at TIMESTAMPTZ);
+         CREATE TEMP TABLE blanks (other)")
+    .execute(&db)
+    .unwrap();
+    let schema = db.schema().unwrap();
+    schema.check(&[Blank::TABLE]).unwrap();
+    assert!(!schema.tables.contains_key("broken"));
+    let backwards = &schema.tables["backwards"];
+    assert!(!backwards.columns[0].default);
+    assert_eq!(backwards.columns[1].kinds[0], queria_sqlite::Kind::Timestamp);
+    sql("DROP TABLE temp.blanks").execute(&db).unwrap();
+
+    // Rows with nothing but defaults.
+    assert_eq!(insert!(Blank {}).id(&db).unwrap(), 1);
+    assert_eq!(insert!(Blank {} for _ in 0..3).run(&db).unwrap(), 3);
+    assert_eq!(blanks().sum(&db, |e| e.n).unwrap(), Some(12));
+}
+
+const STEPS: &[Migration] = &[
+    Migration { name: "V1__a.sql", sql: "CREATE TABLE a (x);" },
+    Migration { name: "V2__b.sql", sql: "CREATE TABLE b (x);" },
+];
+
+/// A test can use part of the migrations.
+#[test]
+fn part_of_a_list(_: Db) {
+    let count = |db: Db| db.schema().unwrap().tables.len();
+    assert_eq!(count(queria_sqlite::__private::test_database(STEPS)), 3);
+    assert_eq!(count(queria_sqlite::__private::test_database(&STEPS[..1])), 2);
 }

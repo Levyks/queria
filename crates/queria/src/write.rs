@@ -73,8 +73,10 @@ impl<T: Table> Insert<T> {
         T::Generated: SqlType,
     {
         let source = Source::new(T::INFO);
-        let generated = T::INFO.generated().filter(|_| T::Backend::DIALECT.returning());
-        let returning = generated.map(|c| [Tree::new(Node::Column(source, c.name))]);
+        let returns = T::Backend::DIALECT.returning();
+        let generated = T::INFO.generated();
+        let returning = generated.filter(|_| returns);
+        let returning = returning.map(|c| [Tree::new(Node::Column(source, c.name))]);
         let statement = if self.rows.len() == 1 && !self.ignore {
             task::renderer::<T::Backend>().insert(
                 T::INFO,
@@ -85,6 +87,15 @@ impl<T: Table> Insert<T> {
             )
         } else {
             Err(Error::Unsupported("`id` needs an insert of exactly one row".to_owned()))
+        };
+        // Told now, and not after the row was added.
+        let statement = match generated {
+            Some(column) if !returns && !column.generated => Err(Error::Unsupported(format!(
+                "this database only tells numbers that it counts itself, and not `{}`; make the \
+                 key in the app",
+                column.name
+            ))),
+            _ => statement,
         };
         db.run(InsertId::<T::Generated> { statement: Some(statement), id: None })
     }
@@ -303,7 +314,7 @@ fn statements(
     let overwrites = conflict.is_some_and(|c| !c.update.is_empty());
     let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
     let computed = |cell: &Cell| matches!(cell, Cell::Computed(_));
-    let one_by_one = rows.len() > 1 && next(rows.len()) == 1;
+    let one_by_one = rows.len() > 1 && (columns.is_empty() || next(rows.len()) == 1);
     // The same statement for every row.
     let same = one_by_one && !rows.iter().flatten().any(computed);
 

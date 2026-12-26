@@ -54,7 +54,7 @@ where
 }
 impl<O: Operand<Backend = Sqlite>> SqliteText for O where O::Type: SqlType<Base = String> {}
 
-/// Columns of JSON.
+/// Columns of JSON. A name is always a name: one with a dot or a `$` in it isn't a path.
 #[cfg(feature = "json")]
 pub trait JsonFunctions: Operand<Backend = Sqlite>
 where
@@ -62,17 +62,24 @@ where
 {
     /// A member of an object, NULL if it has none with this name.
     fn get<R: Comparable<String, Sqlite>>(&self, key: R) -> Expr<Option<serde_json::Value>> {
-        template("{0} -> {1}", vec![self.to_tree(), key.into_side()])
+        template("{0} -> ('$.' || JSON_QUOTE({1}))", vec![self.to_tree(), key.into_side()])
     }
 
     /// A member of an object as text. JSON's `null` becomes NULL.
     fn get_text<R: Comparable<String, Sqlite>>(&self, key: R) -> Expr<Option<String>> {
-        template("CAST({0} ->> {1} AS TEXT)", vec![self.to_tree(), key.into_side()])
+        // `->>` makes numbers of these two.
+        let text = "CASE JSON_TYPE({0}, '$.' || JSON_QUOTE({1})) WHEN 'true' THEN 'true' \
+                    WHEN 'false' THEN 'false' \
+                    ELSE CAST({0} ->> ('$.' || JSON_QUOTE({1})) AS TEXT) END";
+        template(text, vec![self.to_tree(), key.into_side()])
     }
 
     /// Whether an object has a member with this name, even if it is `null`.
     fn has_key<R: Comparable<String, Sqlite>>(&self, key: R) -> Cond {
-        template("({0} -> {1}) IS NOT NULL", vec![self.to_tree(), key.into_side()])
+        template(
+            "JSON_TYPE({0}, '$.' || JSON_QUOTE({1})) IS NOT NULL",
+            vec![self.to_tree(), key.into_side()],
+        )
     }
 }
 #[cfg(feature = "json")]

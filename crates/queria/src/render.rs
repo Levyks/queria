@@ -89,6 +89,11 @@ pub trait Dialect: Sync {
     /// overwritten.
     fn rows_per_insert(&self, left: usize, overwrites: bool) -> usize;
 
+    /// What follows the table in an insert that sets no column. It makes one row.
+    fn default_row(&self) -> &'static str {
+        " DEFAULT VALUES"
+    }
+
     /// Whether the number after `LIMIT` is sent apart from the SQL, or is written in it.
     fn limits_are_params(&self) -> bool {
         true
@@ -372,18 +377,24 @@ impl Renderer {
             let alias = self.alias();
             let _ = write!(self.sql, " AS t{alias}");
         }
-        self.sql.push_str(" (");
-        self.separated(", ", columns, |r, c| r.name(c));
-        self.sql.push_str(") VALUES ");
-        self.separated(", ", rows, |r, row| {
-            r.sql.push('(');
-            r.separated(", ", row, |r, cell| match cell {
-                // Each is written once, so there is no need to remember it.
-                Cell::Value(value, kind) => r.param(value, kind, false),
-                Cell::Computed(tree) => r.node(&tree, false),
+        if columns.is_empty() {
+            // One row, which has nothing to write.
+            rows.into_iter().for_each(drop);
+            self.sql.push_str(self.dialect.default_row());
+        } else {
+            self.sql.push_str(" (");
+            self.separated(", ", columns, |r, c| r.name(c));
+            self.sql.push_str(") VALUES ");
+            self.separated(", ", rows, |r, row| {
+                r.sql.push('(');
+                r.separated(", ", row, |r, cell| match cell {
+                    // Each is written once, so there is no need to remember it.
+                    Cell::Value(value, kind) => r.param(value, kind, false),
+                    Cell::Computed(tree) => r.node(&tree, false),
+                });
+                r.sql.push(')');
             });
-            r.sql.push(')');
-        });
+        }
         if let Some(conflict) = conflict {
             self.sql.push(' ');
             self.dialect.conflict(&mut self.sql, conflict);
@@ -540,11 +551,17 @@ impl Renderer {
         if let [only] = list {
             self.node(only, true);
         } else {
-            self.separated(" AND ", list, |r, c| match &**c {
-                Node::Any(_) => r.atom(c, true),
-                _ => r.node(c, true),
-            });
+            self.all(list);
         }
+    }
+
+    /// Several conditions that must all be true.
+    fn all(&mut self, list: &[Tree]) {
+        self.separated(" AND ", list, |r, n| match &**n {
+            // Handwritten SQL may have an `OR` in it too.
+            Node::Any(_) | Node::Template(..) => r.atom(n, true),
+            _ => r.node(n, true),
+        });
     }
 
     fn order(&mut self, order: &[Sort]) {
@@ -569,14 +586,14 @@ impl Renderer {
     }
 
     fn slice(&mut self, body: &Body) {
-        let number = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let largest = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         match body.limit {
             Some(limit) => {
                 self.sql.push_str(" LIMIT ");
                 if self.dialect.limits_are_params() {
-                    self.param(number(limit), Kind::Int, false);
+                    self.param(Value::Int(largest(limit)), Kind::Int, false);
                 } else {
-                    let _ = write!(self.sql, "{limit}");
+                    let _ = write!(self.sql, "{}", largest(limit));
                 }
             }
             None if body.offset > 0 => self.sql.push_str(self.dialect.unlimited()),
@@ -584,7 +601,7 @@ impl Renderer {
         }
         if body.offset > 0 {
             self.sql.push_str(" OFFSET ");
-            self.param(number(body.offset), Kind::Int, false);
+            self.param(Value::Int(largest(body.offset)), Kind::Int, false);
         }
     }
 
@@ -700,10 +717,7 @@ impl Renderer {
             Node::Compare(operator, a, b) | Node::Math(operator, a, b) => {
                 self.sides(a, operator, b)
             }
-            Node::All(list) => self.separated(" AND ", list, |r, n| match &**n {
-                Node::Any(_) => r.atom(n, true),
-                _ => r.node(n, true),
-            }),
+            Node::All(list) => self.all(list),
             Node::Any(list) => self.separated(" OR ", list, |r, n| r.node(n, true)),
             Node::Not(a) => {
                 self.sql.push_str("NOT ");
@@ -734,9 +748,13 @@ impl Renderer {
                 self.sql.push_str(" IN (");
                 self.separated(", ", list, |r, n| r.node(n, false));
                 // Lists are padded to a power of two, so that lists of many lengths
-                // share few statements and the database can reuse their plans.
-                if let Some(last) = list.last() {
-                    for _ in list.len()..list.len().next_power_of_two() {
+                // share few statements and the database can reuse their plans. Long ones
+                // aren't, as they could then have more values than the database takes.
+                let padded = list.len().next_power_of_two();
+                if let Some(last) = list.last()
+                    && padded <= self.dialect.max_params() / 4
+                {
+                    for _ in list.len()..padded {
                         self.sql.push_str(", ");
                         self.node(last, false);
                     }
