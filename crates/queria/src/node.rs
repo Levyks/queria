@@ -6,9 +6,37 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::function::Function;
 use crate::table::TableInfo;
-use crate::value::{Kind, Value};
+use crate::value::{Kind, SqlType, Value};
 
 pub type Tree = Arc<Node>;
+
+/// What an insert puts into a column.
+#[derive(Clone, Debug)]
+pub enum Cell {
+    Value(Value, Kind),
+    /// Something the database computes.
+    Computed(Tree),
+}
+
+impl Cell {
+    pub fn of<T: SqlType>(value: &T) -> Self {
+        Cell::Value(value.to_value(), T::KIND)
+    }
+}
+
+impl From<Tree> for Cell {
+    fn from(tree: Tree) -> Self {
+        // It was usually made just for this, so its value can be taken out.
+        match Arc::try_unwrap(tree) {
+            Ok(Node::Param(value, kind)) => Cell::Value(value, kind),
+            Ok(node) => Cell::Computed(Arc::new(node)),
+            Err(shared) => match &*shared {
+                Node::Param(value, kind) => Cell::Value(value.clone(), *kind),
+                _ => Cell::Computed(shared),
+            },
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Node {

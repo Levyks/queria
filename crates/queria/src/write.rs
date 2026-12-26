@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::expr::{Assign, Col};
-use crate::node::{Node, Source, Tree};
+use crate::node::{Cell, Node, Source, Tree};
 use crate::query::Query;
 use crate::render::{Backend, Conflict, ConflictTarget, Dialect, Renderer, Returning};
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
 use crate::task::{self, Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
-use crate::value::{SqlType, Value};
+use crate::value::SqlType;
 
 /// Rows to insert. Made by `insert!`.
 #[must_use = "an insert does nothing until `run` or `id`"]
@@ -17,7 +17,7 @@ use crate::value::{SqlType, Value};
 pub struct Insert<T> {
     cols: T,
     columns: Vec<&'static str>,
-    rows: Vec<Vec<Tree>>,
+    rows: Vec<Vec<Cell>>,
     ignore: bool,
 }
 
@@ -36,7 +36,7 @@ impl<T: Table> Insert<T> {
         if self.columns.is_empty() {
             self.columns = row.iter().map(|a| a.column).collect();
         }
-        self.rows.push(row.into_iter().map(|a| a.value).collect());
+        self.rows.push(row.into_iter().map(|a| a.value.into()).collect());
     }
 
     /// Leaves out rows whose key already exists.
@@ -52,7 +52,8 @@ impl<T: Table> Insert<T> {
     {
         let key: Vec<_> = T::INFO.key().collect();
         let ignore = Conflict { key: &key, update: &[], any: true };
-        db.run(self.task(self.ignore.then_some(&ignore)))
+        let ignore = self.ignore.then_some(&ignore);
+        db.run(InsertAll { statements: self.statements(ignore, None), inserted: 0 })
     }
 
     /// The SQL and parameters of `run`, for logging and tests. A long list can need several
@@ -60,7 +61,8 @@ impl<T: Table> Insert<T> {
     pub fn to_sql(&self) -> Result<Vec<Statement>> {
         let key: Vec<_> = T::INFO.key().collect();
         let ignore = Conflict { key: &key, update: &[], any: true };
-        self.statements(self.ignore.then_some(&ignore), None).into_iter().collect()
+        let ignore = self.ignore.then_some(&ignore);
+        self.clone().statements(ignore, None).into_iter().collect()
     }
 
     /// Inserts one row and returns the value the database made for it: a generated column,
@@ -77,7 +79,7 @@ impl<T: Table> Insert<T> {
             task::renderer::<T::Backend>().insert(
                 T::INFO,
                 &self.columns,
-                &self.rows,
+                self.rows,
                 None,
                 returning.as_ref().map(|columns| (source, &columns[..])),
             )
@@ -87,17 +89,13 @@ impl<T: Table> Insert<T> {
         db.run(InsertId::<T::Generated> { statement: Some(statement), id: None })
     }
 
-    fn task(&self, conflict: Option<&Conflict<'_>>) -> InsertAll {
-        InsertAll { statements: self.statements(conflict, None), inserted: 0 }
-    }
-
     fn statements(
-        &self,
+        self,
         conflict: Option<&Conflict<'_>>,
         returning: Option<(Source, &[Tree])>,
     ) -> VecDeque<Result<Statement>> {
         let dialect = T::Backend::DIALECT;
-        statements(dialect, T::INFO, &self.columns, &self.rows, conflict, returning)
+        statements(dialect, T::INFO, &self.columns, self.rows, conflict, returning)
     }
 
     /// Also returns something of each row that was added, such as the values the database
@@ -112,9 +110,10 @@ impl<T: Table> Insert<T> {
         let decoder = f(T::at(source)).columns(&mut columns);
         let key: Vec<_> = T::INFO.key().collect();
         let ignore = Conflict { key: &key, update: &[], any: true };
+        let ignore = self.ignore.then_some(&ignore);
         InsertReturning {
             rows: self.rows.len(),
-            statements: self.statements(self.ignore.then_some(&ignore), Some((source, &columns))),
+            statements: self.statements(ignore, Some((source, &columns))),
             decoder: Arc::new(decoder),
             of: std::marker::PhantomData,
         }
@@ -223,10 +222,10 @@ impl<T: Table> Upsert<T> {
     /// The SQL and parameters of `run`, for logging and tests. A list can need several
     /// statements.
     pub fn to_sql(&self) -> Result<Vec<Statement>> {
-        self.task().statements.into_iter().collect()
+        self.clone().task().statements.into_iter().collect()
     }
 
-    fn task(&self) -> InsertAll {
+    fn task(self) -> InsertAll {
         let key: Vec<_> = T::INFO.key().collect();
         let columns = &self.insert.columns;
         let known = !self.on.is_empty() && self.on.iter().all(|c| columns.contains(c));
@@ -238,7 +237,8 @@ impl<T: Table> Upsert<T> {
         }
         let fixed = |c: &&str| key.contains(c) || self.on.contains(c) || self.keep.contains(c);
         let update: Vec<_> = columns.iter().copied().filter(|c| !fixed(c)).collect();
-        self.insert.task(Some(&Conflict { key: &self.on, update: &update, any: false }))
+        let conflict = Conflict { key: &self.on, update: &update, any: false };
+        InsertAll { statements: self.insert.statements(Some(&conflict), None), inserted: 0 }
     }
 }
 
@@ -280,15 +280,11 @@ impl<T: Table> Query<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let written = || T::INFO.columns.iter().filter(|c| !c.generated);
-        let row = |row| {
-            let values = T::values(row).into_iter().zip(written());
-            values.map(|(value, column)| Tree::new(Node::Param(value, column.kind))).collect()
-        };
+        let written = T::INFO.columns.iter().filter(|c| !c.generated);
         let insert = Insert {
             cols: self.cols,
-            columns: written().map(|c| c.name).collect(),
-            rows: rows.into_iter().map(row).collect(),
+            columns: written.map(|c| c.name).collect(),
+            rows: rows.into_iter().map(T::values).collect(),
             ignore: false,
         };
         insert.run(db)
@@ -299,47 +295,40 @@ fn statements(
     dialect: &'static dyn Dialect,
     table: &'static TableInfo,
     columns: &[&'static str],
-    rows: &[Vec<Tree>],
+    rows: Vec<Vec<Cell>>,
     conflict: Option<&Conflict<'_>>,
     returning: Option<(Source, &[Tree])>,
 ) -> VecDeque<Result<Statement>> {
-    let render = |rows: &[Vec<Tree>]| {
-        Renderer::new(dialect).insert(table, columns, rows, conflict, returning)
-    };
     let most = (dialect.max_params() / columns.len().max(1)).max(1);
     let overwrites = conflict.is_some_and(|c| !c.update.is_empty());
     let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
-    if rows.len() > 1 && next(rows.len()) > 1 {
-        let (mut statements, mut left) = (VecDeque::new(), rows);
-        while !left.is_empty() {
-            let (now, later) = left.split_at(next(left.len()));
-            statements.push_back(render(now));
-            left = later;
+    let computed = |cell: &Cell| matches!(cell, Cell::Computed(_));
+    let one_by_one = rows.len() > 1 && next(rows.len()) == 1;
+    // The same statement for every row.
+    let same = one_by_one && !rows.iter().flatten().any(computed);
+
+    let mut rows = rows.into_iter();
+    let mut statements = VecDeque::new();
+    while rows.len() > 0 {
+        let now = if one_by_one { 1 } else { next(rows.len()) };
+        let render = Renderer::new(dialect);
+        let first = render.insert(table, columns, rows.by_ref().take(now), conflict, returning);
+        statements.push_back(first.map(|mut statement| {
+            if same {
+                let value = |cell| match cell {
+                    Cell::Value(value, _) => value,
+                    Cell::Computed(_) => unreachable!("it was checked above"),
+                };
+                let values = |row: Vec<Cell>| row.into_iter().map(value).collect();
+                statement.repeat = rows.by_ref().map(values).collect();
+            }
+            statement
+        }));
+        if same {
+            break;
         }
-        return statements;
     }
-    let values: Option<Vec<Vec<Value>>> = rows
-        .iter()
-        .map(|row| {
-            let value = |tree: &Tree| match &**tree {
-                Node::Param(value, _) => Some(value.clone()),
-                _ => None,
-            };
-            row.iter().map(value).collect()
-        })
-        .collect();
-    match values {
-        // The same statement for every row.
-        Some(mut values) if values.len() > 1 => {
-            let first = render(&rows[..1]).map(|mut statement| {
-                values.remove(0);
-                statement.repeat = values;
-                statement
-            });
-            VecDeque::from([first])
-        }
-        _ => rows.chunks(1).map(render).collect(),
-    }
+    statements
 }
 
 fn several(statements: &VecDeque<Result<Statement>>) -> Atomic {

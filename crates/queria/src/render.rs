@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::function::Function;
-use crate::node::{Body, Link, Node, Path, Sort, Source, Subquery, Tree};
+use crate::node::{Body, Cell, Link, Node, Path, Sort, Source, Subquery, Tree};
 use crate::table::TableInfo;
 use crate::task::Statement;
 use crate::value::{Kind, Value};
@@ -88,6 +88,11 @@ pub trait Dialect: Sync {
     /// prepared once and run for each row. `overwrites` says that existing rows are
     /// overwritten.
     fn rows_per_insert(&self, left: usize, overwrites: bool) -> usize;
+
+    /// Whether the number after `LIMIT` is sent apart from the SQL, or is written in it.
+    fn limits_are_params(&self) -> bool {
+        true
+    }
 
     /// Whether `RETURNING` knows the alias of the table, or only its name.
     fn returning_knows_alias(&self) -> bool {
@@ -200,8 +205,13 @@ impl Renderer {
         quote(&mut self.sql, self.dialect.quote(), name);
     }
 
-    fn separated<T>(&mut self, separator: &str, list: &[T], mut each: impl FnMut(&mut Self, &T)) {
-        for (i, item) in list.iter().enumerate() {
+    fn separated<I: IntoIterator>(
+        &mut self,
+        separator: &str,
+        list: I,
+        mut each: impl FnMut(&mut Self, I::Item),
+    ) {
+        for (i, item) in list.into_iter().enumerate() {
             if i > 0 {
                 self.sql.push_str(separator);
             }
@@ -352,7 +362,7 @@ impl Renderer {
         mut self,
         table: &'static TableInfo,
         columns: &[&'static str],
-        rows: &[Vec<Tree>],
+        rows: impl IntoIterator<Item = Vec<Cell>>,
         conflict: Option<&Conflict<'_>>,
         returning: Option<(Source, &[Tree])>,
     ) -> Result<Statement> {
@@ -367,10 +377,10 @@ impl Renderer {
         self.sql.push_str(") VALUES ");
         self.separated(", ", rows, |r, row| {
             r.sql.push('(');
-            r.separated(", ", row, |r, value| match &**value {
+            r.separated(", ", row, |r, cell| match cell {
                 // Each is written once, so there is no need to remember it.
-                Node::Param(value, kind) => r.param(value.clone(), *kind, false),
-                _ => r.node(value, false),
+                Cell::Value(value, kind) => r.param(value, kind, false),
+                Cell::Computed(tree) => r.node(&tree, false),
             });
             r.sql.push(')');
         });
@@ -563,7 +573,11 @@ impl Renderer {
         match body.limit {
             Some(limit) => {
                 self.sql.push_str(" LIMIT ");
-                self.param(number(limit), Kind::Int, false);
+                if self.dialect.limits_are_params() {
+                    self.param(number(limit), Kind::Int, false);
+                } else {
+                    let _ = write!(self.sql, "{limit}");
+                }
             }
             None if body.offset > 0 => self.sql.push_str(self.dialect.unlimited()),
             None => {}

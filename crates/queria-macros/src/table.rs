@@ -310,8 +310,8 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
                 fn null_at(source: #rt::Source) -> #null {
                     #null { #(#idents: #rt::Col::new(source, #names)),* }
                 }
-                fn values(row: &#row) -> ::std::vec::Vec<#rt::Value> {
-                    ::std::vec![#(#rt::SqlType::to_value(&row.#written)),*]
+                fn values(row: &#row) -> ::std::vec::Vec<#rt::Cell> {
+                    ::std::vec![#(#rt::Cell::of(&row.#written)),*]
                 }
             }
             #[allow(dead_code)]

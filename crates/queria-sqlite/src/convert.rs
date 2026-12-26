@@ -109,7 +109,11 @@ pub fn from_sqlite(value: ValueRef<'_>) -> Value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(v) => Value::Int(v),
         ValueRef::Real(v) => Value::Float(v),
-        ValueRef::Text(v) => Value::Text(String::from_utf8_lossy(v).into_owned()),
+        // Text that isn't valid is given as what it is, which no text accepts.
+        ValueRef::Text(v) => match std::str::from_utf8(v) {
+            Ok(text) => Value::Text(text.to_owned()),
+            Err(_) => Value::Bytes(v.to_vec()),
+        },
         ValueRef::Blob(v) => Value::Bytes(v.to_vec()),
     }
 }

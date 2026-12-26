@@ -214,9 +214,14 @@ impl blocking::Connection for Connection {
     }
 }
 
+/// Whether a statement may leave something on the connection, such as a temporary table. If it
+/// doesn't, a new connection is made for nothing, which is all.
 fn changes_settings(statement: &Statement) -> bool {
-    !statement.is_about_rows()
-        && ["PRAGMA", "ATTACH", "DETACH"].iter().any(|word| statement.starts_with(word))
+    if statement.is_about_rows() {
+        return false;
+    }
+    let sql = statement.sql.to_ascii_lowercase();
+    ["pragma", "attach", "detach", "temp"].iter().any(|word| sql.contains(word))
 }
 
 /// Whether a statement can go to a connection that only reads. A word that is there for
@@ -253,10 +258,6 @@ fn execute(
         let message = format!("the SQL has {count} parameters, and {given} values were bound");
         return Err(Error::Unsupported(message));
     }
-    if task.wants_names() {
-        let names: Vec<_> = prepared.column_names().map(str::to_owned).collect();
-        task.names(&names)?;
-    }
     let mut done = Done::default();
     for params in std::iter::once(params).chain(repeat) {
         done.affected += once(connection, &mut prepared, params, task)?;
@@ -274,14 +275,23 @@ fn once(
     for (i, param) in params.iter().enumerate() {
         prepared.raw_bind_parameter(i + 1, Param(param)).map_err(error)?;
     }
-    let columns = prepared.column_count();
-    if columns == 0 {
+    if prepared.column_count() == 0 {
         let changed = prepared.raw_execute().map_err(|e| task.failed(error(e)))?;
         return Ok(changed as u64);
     }
     let writes = !prepared.readonly();
     let mut rows = prepared.raw_query();
+    // Only known once it runs: if a table changed since it was prepared, SQLite prepares it
+    // again then, and `SELECT *` has other columns.
+    let mut columns = None;
     while let Some(row) = rows.next().map_err(|e| task.failed(error(e)))? {
+        let columns = match columns {
+            Some(columns) => columns,
+            None => {
+                name_columns(row.as_ref(), task)?;
+                *columns.insert(row.as_ref().column_count())
+            }
+        };
         // Every column is there, as they come from the same statement.
         let mut values = (0..columns).map(|i| row.get_ref(i).map_or(Value::Null, from_sqlite));
         if !task.row(&mut Cells::converting(&mut values, convert))? {
@@ -291,7 +301,18 @@ fn once(
         }
     }
     drop(rows);
+    if columns.is_none() {
+        name_columns(prepared, task)?;
+    }
     Ok(if writes { connection.changes() } else { 0 })
+}
+
+fn name_columns(prepared: &rusqlite::Statement<'_>, task: &mut impl Task) -> Result<()> {
+    if !task.wants_names() {
+        return Ok(());
+    }
+    let names: Vec<_> = prepared.column_names().map(str::to_owned).collect();
+    task.names(&names)
 }
 
 /// A task whose first statement was asked for already.

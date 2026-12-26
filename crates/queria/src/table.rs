@@ -1,7 +1,7 @@
-use crate::node::Source;
+use crate::node::{Cell, Source};
 use crate::render::Backend;
 use crate::select::Select;
-use crate::value::{Kind, Value};
+use crate::value::Kind;
 
 /// What `#[table]` knows about a table.
 #[derive(Debug)]
@@ -60,7 +60,7 @@ pub trait Table: Cols + Copy + Select<Self::Backend, Out = Self::Row> {
     fn null_at(source: Source) -> Self::Null;
     /// The values of the columns that aren't generated, in order.
     #[doc(hidden)]
-    fn values(row: &Self::Row) -> Vec<Value>;
+    fn values(row: &Self::Row) -> Vec<Cell>;
 }
 
 /// The struct that holds a row. `#[table]` implements it.

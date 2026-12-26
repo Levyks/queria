@@ -53,6 +53,12 @@ impl Dialect for Sqlite {
         1
     }
 
+    /// SQLite looks at a limit to plan the query. It would do so again for each new value, and
+    /// the statement cache forgets the values between uses.
+    fn limits_are_params(&self) -> bool {
+        false
+    }
+
     fn returning(&self) -> bool {
         true
     }

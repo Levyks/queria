@@ -348,6 +348,72 @@ fn files_stay(_: Db) {
     assert!(Db::open("no/such/folder/a.sqlite").is_err());
 }
 
+/// SQL that is prepared already follows a change of its tables, by any connection.
+#[test]
+fn tables_change_under_prepared_statements(_: Db) {
+    #[derive(Debug, PartialEq, FromRow)]
+    struct Narrow {
+        a: i64,
+    }
+    #[derive(Debug, PartialEq, FromRow)]
+    struct Wide {
+        b: String,
+        a: i64,
+    }
+    let db = Db::open(files::new("changing")).unwrap();
+    sql("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1)").execute(&db).unwrap();
+    let all = "SELECT * FROM t";
+    assert_eq!(sql(all).to_vec::<Narrow>(&db).unwrap(), [Narrow { a: 1 }]);
+    assert!(sql(all).to_vec::<Wide>(&db).is_err());
+    sql("ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'x'").execute(&db).unwrap();
+    assert_eq!(sql(all).to_vec::<Wide>(&db).unwrap(), [Wide { b: "x".into(), a: 1 }]);
+    db.write(|tx| {
+        assert_eq!(sql(all).to_vec::<Wide>(tx)?.len(), 1);
+        sql("DROP TABLE t").execute(tx)?;
+        sql("CREATE TABLE t (b TEXT, c INTEGER, a INTEGER)").execute(tx)?;
+        assert!(sql(all).to_vec::<Wide>(tx)?.is_empty());
+        sql("INSERT INTO t VALUES ('y', 0, 2)").execute(tx)?;
+        assert_eq!(sql(all).to_vec::<Wide>(tx)?, [Wide { b: "y".into(), a: 2 }]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sql(all).to_vec::<Wide>(&db).unwrap(), [Wide { b: "y".into(), a: 2 }]);
+}
+
+#[test]
+fn raw_sql(_: Db) {
+    let db = Db::open(files::new("raw")).unwrap();
+    let error = |result: Result<u64>| result.unwrap_err().to_string();
+    sql("CREATE TABLE t (a INTEGER); -- done;").execute(&db).unwrap();
+    // One that returns rows, or has parameters, is alone.
+    let two = sql("INSERT INTO t VALUES (?); DELETE FROM t").bind(1).execute(&db);
+    assert!(error(two).contains("Multiple statements"));
+    let put = "INSERT INTO t VALUES (1), (2); INSERT INTO t VALUES (3)";
+    assert!(error(sql(put).execute(&db)).contains("Multiple statements"));
+    assert_eq!(sql("INSERT INTO t VALUES (1), (2)").execute(&db).unwrap(), 2);
+    // Reading and writing in all their forms.
+    let with = "WITH n AS (SELECT 5 AS a) INSERT INTO t SELECT a FROM n";
+    assert_eq!(sql(with).execute(&db).unwrap(), 1);
+    let returned = "/* new */ INSERT INTO t VALUES (6) RETURNING a";
+    assert_eq!(sql(returned).one::<i64>(&db).unwrap(), 6);
+    assert_eq!(sql("WITH n AS (SELECT 5) SELECT * FROM n").one::<i64>(&db).unwrap(), 5);
+    assert_eq!(sql("EXPLAIN SELECT 1").execute(&db).unwrap(), 0);
+    assert_eq!(sql("SELECT COUNT(*) FROM t").one::<i64>(&db).unwrap(), 4);
+    // A temporary table is gone with its call.
+    db.write(|tx| {
+        sql("CREATE TEMP TABLE passing (a)").execute(tx)?;
+        sql("INSERT INTO passing VALUES (?)").bind(1).execute(tx)
+    })
+    .unwrap();
+    assert!(error(sql("DELETE FROM passing").execute(&db)).contains("no such table"));
+    let broken = sql("SELECT CAST(x'ff' AS TEXT)").one::<String>(&db);
+    assert!(broken.is_err(), "{broken:?}");
+    // Whoever left a transaction open by hand loses it.
+    sql("BEGIN").execute(&db).unwrap();
+    assert_eq!(sql("DELETE FROM t WHERE a = 6").execute(&db).unwrap(), 1);
+    sql("COMMIT").execute(&db).unwrap_err();
+}
+
 /// Others read while one writes, and see a transaction as a whole or not at all.
 #[test]
 #[queries]

@@ -5,7 +5,7 @@ pub use crate::expr::{Assign, Col, Cond, Expr, IntoCond, IntoExpr, Operand};
 pub use crate::function::pattern;
 pub use crate::group::SumOf;
 pub use crate::link::Many;
-pub use crate::node::{Link, Node, Source, Tree};
+pub use crate::node::{Cell, Link, Node, Source, Tree};
 pub use crate::query::Query;
 pub use crate::raw::{FromRow, RawRow};
 pub use crate::select::{Cells, Decode, Select, With, mapped};
