@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "queria"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "jiff",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "queria-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "queria",
  "queria-mysql",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "queria-macros"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "queria-mysql"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jiff",
  "mysql_async",
@@ -1427,14 +1427,14 @@ dependencies = [
 
 [[package]]
 name = "queria-mysql-dialect"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "queria",
 ]
 
 [[package]]
 name = "queria-postgres"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "deadpool",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "queria-sqlite"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jiff",
  "queria",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "queria-trixdb"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "jiff",
  "queria",
