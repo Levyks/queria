@@ -330,7 +330,7 @@ async fn schema() {
 async fn snapshots_at_any_level() {
     let server = server("levels").await;
     let add = |name: &'static str| insert!(Setting { name, body: "", created: 0, updated: 0 });
-    // TrixDB 0.2.1 ignores the snapshot at the other levels too, but without MySQL's warning.
+    // TrixDB 0.2.2 ignores the snapshot at the other levels too, but without MySQL's warning.
     let real = server.made.is_some();
     let levels = ["REPEATABLE READ", "READ COMMITTED", "SERIALIZABLE"];
     for level in levels.into_iter().take(if real { 3 } else { 1 }) {

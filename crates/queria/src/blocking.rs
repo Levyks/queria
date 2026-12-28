@@ -106,7 +106,8 @@ pub fn write<'env, P: Pool, T, E: From<Error>>(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let start = Instant::now();
+        // In a browser there is no clock here, and no other thread to wait for either.
+        let start = (!cfg!(all(target_family = "wasm", target_os = "unknown"))).then(Instant::now);
         let tx = begin(pool, kind)?;
         let result = f(&tx);
         let conflict = tx.conflict.get();
@@ -127,7 +128,9 @@ pub fn write<'env, P: Pool, T, E: From<Error>>(
         if attempt == ATTEMPTS {
             return Err(error);
         }
-        std::thread::sleep(pause(attempt, start.elapsed()));
+        if let Some(start) = start {
+            std::thread::sleep(pause(attempt, start.elapsed()));
+        }
     }
 }
 

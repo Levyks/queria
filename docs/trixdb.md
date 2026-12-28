@@ -1,6 +1,6 @@
 # TrixDB
 
-[TrixDB](https://github.com/Levyks/trixdb) is a database written in Rust that runs inside your program and speaks the SQL of MySQL.
+[TrixDB](https://github.com/Levyks/trixdb) runs inside your program, like SQLite, but speaks the SQL of MySQL. That makes it a quick stand-in for a MySQL server in tests, without a container.
 
 ```rust,ignore
 let db = Db::open("library.trixdb")?;    // or Db::in_memory()
@@ -8,6 +8,8 @@ let books = books().filter(|b| b.copies > 0).to_vec(&db)?;
 ```
 
 Calls return their result, without `.await`. Several transactions can write at the same time. When two change the same rows, `db.write` runs one of them again.
+
+It also runs in a browser, as WebAssembly for `wasm32-unknown-unknown`, with the database in memory.
 
 ## Settings
 

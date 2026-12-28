@@ -11,7 +11,7 @@ Your queries look the same on all four. What differs is where the database runs,
 | `returning` | yes | no | yes | no |
 | Upsert on other unique columns | yes | no | yes | no |
 | `#[test]` with its own database | yes | yes | yes | no |
-| Tested on | 3.55, compiled in | 0.2.1 | 13 and 18 | 8.4 |
+| Tested on | 3.55, compiled in | 0.2.2 | 13 and 18 | 8.4 |
 
 MariaDB isn't supported.
 

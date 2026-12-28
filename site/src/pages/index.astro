@@ -36,7 +36,7 @@ const struct = (name: string) => schema.replaceAll('\r\n', '\n').split('\n\n').f
 const sample = (text: string) => text.replaceAll('\r\n', '\n').match(/```rust(?:,ignore)?\n([^]*?)```/)![1].trimEnd();
 const databases = [
   ['SQLite', 'In your program', '3.55, compiled in', 'sqlite'],
-  ['TrixDB', 'In your program', '0.2.1', 'trixdb'],
+  ['TrixDB', 'In your program', '0.2.2', 'trixdb'],
   ['Postgres', 'On a server, with .await', '13 and 18', 'postgres'],
   ['MySQL', 'On a server, with .await', '8.4', 'mysql'],
 ];
