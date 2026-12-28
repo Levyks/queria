@@ -10,4 +10,4 @@
 - There are no window functions, unions or common table expressions. Use [raw SQL](functions.md#raw-sql).
 - Some mistakes only appear when a query runs, such as a database that doesn't match the structs. `check_schema` finds that at the start.
 
-Queria doesn't track changes and doesn't load anything lazily. That isn't a limit to be lifted: you always see where a query is sent.
+Queria doesn't track changes and doesn't load anything lazily, unlike [EF Core](from-ef-core.md), which inspired it. That isn't a limit to be lifted: you always see where a query is sent.

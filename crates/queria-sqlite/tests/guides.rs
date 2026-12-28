@@ -61,7 +61,7 @@ fn samples_compile() {
                 let values = VARIABLES;
                 writeln!(
                     program,
-                    "#[queries]\nfn {place}({values}) -> Result<()> {{\n{code}\n;\nOk(())\n}}"
+                    "mod {place} {{\nuse super::*;\n#[queries]\nfn sample({values}) -> Result<()> {{\n{code}\n;\nOk(())\n}}\n}}"
                 )
             };
         }

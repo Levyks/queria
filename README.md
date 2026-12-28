@@ -29,6 +29,9 @@ fn search(db: &Db, title: Option<&str>, only_free: bool) -> Result<Vec<Found>> {
 
 That sends one SQL statement. `Found` is a struct made from the `select`.
 
+It is inspired by LINQ and Entity Framework Core. If you know those, start with
+[Coming from EF Core](https://github.com/Levyks/queria/blob/main/docs/from-ef-core.md).
+
 - **Checked by the compiler.** A wrong column, a wrong type, a missing required field or a function that the
   database lacks doesn't compile.
 - **Your schema stays SQL.** Write migrations, and `queria generate` writes the structs.
@@ -71,6 +74,7 @@ An update or delete without a filter is an error, unless you say `.everything()`
 | | |
 |---|---|
 | [Your first queries](https://github.com/Levyks/queria/blob/main/docs/getting-started.md) | From an empty project to a joined query |
+| [Coming from EF Core](https://github.com/Levyks/queria/blob/main/docs/from-ef-core.md) | The same names side by side, and what works differently |
 | [Tables and migrations](https://github.com/Levyks/queria/blob/main/docs/tables.md) | `queria generate`, its settings, and your own types |
 | [Queries](https://github.com/Levyks/queria/blob/main/docs/queries.md) | Filters, links, joins, groups and results |
 | [Insert, update and delete](https://github.com/Levyks/queria/blob/main/docs/writing.md) | Also upserts, `set!` and `returning` |

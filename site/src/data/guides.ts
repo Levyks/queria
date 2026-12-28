@@ -3,6 +3,7 @@
 export const guides = [
   { title: 'Start', items: [
     ['getting-started', 'Your first queries', 'From an empty project to a joined query.'],
+    ['from-ef-core', 'Coming from EF Core', 'LINQ and Entity Framework Core for C# and .NET, side by side.'],
     ['tables', 'Tables and migrations', 'Write SQL, generate the structs, use your own types.'],
   ] },
   { title: 'Use', items: [
