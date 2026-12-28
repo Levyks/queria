@@ -1,0 +1,13 @@
+== search
+Book { id: 4, title: "The Sea, the Sea", author_id: 4, year: Some(1978), copies: 1 }
+== shelf
+Shelf { title: "Dom Casmurro", author: "Machado de Assis", out: 1 }
+Shelf { title: "The Hour of the Star", author: "Clarice Lispector", out: 1 }
+Shelf { title: "The Besieged City", author: "Clarice Lispector", out: 1 }
+== busy
+Busy { reader: "Ana", books: 2, next: 2027-01-05 }
+Busy { reader: "Rui", books: 2, next: 2027-01-08 }
+== arrivals
+2
+== renew
+2

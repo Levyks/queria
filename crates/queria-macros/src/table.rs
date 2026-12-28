@@ -2,6 +2,7 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
+use syn::visit_mut::{self, VisitMut};
 use syn::{Error, Field, Fields, Ident, ItemStruct, LitStr, Path, Result, Token, Type};
 
 use crate::adapter::runtime;
@@ -189,6 +190,7 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
 
     let idents: Vec<_> = columns.iter().map(|c| &c.ident).collect();
     let types: Vec<_> = columns.iter().map(|c| &c.ty).collect();
+    let inner_types = columns.iter().map(|c| type_from_inside(&c.ty));
     let visible: Vec<_> = columns.iter().map(|c| &c.vis).collect();
     let docs: Vec<_> = columns
         .iter()
@@ -280,7 +282,7 @@ pub fn expand(args: TokenStream, input: TokenStream) -> Result<TokenStream> {
         #[allow(non_camel_case_types, non_snake_case, dead_code, unused_imports)]
         #vis mod #function {
             use super::*;
-            #(pub type #idents = #types;)*
+            #(pub type #idents = #inner_types;)*
             #link_types
         }
 
@@ -460,6 +462,7 @@ fn expand_link(
     let one_name = plain(&one);
     let (module, key) = (format_ident!("{LINK}{one_name}"), format_ident!("{LINK_KEY}{one_name}"));
     let target_module = from_inside(sibling(row, "Types"));
+    let ty = type_from_inside(ty);
     let types = quote! {
         #inner use #target_module as #module;
         pub type #key = #ty;
@@ -484,6 +487,23 @@ fn from_inside(mut path: Path) -> Path {
         path.segments.insert(0, up.into());
     }
     path
+}
+
+/// The same for a type. Only paths that say where they start need it, as the module imports
+/// everything around it.
+fn type_from_inside(ty: &Type) -> Type {
+    struct Deeper;
+    impl VisitMut for Deeper {
+        fn visit_path_mut(&mut self, path: &mut Path) {
+            visit_mut::visit_path_mut(self, path);
+            if path.segments.first().is_some_and(|s| s.ident == "self" || s.ident == "super") {
+                *path = from_inside(path.clone());
+            }
+        }
+    }
+    let mut ty = ty.clone();
+    Deeper.visit_type_mut(&mut ty);
+    ty
 }
 
 fn is_option(ty: &Type) -> bool {

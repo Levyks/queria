@@ -1,0 +1,6 @@
+# Never built: only tells `queria generate` which adapter is used. The guides, the site and the
+# tests that check them use what it makes here.
+[package]
+name = "library"
+[dependencies]
+queria-sqlite = "0.2"

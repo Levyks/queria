@@ -773,3 +773,51 @@ fn part_of_a_list(_: Db) {
     assert_eq!(count(queria_sqlite::__private::test_database(STEPS)), 3);
     assert_eq!(count(queria_sqlite::__private::test_database(&STEPS[..1])), 2);
 }
+
+/// Types of columns can be named from where the table is, also in what `row!` makes of them.
+mod relative {
+    use queria_sqlite::prelude::*;
+    use tables::*;
+
+    #[derive(Clone, Debug, PartialEq, SqlType)]
+    pub struct Tag(pub String);
+
+    pub mod tables {
+        use queria_sqlite::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, SqlType)]
+        pub struct Id(pub i64);
+
+        #[table("shops")]
+        #[derive(Clone, Debug)]
+        pub struct Shop {
+            #[key]
+            pub id: self::Id,
+            pub tag: Option<super::Tag>,
+        }
+
+        #[table("sales")]
+        #[derive(Clone, Debug)]
+        pub struct Sale {
+            #[key]
+            pub id: i64,
+            #[belongs_to(Shop)]
+            pub shop_id: self::Id,
+        }
+    }
+
+    #[queries]
+    #[queria_sqlite::test]
+    fn columns(db: Db) {
+        sql("CREATE TABLE shops (id INTEGER PRIMARY KEY, tag TEXT);
+             CREATE TABLE sales (id INTEGER PRIMARY KEY, shop_id INTEGER NOT NULL)")
+        .execute(&db)
+        .unwrap();
+        let tag = Tag("new".to_owned());
+        insert!(Shop { id: Id(7), tag: &tag }).run(&db).unwrap();
+        insert!(Sale { id: 1, shop_id: Id(7) }).run(&db).unwrap();
+        let sale =
+            sales().select(|s| row!(Sold { s.shop_id, tag: s.shop().tag })).one(&db).unwrap();
+        assert_eq!((sale.shop_id, sale.tag), (Id(7), Some(tag)));
+    }
+}

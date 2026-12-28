@@ -353,6 +353,9 @@ impl Queries {
                 let (rows, may_be_empty) = match &rows[..] {
                     [Source::Group { rows, .. }] => (rows.clone(), false),
                     [Source::Totals(rows)] => (rows.clone(), true),
+                    // Only a link to many rows has these methods, and it is named like the
+                    // function of their table.
+                    [Source::Link { name, .. }] => (vec![Source::table(name.clone().into())], true),
                     [_] => (rows, true),
                     _ => return None,
                 };

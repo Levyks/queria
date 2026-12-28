@@ -36,8 +36,11 @@ mod q {
                 row!(Summary {
                     m.id,
                     street: m.r#box().street,
-                    failed: i64 = m.changes().filter(|c| c.state == State::Failed).count(),
-                    last: Option<State> = m.changes().order_by_desc(|c| c.seq).first(|c| c.state),
+                    failed: m.changes().filter(|c| c.state == State::Failed).count(),
+                    last: m.changes().order_by_desc(|c| c.seq).first(|c| c.state),
+                    most: m.changes().max(|c| c.attempts),
+                    delivery: m.changes().min(|c| c.delivery),
+                    all: i64 = m.changes().count(),
                 })
             })
             .to_vec(db)
@@ -89,18 +92,21 @@ fn links(db: Db) {
         q::streets(&db).unwrap(),
         [(4, street("Oak")), (3, street("Elm")), (2, street("Elm")), (1, street("Oak"))]
     );
-    let summary = |id: &str, street: Option<&str>, failed, last| Summary {
+    let summary = |id: &str, street: Option<&str>, failed, last, most| Summary {
         id: id.into(),
         street: street.map(Into::into),
         failed,
         last,
+        most,
+        delivery: None,
+        all: if most.is_some() { 2 } else { 0 },
     };
     assert_eq!(
         q::summaries(&db).unwrap(),
         [
-            summary("m1", Some("Oak"), 1, Some(State::Sent)),
-            summary("m2", Some("Elm"), 1, Some(State::Pending)),
-            summary("m3", None, 0, None),
+            summary("m1", Some("Oak"), 1, Some(State::Sent), Some(3)),
+            summary("m2", Some("Elm"), 1, Some(State::Pending), Some(1)),
+            summary("m3", None, 0, None, None),
         ]
     );
 }

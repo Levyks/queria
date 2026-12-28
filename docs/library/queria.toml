@@ -1,0 +1,2 @@
+[types]
+"loans.state" = "super::LoanState"
