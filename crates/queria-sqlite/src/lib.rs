@@ -40,7 +40,7 @@ pub use queria::Json;
 pub use queria::{
     Assign, Case, Constraint, DatabaseError, Error, ErrorKind, FromRow, Insert, Kind, Migration,
     Mismatch, Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert, Value, insert,
-    queries, row, sql_fn, table, test, upsert, value,
+    queries, row, set, sql_fn, table, test, upsert, value,
 };
 pub use rusqlite;
 
@@ -86,7 +86,8 @@ pub mod prelude {
     pub use crate::function::{DateFunctions, NumberFunctions, SqliteText, TextFunctions};
     pub use crate::{
         Col, Cond, Db, Expr, FromRow, Many, Query, ReadTx, Reader, Result, Selected, SqlEnum,
-        SqlType, WriteTx, Writer, case, insert, queries, row, sql, sql_fn, table, upsert, value,
+        SqlType, WriteTx, Writer, case, insert, queries, row, set, sql, sql_fn, table, upsert,
+        value,
     };
     #[cfg(feature = "json")]
     pub use {crate::function::JsonFunctions, queria::Json};

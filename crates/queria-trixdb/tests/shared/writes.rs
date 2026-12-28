@@ -38,6 +38,46 @@ fn upserts(db: Db) {
     assert_eq!((row.body.as_str(), row.created, row.updated), ("2", 10, 20));
 }
 
+/// The ways to say what an update changes, with values that are borrowed, as the closure of
+/// `write` can run again.
+#[test(MIGRATIONS)]
+#[queries]
+fn ways_to_update(db: Db) {
+    let (id, model) = ("m1".to_owned(), "x".to_owned());
+    let (asset_no, active) = (Some("7".to_owned()), false);
+    db.write(|tx| insert!(Meter { id: &id, model: &model, asset_no: &asset_no }).run(tx)).unwrap();
+    let one = || meters().filter(|m| m.id == &id);
+    let read = || one().select(|m| (m.model, m.asset_no, m.phases, m.active)).one(&db).unwrap();
+    assert_eq!(read(), (model.clone(), asset_no.clone(), 1, true));
+
+    let (model, asset_no) = ("y".to_owned(), Some("8".to_owned()));
+    db.write(|tx| {
+        one().update(tx, |m| set!(m { model: &model, asset_no: &asset_no, active }))?;
+        one().update_one(tx, |m| set!(m { phases: m.phases + 1 }))
+    })
+    .unwrap();
+    assert_eq!(read(), (model.clone(), asset_no.clone(), 2, false));
+
+    let phases = 5;
+    one().update(&db, |m| set!(m { phases, asset_no: None })).unwrap();
+    assert_eq!(read(), (model, None, 5, false));
+
+    let model = "z".to_owned();
+    db.write(|tx| {
+        one().update(tx, |m| {
+            m.model = &model;
+            m.phases -= 2;
+            if !active {
+                m.active = true;
+            }
+        })
+    })
+    .unwrap();
+    assert_eq!(read(), (model, None, 3, true));
+    // A literal can come first.
+    assert_eq!(meters().filter(|m| 3 == m.phases && 2 < m.phases).count(&db).unwrap(), 1);
+}
+
 #[test(MIGRATIONS)]
 #[queries]
 fn updates_and_deletes(db: Db) {

@@ -38,7 +38,7 @@ pub use queria::Json;
 pub use queria::{
     Assign, Case, Constraint, DatabaseError, Error, ErrorKind, FromRow, Insert, Kind, Migration,
     Mismatch, Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert, Value,
-    function, insert, queries, row, sql_fn, table, upsert, value,
+    function, insert, queries, row, set, sql_fn, table, upsert, value,
 };
 
 /// A condition on rows, such as `c.attempts >= 3`.
@@ -83,7 +83,8 @@ pub mod prelude {
     pub use crate::function::{DateFunctions, NumberFunctions, TextFunctions};
     pub use crate::{
         Col, Cond, Db, Expr, FromRow, Many, Query, ReadTx, Reader, Result, Selected, SqlEnum,
-        SqlType, WriteTx, Writer, case, insert, queries, row, sql, sql_fn, table, upsert, value,
+        SqlType, WriteTx, Writer, case, insert, queries, row, set, sql, sql_fn, table, upsert,
+        value,
     };
     #[cfg(feature = "json")]
     pub use queria::Json;

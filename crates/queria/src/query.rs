@@ -70,8 +70,9 @@ impl<T: Table> Query<T> {
 
     /// Changes the matching rows and returns how many there were.
     ///
-    /// Inside `#[queries]`, assign to the columns: `|c| { c.state = to; }`. Elsewhere,
-    /// return a list: `|c| [c.state.set(to)]`. The query needs a filter, or `everything`.
+    /// Name the columns with `set!`: `|c| set!(c { state: to, note: &note })`. Inside `#[queries]`
+    /// they can be assigned as well: `|c| { c.state = to; c.attempts += 1; }`. Both make a list
+    /// of `c.state.set(to)`. The query needs a filter, or `everything`.
     pub fn update<'a, D, I>(
         self,
         db: D,

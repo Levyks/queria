@@ -42,7 +42,7 @@ pub use queria::Json;
 pub use queria::{
     Assign, Case, Constraint, DatabaseError, Element, Error, ErrorKind, FromRow, Insert, Kind,
     Migration, Mismatch, Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert,
-    Value, insert, queries, row, sql_fn, table, test, upsert, value,
+    Value, insert, queries, row, set, sql_fn, table, test, upsert, value,
 };
 pub use tokio_postgres::Config;
 
@@ -90,7 +90,8 @@ pub mod prelude {
     };
     pub use crate::{
         Col, Cond, Db, Expr, FromRow, Many, Query, ReadTx, Reader, Result, Selected, SqlEnum,
-        SqlType, WriteTx, Writer, case, insert, queries, row, sql, sql_fn, table, upsert, value,
+        SqlType, WriteTx, Writer, case, insert, queries, row, set, sql, sql_fn, table, upsert,
+        value,
     };
     #[cfg(feature = "json")]
     pub use {crate::function::JsonFunctions, queria::Json};

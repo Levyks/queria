@@ -2,7 +2,9 @@ use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
-use syn::{Expr, FieldValue, Ident, Member, Pat, Path, Result, Token, braced, spanned::Spanned};
+use syn::{
+    Expr, ExprStruct, FieldValue, Ident, Member, Pat, Path, Result, Token, braced, spanned::Spanned,
+};
 
 mod keyword {
     syn::custom_keyword!(keep);
@@ -41,6 +43,29 @@ impl Parse for Insert {
         }
         Ok(Insert { table, fields, keep, list })
     }
+}
+
+/// `u { name: &name, admin }` becomes `[u.name.set(&name), u.admin.set(admin)]`.
+pub fn assignments(input: TokenStream) -> Result<TokenStream> {
+    let ExprStruct { path, fields, dot2_token, .. } = syn::parse2(input)?;
+    if let Some(dots) = dot2_token {
+        return Err(syn::Error::new(dots.span(), "name every column that changes"));
+    }
+    let mut seen = Vec::new();
+    let sets = fields.iter().map(|FieldValue { member, expr, .. }| {
+        let Member::Named(name) = member else {
+            return Err(syn::Error::new(member.span(), "expected a column name"));
+        };
+        if seen.contains(&name) {
+            return Err(syn::Error::new(name.span(), "this column is set twice"));
+        }
+        seen.push(name);
+        // On the value, so a wrong type is reported there.
+        let set = Ident::new("set", expr.span());
+        Ok(quote!(#path.#name.#set(#expr)))
+    });
+    let sets = sets.collect::<Result<Vec<_>>>()?;
+    Ok(quote!([#(#sets),*]))
 }
 
 pub fn expand(input: TokenStream, upsert: bool) -> Result<TokenStream> {

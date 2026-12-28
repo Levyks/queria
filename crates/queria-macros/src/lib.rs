@@ -61,7 +61,8 @@ pub fn row(_: TokenStream) -> TokenStream {
 /// Inserts rows: `insert!(Change { meter_id, state: Pending }).run(db)`, or
 /// `insert!(Change { meter_id: x.meter } for x in list).run(db)`.
 ///
-/// Leaving out a required column doesn't compile.
+/// `meter_id` alone is short for `meter_id: meter_id`. A value can be a reference, so there is no
+/// need to clone it. Leaving out a required column doesn't compile.
 #[proc_macro]
 pub fn insert(input: TokenStream) -> TokenStream {
     output(insert::expand(input.into(), false))
@@ -74,6 +75,15 @@ pub fn insert(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn upsert(input: TokenStream) -> TokenStream {
     output(insert::expand(input.into(), true))
+}
+
+/// Lists what an update changes: `users().filter(...).update(db, |u| set!(u { name: &name, admin }))`.
+///
+/// `admin` alone is short for `admin: admin`. A value can be a reference, or computed from the
+/// row: `attempts: u.attempts + 1`.
+#[proc_macro]
+pub fn set(input: TokenStream) -> TokenStream {
+    output(insert::assignments(input.into()))
 }
 
 /// Makes SQL functions callable in queries:

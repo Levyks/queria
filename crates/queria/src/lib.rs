@@ -55,5 +55,5 @@ pub use value::{Json, JsonType};
 pub use write::{Columns, Insert, InsertReturning, Upsert};
 
 pub use queria_macros::{
-    FromRow, SqlEnum, SqlType, insert, queries, row, sql_fn, table, test, upsert,
+    FromRow, SqlEnum, SqlType, insert, queries, row, set, sql_fn, table, test, upsert,
 };
