@@ -17,7 +17,6 @@ There is nothing to configure. If you open the database yourself, `Db::new(datab
 
 `db.strict_mysql()` turns off what TrixDB accepts beyond MySQL. Use it in tests of an app that also runs on MySQL.
 
-## What works differently
+## Migrations
 
-- `CREATE` and `ALTER` can't be undone, as on MySQL, so a migration that fails may leave part of its work.
-- MySQL has no `RETURNING`, and TrixDB follows it, so there is no `returning` here. `id` still returns the number of an `AUTO_INCREMENT` column.
+`CREATE` and `ALTER` can't be undone, as on MySQL, so a migration that fails may leave part of its work.
