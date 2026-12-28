@@ -1,0 +1,96 @@
+---
+// Real queries, and the SQL that each database gets for them.
+import { Code } from 'astro:components';
+import { codeLight, codeDark } from '../lib/code-theme.mjs';
+import { databases, lines, samples } from '../lib/samples';
+import { ticks } from '../lib/ticks';
+const themes = { light: codeLight as any, dark: codeDark as any };
+---
+<div class="explorer" data-shown={samples[0].id}>
+  <div class="tabs" role="tablist" aria-label="Queries">
+    {samples.map((s, i) => <button type="button" role="tab" data-query={s.id} aria-selected={i === 0} tabindex={i === 0 ? 0 : -1} aria-controls="shown">{s.title}</button>)}
+  </div>
+  <div class="body" id="shown" role="tabpanel">
+    <div class="rust">
+      <div class="head">Rust</div>
+      {samples.map((s, i) => (
+        <div data-of={s.id} hidden={i > 0}>
+          <div data-waits="false"><Code code={s.sync} lang="rust" themes={themes} defaultColor={false} /></div>
+          <div data-waits="true" hidden><Code code={s.async} lang="rust" themes={themes} defaultColor={false} /></div>
+          <p set:html={ticks(s.note)} />
+        </div>
+      ))}
+    </div>
+    <div class="sql">
+      <div class="head">
+        <span>SQL for</span>
+        <div class="choice" role="group" aria-label="Database">
+          {databases.map((d, i) => <button type="button" data-choose={d.id} data-waits={String(d.waits)} aria-pressed={i === 0}>{d.name}</button>)}
+        </div>
+      </div>
+      {samples.map((s, i) => (
+        <div data-of={s.id} hidden={i > 0}>
+          {databases.map((d, j) => <div data-db={d.id} hidden={j > 0}><Code code={lines(d.sql.get(s.id)!)} lang="sql" wrap themes={themes} defaultColor={false} /></div>)}
+          <div class="result"><span>Result, run on SQLite</span><code>{s.result}</code></div>
+        </div>
+      ))}
+    </div>
+  </div>
+</div>
+
+<style>
+  .explorer { border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); overflow: hidden; }
+  .tabs { display: flex; gap: 2px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--sunken); overflow-x: auto; scrollbar-width: none; }
+  .tabs button { padding: 7px 13px; border: 0; border-radius: 7px; background: none; font-size: 0.94rem; color: var(--muted); white-space: nowrap; }
+  .tabs button:hover { color: var(--text); }
+  .tabs button[aria-selected='true'] { background: var(--surface); color: var(--text); font-weight: 550; box-shadow: 0 0 0 1px var(--line); }
+  .body { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); min-height: 440px; }
+  .rust { border-right: 1px solid var(--line); }
+  .head { display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px 0 22px; font-size: 0.86rem; color: var(--muted); }
+  .choice { display: flex; gap: 2px; margin-left: auto; padding: 2px; border-radius: 8px; background: var(--hover); }
+  .choice button { padding: 3px 10px; border: 0; border-radius: 6px; background: none; font-size: 0.84rem; color: var(--muted); }
+  .choice button:hover { color: var(--text); }
+  .choice button[aria-pressed='true'] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
+  .explorer :global(pre) { padding: 6px 22px 12px; font-size: 0.815rem; line-height: 1.68; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  .rust p { padding: 4px 22px 22px; max-width: 58ch; font-size: 0.92rem; color: var(--muted); }
+  .rust p :global(code) { color: var(--text); font-size: 0.9em; }
+  .sql { display: flex; flex-direction: column; min-width: 0; }
+  .sql > [data-of] { display: flex; flex-direction: column; flex: 1; }
+  .result { margin-top: auto; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--sunken); }
+  .result span { display: block; margin-bottom: 6px; font-size: 0.84rem; color: var(--muted); }
+  .result code { display: block; font-size: 0.8rem; line-height: 1.6; white-space: pre-wrap; }
+  @media (max-width: 860px) {
+    .body { grid-template-columns: minmax(0, 1fr); }
+    .rust { border-right: 0; border-bottom: 1px solid var(--line); }
+  }
+  @media (max-width: 460px) {
+    .head { padding-left: 16px; }
+    .choice button { padding: 3px 7px; }
+    .explorer :global(pre), .rust p, .result { padding-inline: 16px; }
+  }
+</style>
+
+<script>
+  for (const box of document.querySelectorAll<HTMLElement>('.explorer')) {
+    const all = <T extends HTMLElement>(what: string) => [...box.querySelectorAll<T>(what)];
+    const tabs = all<HTMLButtonElement>('[data-query]');
+    const choose = (tab: HTMLButtonElement) => {
+      for (const t of tabs) (t.setAttribute('aria-selected', String(t === tab)), (t.tabIndex = t === tab ? 0 : -1));
+      for (const part of all('[data-of]')) part.hidden = part.dataset.of !== tab.dataset.query;
+    };
+    box.addEventListener('click', (e) => {
+      const button = (e.target as Element).closest('button');
+      if (button?.dataset.query) choose(button);
+      if (!button?.dataset.choose) return;
+      for (const b of all('[data-choose]')) b.setAttribute('aria-pressed', String(b === button));
+      for (const part of all('[data-db]')) part.hidden = part.dataset.db !== button.dataset.choose;
+      for (const part of all('.rust [data-waits]')) part.hidden = part.dataset.waits !== button.dataset.waits;
+    });
+    box.querySelector('.tabs')!.addEventListener('keydown', (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[(e as KeyboardEvent).key];
+      if (!step) return;
+      const next = tabs[(tabs.findIndex((t) => t.tabIndex === 0) + step + tabs.length) % tabs.length];
+      (choose(next), next.focus());
+    });
+  }
+</script>

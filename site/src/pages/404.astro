@@ -1,0 +1,15 @@
+---
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import Mark from '../components/Mark.astro';
+import { url } from '../lib/url';
+---
+<Base title="Page not found">
+  <main id="main" class="wrap">
+    <Mark height={96} />
+    <h1>There is no page here</h1>
+    <p>Try the <a href={url('guides/getting-started/')}>guides</a>, or search with Ctrl K.</p>
+  </main>
+  <Footer />
+</Base>
+<style>main { padding: 72px 0 40px; } h1 { margin-top: 24px; } p { margin-top: 12px; color: var(--muted); }</style>

@@ -1,0 +1,44 @@
+---
+import { Code } from 'astro:components';
+import { codeLight, codeDark } from '../lib/code-theme.mjs';
+interface Props { code: string; lang?: string; name?: string; clamp?: number }
+const { code, lang = 'rust', name, clamp = 34 } = Astro.props;
+const lines = code.split('\n').length;
+const long = lines > clamp + 6;
+---
+<div class="source" data-long={long || undefined} style={`--clamp:${clamp}`}>
+  <div class="head">
+    <span>{name ?? lang}</span>
+    <button type="button" data-copy>Copy</button>
+  </div>
+  <div class="scroll"><Code code={code} lang={lang as any} themes={{ light: codeLight as any, dark: codeDark as any }} defaultColor={false} /></div>
+  {long && <button type="button" class="more" data-more>Show all {lines} lines</button>}
+</div>
+
+<style>
+  .source { position: relative; background: var(--surface); }
+  .head { display: flex; justify-content: space-between; align-items: center; padding: 10px 10px 0 20px; font: 0.8rem var(--mono); color: var(--muted); }
+  .head button, .more { border: 0; background: none; padding: 4px 10px; border-radius: 5px; font: 500 0.82rem var(--sans); color: var(--muted); }
+  .head button:hover, .more:hover { background: var(--hover); color: var(--text); }
+  .scroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  .source :global(pre) { padding: 8px 20px 20px; font-size: 0.845rem; line-height: 1.65; min-width: max-content; outline: none; }
+  [data-long]:not([data-open]) .scroll { max-height: calc(var(--clamp) * 1.4em); overflow-y: hidden; mask-image: linear-gradient(#000 calc(100% - 90px), transparent); }
+  .more { position: absolute; left: 10px; bottom: 10px; color: var(--text); background: var(--hover); }
+  [data-open] .more { position: static; margin: 0 0 12px 12px; }
+</style>
+
+<script>
+  document.addEventListener('click', async (e) => {
+    const button = (e.target as Element).closest<HTMLButtonElement>('[data-copy],[data-more]');
+    const box = button?.closest<HTMLElement>('.source');
+    if (!button || !box) return;
+    if (button.matches('[data-more]')) {
+      const open = box.toggleAttribute('data-open');
+      button.textContent = open ? 'Show less' : `Show all ${box.querySelectorAll('.line').length} lines`;
+      return;
+    }
+    await navigator.clipboard.writeText(box.querySelector('code')!.textContent!);
+    button.textContent = 'Copied';
+    setTimeout(() => (button.textContent = 'Copy'), 1400);
+  });
+</script>

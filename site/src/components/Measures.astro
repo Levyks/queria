@@ -1,0 +1,17 @@
+---
+import type { Measure } from '../data/measures';
+interface Props { title: string; items: Measure[] }
+const { title, items } = Astro.props;
+---
+<table>
+  <caption>{title}</caption>
+  <tbody>{items.map((m) => <tr><th scope="row">{m.name}<small>{m.note}</small></th><td>{m.value ?? <span>Not measured yet</span>}</td></tr>)}</tbody>
+</table>
+<style>
+  table { width: 100%; border-collapse: collapse; }
+  caption { text-align: left; font-weight: 600; font-size: 1.1rem; padding-bottom: 10px; }
+  th, td { padding: 12px 0; border-top: 1px solid var(--line); text-align: left; font-weight: 500; vertical-align: baseline; }
+  td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; padding-left: 16px; }
+  small { display: block; font-size: 0.86rem; font-weight: 400; color: var(--muted); }
+  span { color: var(--muted); font-weight: 400; font-size: 0.92rem; }
+</style>

@@ -1,0 +1,96 @@
+---
+import Base from './Base.astro';
+import Footer from '../components/Footer.astro';
+interface Props { title: string; description?: string; section: string; groups: { title: string; items: { href: string; name: string }[] }[]; headings?: { slug: string; text: string; depth: number }[] }
+const { title, description, section, groups, headings = [] } = Astro.props;
+const here = Astro.url.pathname.replace(/\/?$/, '/');
+const toc = headings.filter((h) => h.depth === 2 || h.depth === 3);
+---
+<Base title={title} description={description} section={section}>
+  <div class="wrap frame" data-toc={toc.length > 1 || undefined}>
+    <details class="side" open data-section={section}>
+      <summary>{title}</summary>
+      <nav aria-label={section}>
+        {groups.map((g) => (
+          <div>
+            {g.title && <h2>{g.title}</h2>}
+            <ul>{g.items.map((i) => <li><a href={i.href} aria-current={i.href === here ? 'page' : undefined}>{i.name}</a></li>)}</ul>
+          </div>
+        ))}
+      </nav>
+    </details>
+    <script is:inline>
+      // Before the first paint: the menu stays where the reader left it, and moves
+      // only when the current page would be out of sight.
+      {
+        const side = document.querySelector('.side');
+        const key = `menu-${side.dataset.section}`;
+        side.scrollTop = Number(sessionStorage.getItem(key));
+        const now = side.querySelector('[aria-current]');
+        if (now) {
+          const box = side.getBoundingClientRect(), at = now.getBoundingClientRect();
+          if (at.top < box.top + 8 || at.bottom > box.bottom - 8) side.scrollTop += at.top - box.top - side.clientHeight / 2;
+        }
+        addEventListener('pagehide', () => sessionStorage.setItem(key, side.scrollTop));
+      }
+    </script>
+    <main id="main"><slot /></main>
+    {toc.length > 1 && (
+      <aside class="toc"><nav aria-label="On this page">
+        <h2>On this page</h2>
+        <ul>{toc.map((h) => <li data-depth={h.depth}><a href={`#${h.slug}`}>{h.text}</a></li>)}</ul>
+      </nav></aside>
+    )}
+  </div>
+  <Footer />
+</Base>
+
+<style>
+  .frame { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 56px; align-items: start; }
+  .frame[data-toc] { grid-template-columns: 210px minmax(0, 1fr) 190px; }
+  .side { position: sticky; top: var(--bar); max-height: calc(100vh - var(--bar)); overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none; margin-left: -12px; padding: 34px 8px 40px 0; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  summary { display: none; }
+  .side h2, .toc h2 { font-size: 0.86rem; font-weight: 600; letter-spacing: 0; margin-bottom: 6px; }
+  .side h2 { padding-left: 12px; }
+  .side div + div { margin-top: 24px; }
+  ul { list-style: none; padding: 0; }
+  .side a { display: block; padding: 5px 12px; border-radius: 6px; font-size: 0.92rem; color: var(--muted); text-decoration: none; }
+  .side a:hover { background: var(--sunken); color: var(--text); }
+  .side a[aria-current] { background: var(--hover); color: var(--text); }
+  main { min-width: 0; padding: 40px 0 0; }
+  [data-toc] main { max-width: 780px; }
+  .toc { position: sticky; top: var(--bar); padding: 44px 0; max-height: calc(100vh - var(--bar)); overflow-y: auto; scrollbar-width: none; }
+  .toc a { display: block; padding: 3px 0; font-size: 0.85rem; line-height: 1.4; color: var(--muted); text-decoration: none; }
+  .toc a:hover, .toc a[data-here] { color: var(--text); }
+  .toc [data-depth='3'] a { padding-left: 12px; }
+  @media (max-width: 1120px) { .frame[data-toc] { grid-template-columns: 210px minmax(0, 1fr); } .toc { display: none; } }
+  @media (max-width: 800px) {
+    .frame, .frame[data-toc] { display: block; }
+    /* The page scrolls here, so nothing of the menu may keep a finger. */
+    .side { position: static; max-height: none; overflow: visible; overscroll-behavior: auto; margin: 16px 0 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
+    .side nav { padding: 6px 6px 18px; }
+    summary { display: block; padding: 10px 18px; font-weight: 550; cursor: pointer; }
+    summary::after { content: 'Menu'; float: right; font-weight: 400; color: var(--muted); }
+    main { padding-top: 28px; }
+  }
+</style>
+
+<script>
+  // The menu is a closed drawer on a phone.
+  const side = document.querySelector<HTMLDetailsElement>('.side');
+  const narrow = matchMedia('(max-width: 800px)');
+  const fold = () => side && (side.open = !narrow.matches);
+  narrow.addEventListener('change', fold);
+  fold();
+
+  const links = new Map([...document.querySelectorAll<HTMLAnchorElement>('.toc a')].map((a) => [a.hash.slice(1), a]));
+  if (links.size) {
+    const heads = [...links.keys()].map((id) => document.getElementById(id)!).filter(Boolean);
+    const mark = () => {
+      const now = heads.findLast((h) => h.getBoundingClientRect().top < 120) ?? heads[0];
+      links.forEach((a, id) => a.toggleAttribute('data-here', id === now?.id));
+    };
+    addEventListener('scroll', mark, { passive: true });
+    mark();
+  }
+</script>

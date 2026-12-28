@@ -14,7 +14,9 @@ A file is opened with a write-ahead log and with foreign keys checked. A call wa
 `open_with` runs for every connection, so your own settings go there:
 
 ```rust
-let db = Db::open_with("library.db", |c| c.execute_batch("PRAGMA synchronous = FULL"))?;
+let db = Db::open_with("library.db", |c| {
+    c.execute_batch("PRAGMA synchronous = FULL")
+})?;
 ```
 
 `c` is a connection of `rusqlite`, which is `queria_sqlite::rusqlite` too. With its feature `functions`, you can add SQL functions written in Rust there, and name them with `sql_fn!`.

@@ -1,0 +1,87 @@
+/* The same look as the site of sagui, with an accent of its own. */
+:root {
+  --page: #fcfcfd;
+  --surface: #ffffff;
+  --sunken: #f4f4f7;
+  --hover: #ececf1;
+  --line: #e3e3e8;
+  --line-strong: #c3c4ce;
+  --text: #17171b;
+  --muted: #60616b;
+  --accent: #0b7a6e;
+  --accent-soft: #d2efe9;
+  --primary: #202024;
+  --on-primary: #ffffff;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 12px 32px -12px rgb(0 0 0 / 0.18);
+  --sans: 'Schibsted Grotesk Variable', system-ui, sans-serif;
+  --mono: 'Commit Mono', ui-monospace, Consolas, monospace;
+  --bar: 60px;
+  --wide: 1240px;
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  --page: #18181d;
+  --surface: #1f1f25;
+  --sunken: #131317;
+  --hover: #2a2a32;
+  --line: #33333a;
+  --line-strong: #4a4a56;
+  --text: #f6f6fa;
+  --muted: #b1b0bd;
+  --accent: #74d8c8;
+  --accent-soft: #204a44;
+  --primary: #f3f3fa;
+  --on-primary: #19191f;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 16px 40px -12px rgb(0 0 0 / 0.6);
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-padding-top: calc(var(--bar) + 24px); -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 400 1rem/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+h1, h2, h3, h4, p, ul, ol, dl, figure, pre { margin: 0; }
+h1, h2, h3, h4 { font-weight: 600; line-height: 1.2; letter-spacing: -0.012em; text-wrap: balance; }
+p { text-wrap: pretty; }
+a { color: inherit; text-decoration-color: var(--line-strong); text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-color: currentColor; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+code, pre, kbd { font-family: var(--mono); font-feature-settings: 'liga' 0; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+::selection { background: var(--accent-soft); }
+img { max-width: 100%; }
+[hidden] { display: none !important; }
+
+.wrap { width: min(100% - 40px, var(--wide)); margin-inline: auto; }
+.muted { color: var(--muted); }
+.skip { position: absolute; left: -9999px; }
+.skip:focus { left: 16px; top: 12px; z-index: 50; background: var(--surface); padding: 6px 12px; }
+
+.button {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 40px; padding: 0 16px;
+  border: 1px solid var(--line-strong); border-radius: 7px;
+  background: var(--surface); font-weight: 500; text-decoration: none; white-space: nowrap;
+}
+.button:hover { background: var(--hover); }
+.button.primary { background: var(--primary); color: var(--on-primary); border-color: transparent; }
+.button.primary:hover { opacity: 0.88; }
+
+/* Code, highlighted at build time in both themes. */
+.astro-code { background: transparent !important; }
+.astro-code, .astro-code span { color: var(--shiki-light); }
+[data-theme='dark'] .astro-code, [data-theme='dark'] .astro-code span { color: var(--shiki-dark); }
+
+@media (max-width: 620px) { :root { --bar: 92px; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+  a, button, .button { transition: background-color 0.12s, color 0.12s, border-color 0.12s, opacity 0.12s; }
+}

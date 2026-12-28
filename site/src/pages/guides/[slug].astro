@@ -1,0 +1,33 @@
+---
+import { getCollection, render } from 'astro:content';
+import Docs from '../../layouts/Docs.astro';
+import { guides } from '../../data/guides';
+import { url } from '../../lib/url';
+export async function getStaticPaths() {
+  const all = await getCollection('guides');
+  return guides.flatMap((g) => g.items).map((item) => ({ params: { slug: item.slug }, props: { item, entry: all.find((e) => e.id === item.slug)! } }));
+}
+const { item, entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const order = guides.flatMap((g) => g.items);
+const at = order.findIndex((i) => i.slug === item.slug);
+const [before, after] = [order[at - 1], order[at + 1]];
+const groups = guides.map((g) => ({ title: g.title, items: g.items.map((i) => ({ href: url(`guides/${i.slug}/`), name: i.title })) }));
+---
+<Docs title={item.title} description={item.note} section={item.slug === 'databases' ? 'databases' : 'guides'} groups={groups} headings={headings}>
+  <article class="prose"><Content /></article>
+  <nav class="next" aria-label="More guides">
+    {before && <a href={url(`guides/${before.slug}/`)}><small>Before</small>{before.title}</a>}
+    {after && <a class="after" href={url(`guides/${after.slug}/`)}><small>Next</small>{after.title}</a>}
+  </nav>
+</Docs>
+<style is:global>
+  @import '../../styles/prose.css';
+</style>
+<style>
+  .next { display: flex; gap: 16px; margin-top: 72px; padding-top: 20px; border-top: 1px solid var(--line); }
+  .next a { font-weight: 550; text-decoration: none; }
+  .next a:hover { color: var(--accent); }
+  .after { margin-left: auto; text-align: right; }
+  small { display: block; font-weight: 400; color: var(--muted); }
+</style>

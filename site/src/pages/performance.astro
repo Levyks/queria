@@ -1,0 +1,33 @@
+---
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import Measures from '../components/Measures.astro';
+import { others, reads, writes } from '../data/measures';
+import { url } from '../lib/url';
+const file = (path: string) => `https://github.com/Levyks/queria/blob/main/${path}`;
+---
+<Base title="Speed" section="performance">
+  <main id="main" class="wrap">
+    <h1>Speed</h1>
+    <p class="lead">What Queria adds to a call, next to the same statement without it.</p>
+    <div class="numbers"><Measures title="SQLite, reading" items={reads} /><Measures title="SQLite, writing" items={writes} /><Measures title="Other databases" items={others} /></div>
+    <h2>Where the time goes</h2>
+    <p>About a microsecond of each call is building the query and writing its SQL. That text isn't cached. The same query always gives the same text, so the database keeps its plan and only runs it.</p>
+    <p>Inserting a list is as fast as by hand, because the statement is prepared once and run for each row.</p>
+    <p>On a server the network decides, so what counts is how often a call waits for it. <a href={url('guides/postgres/#trips-to-the-server')}>Queria waits as little as it can</a>, and a test counts the trips. Postgres itself hasn't been timed yet.</p>
+    <h2>How it was measured</h2>
+    <p>In December 2026, on one Windows 11 laptop that was busy with other work, as release builds. Each number is the best of many short rounds, which leaves out most of what else the computer did. By hand means <code>rusqlite</code> with prepared statements and the same settings.</p>
+    <p>Repeat it with <code>cargo run --release -p queria-sqlite --example sqlite_speed</code>. <a href={file('crates/queria-sqlite/examples/sqlite_speed.rs')}>Its code</a> shows what is compared.</p>
+  </main>
+  <Footer />
+</Base>
+<style>
+  main { padding-top: 56px; }
+  h1 { font-size: clamp(2.1rem, 4.4vw, 3rem); letter-spacing: -0.03em; }
+  .lead { margin-top: 12px; font-size: 1.12rem; color: var(--muted); }
+  .numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 48px 56px; align-items: start; margin-top: 48px; }
+  h2 { margin-top: 72px; font-size: 1.4rem; }
+  h2 ~ p { margin-top: 12px; max-width: 68ch; color: var(--muted); }
+  h2 + p { margin-top: 12px; }
+  code { font-size: 0.9em; color: var(--text); }
+</style>

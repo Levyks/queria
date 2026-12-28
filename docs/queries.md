@@ -97,7 +97,7 @@ let shelf = books()
 To load rows with their children, use `with_many`. It sends two statements, however many rows there are:
 
 ```rust
-let with_loans = books().with_many(|b| b.loans()).to_vec(db)?;     // Vec<(Book, Vec<Loan>)>
+let with_loans: Vec<(Book, Vec<Loan>)> = books().with_many(|b| b.loans()).to_vec(db)?;
 ```
 
 ## Choose what comes back
@@ -105,8 +105,9 @@ let with_loans = books().with_many(|b| b.loans()).to_vec(db)?;     // Vec<(Book,
 Without `select`, you get whole rows. With it, you get what the closure returns:
 
 ```rust
-let titles = books().select(|b| b.title).to_vec(db)?;                      // Vec<String>
-let pairs = books().select(|b| (b.title, b.author().name)).to_vec(db)?;    // Vec<(String, String)>
+let titles: Vec<String> = books().select(|b| b.title).to_vec(db)?;
+let pairs: Vec<(String, String)> =
+    books().select(|b| (b.title, b.author().name)).to_vec(db)?;
 ```
 
 `row!(Name { … })` makes a struct from the fields. The same name twice in one `#[queries]` module means the same struct. If the macro can't tell the type of a field, the error asks you to write it: `total: i64 = …`. Your own structs work as well.

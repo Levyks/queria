@@ -1,0 +1,170 @@
+---
+import Base from '../layouts/Base.astro';
+import Footer from '../components/Footer.astro';
+import Explorer from '../components/Explorer.astro';
+import Install from '../components/Install.astro';
+import Measures from '../components/Measures.astro';
+import Source from '../components/Source.astro';
+import { reads, writes } from '../data/measures';
+import { ticks } from '../lib/ticks';
+import { url } from '../lib/url';
+import migration from '../../../docs/library/migrations/V1__library.sql?raw';
+import schema from '../../../docs/library/src/schema.rs?raw';
+import transactions from '../../../docs/transactions.md?raw';
+import testing from '../../../docs/testing.md?raw';
+
+// What the compiler says, from the tests that check it.
+const said = import.meta.glob('../../../crates/queria-trixdb/tests/ui/*.stderr', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+/** The message, and the line of code it is about with what is marked there. */
+const mistake = (file: string) => {
+  const lines = said[`../../../crates/queria-trixdb/tests/ui/${file}.stderr`].replaceAll('\r\n', '\n').split('\n');
+  const title = lines[0].replace(/^error(\[\w+\])?: (evaluation panicked: )?/, '');
+  const start = lines.findIndex((line) => /^\d+ \|/.test(line));
+  const indent = lines[start].match(/^\d+ \| */)![0].length;
+  // The label of a check at compile time only says that it failed.
+  const mark = lines[start + 1].slice(indent).replace(/ evaluation of .*/, '');
+  return { title, code: lines[start].slice(indent), mark };
+};
+const mistakes = [
+  { ...mistake('unknown_column'), why: 'A column that does not exist' },
+  { ...mistake('wrong_type'), why: 'A value of the wrong type' },
+  { ...mistake('missing_column'), why: 'An insert without a required column' },
+  { ...mistake('write_in_read'), why: 'Writing in a transaction that only reads' },
+];
+const table = (name: string) => migration.replaceAll('\r\n', '\n').split('\n\n').find((t) => t.includes(`TABLE ${name} `))!.trim();
+const struct = (name: string) => schema.replaceAll('\r\n', '\n').split('\n\n').find((t) => t.includes(`pub struct ${name} `))!;
+const sample = (text: string) => text.replaceAll('\r\n', '\n').match(/```rust(?:,ignore)?\n([^]*?)```/)![1].trimEnd();
+const databases = [
+  ['SQLite', 'In your program', '3.55, compiled in', 'sqlite'],
+  ['TrixDB', 'In your program', '0.2.1', 'trixdb'],
+  ['Postgres', 'On a server, with .await', '13 and 18', 'postgres'],
+  ['MySQL', 'On a server, with .await', '8.4', 'mysql'],
+];
+---
+<Base title="Queria">
+  <main id="main" class="wrap">
+    <header>
+      <h1>Queries in<br />plain&nbsp;Rust</h1>
+      <div>
+        <p>Queria turns filters, joins and updates written as ordinary closures into SQL, and checks them while you compile. For SQLite, Postgres, MySQL and TrixDB.</p>
+        <div class="go">
+          <a class="button primary" href={url('guides/getting-started/')}>Get started</a>
+          <Install />
+        </div>
+      </div>
+    </header>
+
+    <Explorer />
+    <p class="real">Not written by hand: a test runs these queries and records the SQL you see. It is only broken into lines here. TrixDB speaks the SQL of MySQL.</p>
+
+    <section>
+      <div class="intro">
+        <h2>Your schema stays SQL</h2>
+        <p>Write migrations. <code>queria generate</code> runs them on a real database, looks at the result, and writes the structs.</p>
+        <p>A foreign key becomes a link in both directions: <code>loan.book()</code> and <code>book.loans()</code>.</p>
+        <p><a href={url('guides/tables/')}>Tables and migrations</a></p>
+      </div>
+      <div class="pair">
+        <Source code={table('loans')} lang="sql" name="migrations/V1__library.sql" />
+        <Source code={struct('Loan')} name="src/schema.rs" />
+      </div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Mistakes don't compile</h2>
+        <p>The compiler knows your tables. It points at the column or value that is wrong, and says why. These messages come from Queria's own tests.</p>
+        <p>An update or delete that forgot its filter does compile, but is an error instead of an empty table.</p>
+      </div>
+      <ul class="mistakes">
+        {mistakes.map((m) => (
+          <li>
+            <h3>{m.why}</h3>
+            <pre tabindex="0"><code>{m.code}{'\n'}<b>{m.mark}</b></code></pre>
+            <p set:html={ticks(m.title)} />
+          </li>
+        ))}
+      </ul>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>You see where a query is sent</h2>
+        <p>Only a method that takes <code>db</code> or <code>tx</code> talks to the database. Nothing is tracked, and nothing loads when you read a field.</p>
+        <p>If another transaction gets in the way, <code>write</code> runs its closure again.</p>
+        <p><a href={url('guides/transactions/')}>Transactions</a></p>
+      </div>
+      <div class="box"><Source code={sample(transactions)} name="Lending a book" /></div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>A database for every test</h2>
+        <p>Each test gets its own, with your migrations applied. On SQLite and TrixDB it is a copy in memory. On Postgres it is a new database, dropped afterwards.</p>
+        <p><a href={url('guides/testing/')}>Testing guide</a></p>
+      </div>
+      <div class="box"><Source code={sample(testing)} name="tests" /></div>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>Four databases</h2>
+        <p>One crate for each. The queries look the same, and the compiler refuses what a database can't do.</p>
+        <p><a href={url('guides/databases/')}>How they differ</a></p>
+      </div>
+      <table class="facts">
+        <thead><tr><th>Database</th><th>Runs</th><th>Tested on</th></tr></thead>
+        <tbody>{databases.map(([name, where, version, slug]) => <tr><th scope="row"><a href={url(`guides/${slug}/`)}>{name}</a></th><td>{where}</td><td>{version}</td></tr>)}</tbody>
+      </table>
+    </section>
+
+    <section>
+      <div class="intro">
+        <h2>What it costs</h2>
+        <p>On SQLite, next to the same statements written by hand with <code>rusqlite</code>. Measured on one busy Windows laptop.</p>
+        <p><a href={url('performance/')}>All measurements</a></p>
+      </div>
+      <div class="numbers"><Measures title="Reading" items={reads} /><Measures title="Writing" items={writes} /></div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+<style>
+  header { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 32px 64px; align-items: end; padding: 76px 0 52px; }
+  h1 { font-size: clamp(2.5rem, 5.4vw, 4.1rem); line-height: 1.03; letter-spacing: -0.035em; font-weight: 620; }
+  header p { font-size: 1.14rem; line-height: 1.55; color: var(--muted); max-width: 48ch; }
+  .go { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .real { margin-top: 16px; font-size: 0.95rem; color: var(--muted); }
+  section { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 28px 56px; margin-top: 112px; }
+  h2 { font-size: 1.62rem; letter-spacing: -0.022em; }
+  .intro p { margin-top: 12px; color: var(--muted); }
+  .intro a { color: var(--text); font-weight: 500; }
+  .intro code { font-size: 0.88em; color: var(--text); }
+  .pair { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-self: start; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface); }
+  .pair > :global(* + *) { border-left: 1px solid var(--line); }
+  .box { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; align-self: start; }
+  .mistakes { list-style: none; padding: 0; }
+  .mistakes li + li { margin-top: 26px; padding-top: 24px; border-top: 1px solid var(--line); }
+  .mistakes h3 { font-size: 0.95rem; font-weight: 550; }
+  .mistakes pre { margin-top: 10px; font-size: 0.845rem; line-height: 1.5; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+  .mistakes b { color: var(--accent); font-weight: 400; }
+  .mistakes p :global(code) { color: var(--text); font-size: 0.9em; }
+  .mistakes p { margin-top: 8px; font-size: 0.94rem; color: var(--muted); }
+  .facts { width: 100%; border-collapse: collapse; align-self: start; }
+  .facts th, .facts td { padding: 12px 20px 12px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: baseline; font-weight: 400; }
+  .facts thead th { padding-top: 0; font-size: 0.88rem; color: var(--muted); }
+  .facts td { color: var(--muted); }
+  .facts a { font-weight: 500; }
+  .numbers { display: grid; grid-template-columns: 1fr 1fr; gap: 32px 48px; align-items: start; }
+  @media (max-width: 940px) {
+    header, section { grid-template-columns: minmax(0, 1fr); }
+    header { padding: 44px 0 36px; }
+    section { margin-top: 80px; }
+    .intro { max-width: 60ch; }
+  }
+  @media (max-width: 720px) {
+    .pair { grid-template-columns: minmax(0, 1fr); }
+    .pair > :global(* + *) { border-left: 0; border-top: 1px solid var(--line); }
+    .numbers { grid-template-columns: 1fr; }
+  }
+</style>

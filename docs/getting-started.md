@@ -57,7 +57,8 @@ fn main() -> Result<()> {
     db.migrate(MIGRATIONS)?;
     db.check_schema(TABLES)?;
 
-    let author_id = insert!(Author { name: "Clarice Lispector", country: "Brazil" }).id(&db)?;
+    let name = "Clarice Lispector";
+    let author_id = insert!(Author { name, country: "Brazil" }).id(&db)?;
     insert!(Book { title: "The Hour of the Star", author_id, year: 1977 }).run(&db)?;
 
     let found = books()

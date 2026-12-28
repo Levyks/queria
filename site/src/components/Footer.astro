@@ -1,0 +1,13 @@
+---
+import Mark from './Mark.astro';
+---
+<footer class="wrap">
+  <Mark height={28} />
+  <p>Queria is open source under the Apache 2.0 license. The name reads like “query”, and is Portuguese for “I wanted”.</p>
+  <a href="https://github.com/Levyks/queria">Source on GitHub</a>
+</footer>
+<style>
+  footer { display: flex; align-items: center; gap: 14px; margin-top: 120px; padding: 28px 0 44px; border-top: 1px solid var(--line); font-size: 0.9rem; color: var(--muted); }
+  a { margin-left: auto; white-space: nowrap; }
+  @media (max-width: 700px) { footer { flex-wrap: wrap; } a { margin-left: 0; } }
+</style>

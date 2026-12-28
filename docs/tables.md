@@ -60,10 +60,14 @@ The tool reads your `Cargo.toml` to find out which database you use:
 You can choose another place:
 
 ```powershell
-queria generate --docker mysql:8.4                          # needs --features mysql
-queria generate --server postgres://me@localhost/postgres   # in a new database, dropped afterwards
-queria generate --database library.db                       # runs nothing, only reads this one
+queria generate --docker mysql:8.4
+queria generate --server postgres://me@localhost/postgres
+queria generate --database library.db
 ```
+
+- `--docker` uses a new container, and removes it afterwards. For MySQL, install with `--features mysql`.
+- `--server` makes a new database on that server, and drops it afterwards.
+- `--database` doesn't run the migrations. It only reads the database as it is.
 
 ## Settings
 
@@ -116,8 +120,8 @@ The generated code names these crates, so add the ones it uses to your `Cargo.to
 The generated file lists the migrations, so a new one can't be forgotten:
 
 ```rust
-db.migrate(MIGRATIONS)?;        // runs the ones this database doesn't have
-db.check_schema(TABLES)?;       // optional: is this the database that the code expects?
+db.migrate(MIGRATIONS)?;     // runs the ones this database doesn't have
+db.check_schema(TABLES)?;    // optional: compares it with your structs
 ```
 
 - Several programs can start at once. One does the work, and the others wait.

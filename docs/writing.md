@@ -65,7 +65,9 @@ Every value can be a reference: `&String`, `&str`, `&Option<T>`, and `&YourType`
 
 ```rust
 db.write(|tx| {
-    authors().filter(|a| a.id == id).update(tx, |a| set!(a { name: &name, country: None }))
+    authors()
+        .filter(|a| a.id == id)
+        .update(tx, |a| set!(a { name: &name, country: None }))
 })?;
 ```
 
@@ -101,8 +103,9 @@ There, an upsert can also look at other unique columns than the key: `upsert!(â€
 ## See the SQL
 
 ```rust
-let statement = loans().filter(|l| l.id == id).update_sql(|l| set!(l { renewals: 0 }))?;
-let statements = insert!(Author { name: "Iris Murdoch" }).to_sql()?;     // a long list can need several
+let loan = loans().filter(|l| l.id == id);
+let statement = loan.update_sql(|l| set!(l { renewals: 0 }))?;
+let statements = insert!(Author { name: "Iris Murdoch" }).to_sql()?;
 ```
 
-`delete_sql` does the same for a delete.
+An insert gives a list, as many rows can need several statements. `delete_sql` does the same for a delete.

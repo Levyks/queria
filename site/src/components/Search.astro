@@ -1,0 +1,69 @@
+---
+import { url } from '../lib/url';
+---
+<dialog id="search" aria-label="Search">
+  <input type="search" placeholder="Search the guides" autocomplete="off" spellcheck="false" aria-controls="found" data-index={url('search.json')} />
+  <ul id="found"></ul>
+</dialog>
+
+<style>
+  dialog { width: min(600px, calc(100vw - 32px)); margin: 12vh auto auto; padding: 0; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); color: var(--text); box-shadow: var(--shadow); overflow: hidden; }
+  dialog::backdrop { background: rgb(0 0 0 / 0.32); }
+  input { width: 100%; height: 54px; padding: 0 20px; border: 0; background: none; font-size: 1.04rem; outline: none; }
+  input::-webkit-search-cancel-button { display: none; }
+  ul { list-style: none; margin: 0; padding: 0; max-height: 54vh; overflow-y: auto; }
+  ul:not(:empty) { border-top: 1px solid var(--line); padding: 6px; }
+  ul :global(a) { display: flex; gap: 12px; align-items: baseline; padding: 9px 14px; border-radius: 7px; text-decoration: none; }
+  ul :global(a small) { margin-left: auto; color: var(--muted); font-size: 0.82rem; white-space: nowrap; }
+  ul :global([aria-selected='true'] a) { background: var(--hover); }
+  ul :global(.none) { padding: 14px; color: var(--muted); }
+</style>
+
+<script>
+  type Entry = { title: string; where: string; href: string; words: string };
+  const box = document.getElementById('search') as HTMLDialogElement;
+  const input = box.querySelector('input')!;
+  const list = box.querySelector('ul')!;
+  let entries: Entry[] | undefined;
+  let at = 0;
+  const plain = (s: string) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+  function render() {
+    const words = plain(input.value).split(/\s+/).filter(Boolean);
+    const rank = (e: Entry) => {
+      const title = plain(e.title);
+      return words.every((w) => title.includes(w)) ? (title.startsWith(words[0]) ? 0 : 1) : words.every((w) => (title + ' ' + e.words).includes(w)) ? 2 : 9;
+    };
+    const found = words.length ? entries!.map((e) => [rank(e), e] as const).filter(([r]) => r < 9).sort((a, b) => a[0] - b[0]).slice(0, 12) : [];
+    list.replaceChildren(...found.map(([, e]) => {
+      const row = document.createElement('li');
+      const link = Object.assign(document.createElement('a'), { href: e.href, textContent: e.title });
+      link.append(Object.assign(document.createElement('small'), { textContent: e.where }));
+      row.append(link);
+      return row;
+    }));
+    if (words.length && !found.length) list.append(Object.assign(document.createElement('li'), { className: 'none', textContent: 'Nothing found' }));
+    move(0);
+  }
+  function move(to: number) {
+    const rows = [...list.children].filter((r) => !r.classList.contains('none'));
+    at = Math.max(0, Math.min(to, rows.length - 1));
+    rows.forEach((row, i) => row.setAttribute('aria-selected', String(i === at)));
+    rows[at]?.scrollIntoView({ block: 'nearest' });
+  }
+  async function open() {
+    if (box.open) return;
+    box.showModal();
+    input.select();
+    entries ??= await fetch(input.dataset.index!).then((r) => r.json());
+    render();
+  }
+  input.addEventListener('input', () => entries && render());
+  box.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') (e.preventDefault(), move(at + (e.key === 'ArrowDown' ? 1 : -1)));
+    if (e.key === 'Enter') (e.preventDefault(), list.querySelector<HTMLAnchorElement>('[aria-selected="true"] a')?.click());
+  });
+  box.addEventListener('click', (e) => { if (e.target === box || (e.target as Element).closest('a')) box.close(); });
+  document.addEventListener('click', (e) => { if ((e.target as Element).closest('[data-open-search]')) open(); });
+  document.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') (e.preventDefault(), open()); });
+</script>

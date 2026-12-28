@@ -12,8 +12,8 @@ Columns and expressions have methods for the common functions. Queria writes the
 | Anything | `coalesce`, `is_null`, `is_not_null`, `is_distinct_from`, `is_in`, `between` |
 
 ```rust
-let soon = loans().filter(|l| l.due.between(today, "2027-02-01".parse::<Date>().unwrap()));
-let by_month = soon
+let by_month = loans()
+    .filter(|l| l.due.between(today, jiff::civil::date(2027, 12, 31)))
     .group_by(|l| l.due.start_of_month())
     .select(|g| (g.key.clone(), g.count()))
     .to_vec(db)?;
@@ -25,7 +25,11 @@ In `contains` and the like, `%` and `_` have no special meaning.
 
 ```rust
 let labels = books()
-    .select(|b| case(b.copies == 0, "none left").when(b.copies == 1, "last one").otherwise("free"))
+    .select(|b| {
+        case(b.copies == 0, "none left")
+            .when(b.copies == 1, "last one")
+            .otherwise("free")
+    })
     .to_vec(db)?;
 ```
 
@@ -38,7 +42,9 @@ fn normalized(text: Expr<String>) -> Expr<String> {
     text.trim().to_lowercase()
 }
 
-let found = authors().filter(|a| normalized(a.name.into()).eq("jane austen")).first(db)?;
+let found = authors()
+    .filter(|a| normalized(a.name.into()) == "jane austen")
+    .first(db)?;
 ```
 
 `sql_fn!` names a function of the database that Queria doesn't know. `{0}` is the first argument:
@@ -66,9 +72,10 @@ struct Decade {
 }
 
 let decades: Vec<Decade> =
-    sql("SELECT year / 10 * 10 AS decade, COUNT(*) AS books FROM books WHERE year > ? GROUP BY 1")
-        .bind(1900)
-        .to_vec(db)?;
+    sql("SELECT year / 10 * 10 AS decade, COUNT(*) AS books
+         FROM books WHERE year > ? GROUP BY 1")
+    .bind(1900)
+    .to_vec(db)?;
 ```
 
 Use `?` for each value, and `$1`, `$2` on Postgres. It runs with `to_vec`, `first`, `one`, `optional` and `each`, or with `execute` if it returns no rows. The compiler can't check it, so a test should run it.

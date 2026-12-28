@@ -1,0 +1,19 @@
+---
+const command = 'cargo add queria-sqlite';
+---
+<button type="button" class="install" data-install={command} aria-label={`Copy: ${command}`}><code>{command}</code><span aria-live="polite">Copy</span></button>
+<style>
+  .install { display: inline-flex; align-items: center; gap: 18px; height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--sunken); font-size: 0.9rem; }
+  .install:hover { border-color: var(--line-strong); }
+  span { min-width: 3.4em; text-align: right; color: var(--muted); font-size: 0.84rem; }
+</style>
+<script>
+  for (const button of document.querySelectorAll<HTMLElement>('[data-install]')) {
+    const word = button.querySelector('span')!;
+    button.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(button.dataset.install!);
+      word.textContent = 'Copied';
+      setTimeout(() => (word.textContent = 'Copy'), 1400);
+    });
+  }
+</script>
