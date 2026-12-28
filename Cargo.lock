@@ -473,7 +473,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "queria"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "jiff",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "queria-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "queria",
  "queria-mysql",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "queria-macros"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "queria-mysql"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff",
  "mysql_async",
@@ -1427,14 +1427,14 @@ dependencies = [
 
 [[package]]
 name = "queria-mysql-dialect"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "queria",
 ]
 
 [[package]]
 name = "queria-postgres"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "deadpool",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "queria-sqlite"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff",
  "queria",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "queria-trixdb"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jiff",
  "queria",
@@ -2223,9 +2223,9 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trixdb"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c630c69a45152a5e2a1dc92fdaf22f3a97c204e23de0ca1634d014b5434517a6"
+checksum = "c0168914784db584b0c2c5992983414f40cdd39ef465860dc392e633bd1ce0d5"
 dependencies = [
  "trixdb-core",
  "trixdb-engine",
@@ -2235,9 +2235,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-catalog"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55cf94a24497dd311dcffb2deb7baea136eb0e8ddc4ff0e7baa815ea5dc21d93"
+checksum = "0ce0c02bd6c1bdef9f87b3b60a9e9b781a98139dfac7f0ae7df718583d24aab4"
 dependencies = [
  "serde",
  "trixdb-core",
@@ -2246,9 +2246,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-compiler-port"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0205a7890409a7d956c05e88eaa4677c1fe00b1ae4bd49a56fdee8ff52a6dd6a"
+checksum = "c516e2ea5f18a06d1e4cbc2c39fcaf5b3c17001841f91abeda373127f428aca3"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2259,9 +2259,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-core"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29b828ba31bf4061a45d229bf9e6f48135890593cd4e574ca592f70c93a04885"
+checksum = "2622aab12992a48270e3f1db2a74c499506e523cb8ebab386860f484286a2b55"
 dependencies = [
  "chrono",
  "serde",
@@ -2272,9 +2272,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-engine"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5fdd66172dda2f8e6a20dd4eb4577dd391a5728daeaa941ccc914b268b88516"
+checksum = "56bdb8a74977d5642e1e26ac1a0dd1288ef2ca0601fe24215c7bdd53ab8de7fd"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -2297,9 +2297,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-executor"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6915b268c397756fb0cc4bfe2a47db6404e861f31f35317518569487d90c5a8b"
+checksum = "358fbaf77ad58556ca42238d955afb64f71b98aba0af4601152a7aab02f6da30"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2310,9 +2310,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-ir"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850cafb3cd8f6f105928f7f87a1a656b7d0a6673ad37fd5edfe7c6ca9cf874ce"
+checksum = "1472e661860723c57fa7b4efa4f8a21a2e13add78752aa8b0038f32d726f6cfd"
 dependencies = [
  "aes",
  "chrono",
@@ -2331,9 +2331,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-planner"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f19f1b34c4754a4a21e40c51a6e660699615471063213efb8866dfeba609e22"
+checksum = "63724bb2e557f02cdf4963eb903cbd45cbe137f651ff655a0f53c0ddb3d8c18b"
 dependencies = [
  "trixdb-catalog",
  "trixdb-core",
@@ -2351,9 +2351,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-rowstore"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "458efd54dd6aaa07e31916918f798994ffc1e9e230da9dfe0410fbee4e4928e8"
+checksum = "b913c2862b48c27c5ba4713b08e86ecff8fb48b2f4962ab780a443107a00d60c"
 dependencies = [
  "chrono",
  "trixdb-catalog",
@@ -2364,9 +2364,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-server-mysql"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45b0d6bf3dc1089231da3b3a88c5e6e986723b03a991a6f03ccb0c4a8f55f53c"
+checksum = "e4518cd9fb1c8a14d299812575831b72d1e01d2a2eb893fb2a700e2fc6bfd855"
 dependencies = [
  "futures-util",
  "mysqlwire",
@@ -2381,9 +2381,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-sql"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abee8b319ab8f459c991389b65291b46070998a8491cab8afd962a9bf2e23e2d"
+checksum = "38d7c1036b769f514dc972bc77c9aab6f5658d58a374ee60fbf50b40886bce71"
 dependencies = [
  "stacker",
  "trixdb-catalog",
@@ -2400,9 +2400,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-storage"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaf85270b27a9fbae72334abaa83628632c434bc8d69c2cc86da267e668bd305"
+checksum = "9c12a34910552b3112cbb7f4fc63a979949fc1dbf73104dea62b47b80560d89c"
 dependencies = [
  "bytes",
  "foldhash",
@@ -2415,9 +2415,9 @@ dependencies = [
 
 [[package]]
 name = "trixdb-syntax"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77bc6cdc32246906402c12155bee3d2cbe16480a95c2b4667fd1dd8604f5d2e2"
+checksum = "913064961b22bed6dc8fe040f3d2beec6f0c9e9e8b67b0507edad38b1669866c"
 dependencies = [
  "smallvec",
  "smol_str",
@@ -2650,7 +2650,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
