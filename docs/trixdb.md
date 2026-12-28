@@ -20,4 +20,4 @@ There is nothing to configure. If you open the database yourself, `Db::new(datab
 ## What works differently
 
 - `CREATE` and `ALTER` can't be undone, as on MySQL, so a migration that fails may leave part of its work.
-- There is no `returning`. `id` returns the number of an `AUTO_INCREMENT` column.
+- MySQL has no `RETURNING`, and TrixDB follows it, so there is no `returning` here. `id` still returns the number of an `AUTO_INCREMENT` column.
