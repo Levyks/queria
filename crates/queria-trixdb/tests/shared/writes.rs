@@ -74,6 +74,29 @@ fn ways_to_update(db: Db) {
     })
     .unwrap();
     assert_eq!(read(), (model, None, 3, true));
+
+    // An `Option` of a reference, which `None` still has a type beside.
+    let own = Some("9".to_owned());
+    let no_text: Option<&str> = None;
+    one().update(&db, |m| set!(m { asset_no: own.as_deref() })).unwrap();
+    assert_eq!(read().1, own);
+    one().update(&db, |m| set!(m { asset_no: no_text })).unwrap();
+    assert_eq!(read().1, None);
+    one()
+        .update(&db, |m| {
+            m.asset_no = own.as_ref();
+        })
+        .unwrap();
+    assert_eq!(read().1, own);
+    one().update(&db, |m| set!(m { asset_no: own.as_deref().map(Into::into) })).unwrap();
+    insert!(Meter { id: "m9", model: "z", asset_no: own.as_deref(), box_id: None })
+        .run(&db)
+        .unwrap();
+    assert_eq!(meters().filter(|m| m.asset_no == "9").count(&db).unwrap(), 2);
+    let bound = sql("SELECT ?").bind(own.as_deref()).one::<Option<String>>(&db).unwrap();
+    assert_eq!(bound, own);
+    assert_eq!(sql("SELECT ?").bind(no_text).one::<Option<String>>(&db).unwrap(), None);
+    meters().filter(|m| m.id == "m9").delete(&db).unwrap();
     // A literal can come first.
     assert_eq!(meters().filter(|m| 3 == m.phases && 2 < m.phases).count(&db).unwrap(), 1);
 }

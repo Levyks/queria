@@ -92,6 +92,16 @@ impl<T: SqlType> Bind<T> for &T {
         self.to_value()
     }
 }
+impl<T: SqlType<Base = T>> Bind<Option<T>> for Option<&T> {
+    fn bind(self) -> Value {
+        self.map_or(Value::Null, T::to_value)
+    }
+}
+impl Bind<Option<String>> for Option<&str> {
+    fn bind(self) -> Value {
+        self.map_or(Value::Null, |text| Value::Text(text.to_owned()))
+    }
+}
 impl Bind<String> for &str {
     fn bind(self) -> Value {
         Value::Text(self.to_owned())

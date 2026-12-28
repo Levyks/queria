@@ -33,6 +33,7 @@ mod schema;
 
 pub use db::MySql;
 pub use db::{Db, ReadTx, WriteTx};
+pub use mysql_async;
 #[cfg(feature = "json")]
 pub use queria::Json;
 pub use queria::{

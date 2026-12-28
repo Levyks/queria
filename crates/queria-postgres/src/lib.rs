@@ -44,7 +44,7 @@ pub use queria::{
     Migration, Mismatch, Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert,
     Value, insert, queries, row, set, sql_fn, table, test, upsert, value,
 };
-pub use tokio_postgres::Config;
+pub use tokio_postgres::{self, Config};
 
 /// A condition on rows, such as `c.attempts >= 3`.
 pub type Cond = queria::Cond<Postgres>;

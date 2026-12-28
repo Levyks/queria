@@ -13,9 +13,17 @@ It also runs in a browser, as WebAssembly for `wasm32-unknown-unknown`, with the
 
 ## Settings
 
-There is nothing to configure. If you open the database yourself, `Db::new(database)` takes it, and `db.database()` gives it back.
+There is nothing to configure. If you open the database yourself, with `queria_trixdb::trixdb`, then `Db::new(database)` takes it, and `db.database()` gives it back.
 
 `db.strict_mysql()` turns off what TrixDB accepts beyond MySQL. Use it in tests of an app that also runs on MySQL.
+
+## New versions
+
+Queria takes any TrixDB 0.2 from 0.2.3 on, so a new one doesn't need a new Queria:
+
+```powershell
+cargo update -p trixdb -p trixdb-sql
+```
 
 ## Migrations
 

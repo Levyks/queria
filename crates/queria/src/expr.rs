@@ -513,9 +513,73 @@ pub struct Assign<B> {
 }
 
 impl<T: SqlType, B> Col<T, B> {
-    /// Sets this column in an `update`. `#[queries]` writes this for `c.name = value`.
+    /// Sets this column in an `update`. `set!` also takes an `Option<&str>`.
     pub fn set<V: IntoExpr<T, B>>(self, value: V) -> Assign<B> {
         Assign { source: self.source, column: self.name, value: value.into_tree(), of: PhantomData }
+    }
+}
+
+/// `column: value` in `insert!` and `set!`. They also take an `Option` of a reference, such as
+/// the `Option<&str>` of `name.as_deref()`.
+///
+/// As one more [`IntoExpr`], that would leave `column: None` without a type. So the macros call
+/// `Given::new(column, value).set()`, for which the compiler first tries [`SetValue`], where
+/// `None` has only one meaning. Only for a value that can't be that, it goes on to
+/// [`SetBorrowed`], as that one is for `&Given`.
+pub struct Given<T, B, V> {
+    column: Col<T, B>,
+    value: V,
+}
+
+impl<T, B, V> Given<T, B, V> {
+    pub fn new(column: Col<T, B>, value: V) -> Self {
+        Given { column, value }
+    }
+}
+
+pub trait SetValue<B> {
+    fn set(self) -> Assign<B>;
+}
+impl<T: SqlType, B, V: IntoExpr<T, B>> SetValue<B> for Given<T, B, V> {
+    fn set(self) -> Assign<B> {
+        self.column.set(self.value)
+    }
+}
+
+pub trait SetBorrowed<T, B, V> {
+    /// The condition is here, so that a value of a wrong type is reported as such.
+    fn set(self) -> Assign<B>
+    where
+        V: Borrowed<T, B>;
+}
+impl<T: SqlType, B, V> SetBorrowed<T, B, V> for &Given<T, B, V> {
+    fn set(self) -> Assign<B>
+    where
+        V: Borrowed<T, B>,
+    {
+        let Col { source, name, .. } = self.column;
+        Assign { source, column: name, value: self.value.to_param(), of: PhantomData }
+    }
+}
+
+/// An `Option` of a reference, for a column that holds an `Option<T>`.
+#[diagnostic::on_unimplemented(
+    message = "`{T}` is needed here, not `{Self}`",
+    label = "expected something like `{T}`"
+)]
+pub trait Borrowed<T, B> {
+    fn to_param(&self) -> Tree;
+}
+#[diagnostic::do_not_recommend]
+impl<B> Borrowed<Option<String>, B> for Option<&str> {
+    fn to_param(&self) -> Tree {
+        param(&self.map(str::to_owned))
+    }
+}
+#[diagnostic::do_not_recommend]
+impl<T: SqlType<Base = T>, B> Borrowed<Option<T>, B> for Option<&T> {
+    fn to_param(&self) -> Tree {
+        self.map_or_else(|| param(&None::<T>), param)
     }
 }
 

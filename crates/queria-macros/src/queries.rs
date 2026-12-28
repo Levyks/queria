@@ -229,6 +229,7 @@ impl Queries {
     /// `|c| { c.state = to; }` becomes a closure that returns the list of changes.
     fn assignments(&self, names: &[Ident], closure: &mut ExprClosure) {
         struct Assignments<'a> {
+            rt: &'a TokenStream,
             names: &'a [Ident],
             found: bool,
         }
@@ -264,11 +265,11 @@ impl Queries {
                     _ => return,
                 };
                 self.found = true;
-                let set = Ident::new("set", span);
-                *expr = parse_quote!(__changes.push(#column.#set(#value)));
+                let set = crate::insert::assign(self.rt, &quote!(#column), &value, span);
+                *expr = parse_quote!(__changes.push(#set));
             }
         }
-        let mut assignments = Assignments { names, found: false };
+        let mut assignments = Assignments { rt: &self.rt, names, found: false };
         assignments.visit_expr_mut(&mut closure.body);
         if assignments.found {
             let body = &closure.body;

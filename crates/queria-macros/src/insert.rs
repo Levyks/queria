@@ -1,4 +1,4 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
@@ -45,8 +45,25 @@ impl Parse for Insert {
     }
 }
 
-/// `u { name: &name, admin }` becomes `[u.name.set(&name), u.admin.set(admin)]`.
+/// `column = value`. See `Given` in the crate `queria`.
+pub fn assign(
+    rt: &TokenStream,
+    column: &TokenStream,
+    value: &TokenStream,
+    at: Span,
+) -> TokenStream {
+    // On the value, so a wrong type is reported there.
+    let set = Ident::new("set", at);
+    quote!({
+        #[allow(unused_imports)]
+        use #rt::{SetBorrowed as _, SetValue as _};
+        #rt::Given::new(#column, #value).#set()
+    })
+}
+
+/// `u { name: &name, admin }` becomes a list like `[u.name.set(&name), u.admin.set(admin)]`.
 pub fn assignments(input: TokenStream) -> Result<TokenStream> {
+    let rt = crate::adapter::runtime()?;
     let ExprStruct { path, fields, dot2_token, .. } = syn::parse2(input)?;
     if let Some(dots) = dot2_token {
         return Err(syn::Error::new(dots.span(), "name every column that changes"));
@@ -60,9 +77,7 @@ pub fn assignments(input: TokenStream) -> Result<TokenStream> {
             return Err(syn::Error::new(name.span(), "this column is set twice"));
         }
         seen.push(name);
-        // On the value, so a wrong type is reported there.
-        let set = Ident::new("set", expr.span());
-        Ok(quote!(#path.#name.#set(#expr)))
+        Ok(assign(&rt, &quote!(#path.#name), &quote!(#expr), expr.span()))
     });
     let sets = sets.collect::<Result<Vec<_>>>()?;
     Ok(quote!([#(#sets),*]))
@@ -75,11 +90,9 @@ pub fn expand(input: TokenStream, upsert: bool) -> Result<TokenStream> {
         return Err(syn::Error::new(first.span(), "`keep` belongs in `upsert!`"));
     }
     let names: Vec<_> = fields.iter().map(|(name, _)| crate::table::plain(name)).collect();
-    let sets = fields.iter().map(|(name, value)| {
-        // On the value, so a wrong type is reported there.
-        let set = Ident::new("set", value.span());
-        quote!(__c.#name.#set(#value))
-    });
+    let sets = fields
+        .iter()
+        .map(|(name, value)| assign(&rt, &quote!(__c.#name), &quote!(#value), value.span()));
     let push = quote!(__insert.push(|__c| [#(#sets),*]););
     let push = match &list {
         Some((pat, list)) => quote!(for #pat in #list { #push }),

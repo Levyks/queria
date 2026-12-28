@@ -1,7 +1,9 @@
 //! What generated code uses. Not covered by any compatibility promise.
 
 pub use crate::error::Result;
-pub use crate::expr::{Assign, Col, Cond, Expr, IntoCond, IntoExpr, Operand};
+pub use crate::expr::{
+    Assign, Col, Cond, Expr, Given, IntoCond, IntoExpr, Operand, SetBorrowed, SetValue,
+};
 pub use crate::function::pattern;
 pub use crate::group::SumOf;
 pub use crate::link::Many;

@@ -40,6 +40,7 @@ pub use queria::{
     Mismatch, Order, RawRow, Result, SqlEnum, SqlType, Statement, TableInfo, Upsert, Value,
     function, insert, queries, row, set, sql_fn, table, test, upsert, value,
 };
+pub use trixdb;
 
 /// A condition on rows, such as `c.attempts >= 3`.
 pub type Cond = queria::Cond<TrixDb>;

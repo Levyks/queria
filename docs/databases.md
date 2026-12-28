@@ -11,7 +11,7 @@ Your queries look the same on all four. What differs is where the database runs,
 | `returning` | yes | no | yes | no |
 | Upsert on other unique columns | yes | no | yes | no |
 | `#[test]` with its own database | yes | yes | yes | no |
-| Tested on | 3.55, compiled in | 0.2.2 | 13 and 18 | 8.4 |
+| Tested on | 3.55, compiled in | 0.2.3 | 13 and 18 | 8.4 |
 
 MariaDB isn't supported.
 
@@ -31,3 +31,5 @@ An app uses one adapter. Moving to another database means changing the crate, tr
 After something like `SET` or `PRAGMA`, or a call that was cancelled midway, a connection is cleaned or thrown away before anyone else gets it.
 
 For what Queria doesn't cover, you can use the driver itself: `db.with_connection(…)` on SQLite, `db.session()` on TrixDB, `db.client()` on Postgres and `db.pool()` on MySQL.
+
+Each adapter gives you its driver too, in the version that fits: `queria_sqlite::rusqlite`, `queria_trixdb::trixdb`, `queria_postgres::tokio_postgres` and `queria_mysql::mysql_async`. You only add the driver to your own `Cargo.toml` to turn on one of its features.

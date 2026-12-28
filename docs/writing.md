@@ -61,15 +61,18 @@ let still_out = loans()
 
 ## Values don't need `clone()`
 
-Every value can be a reference: `&String`, `&str`, `&Option<T>`, and `&YourType`. That matters inside `db.write`, whose closure can run again and so can't give its variables away:
+Every value can be a reference: `&String`, `&str`, `&Option<T>`, and `&YourType`. A column that can be NULL also takes an `Option` of one, such as the `Option<&str>` that `name.as_deref()` gives. References matter inside `db.write`, whose closure can run again and so can't give its variables away:
 
 ```rust
+let country: Option<&str> = None;
 db.write(|tx| {
     authors()
         .filter(|a| a.id == id)
-        .update(tx, |a| set!(a { name: &name, country: None }))
+        .update(tx, |a| set!(a { name: &name, country }))
 })?;
 ```
+
+Only the list form, `.set(…)`, doesn't take an `Option` of a reference.
 
 ## Delete
 
