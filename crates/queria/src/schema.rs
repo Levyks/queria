@@ -59,10 +59,16 @@ pub struct Link {
 impl Schema {
     /// Compares structs with this schema and reports every difference at once.
     pub fn check(&self, expected: &[&TableInfo]) -> Result<()> {
+        self.check_names(expected, str::eq_ignore_ascii_case)
+    }
+
+    /// The same for a database where names that differ in more than this are different.
+    pub fn check_names(&self, expected: &[&TableInfo], same: fn(&str, &str) -> bool) -> Result<()> {
         let mut problems = Vec::new();
         for table in expected {
-            match self.tables.get(&table.name.to_lowercase()) {
-                Some(found) => found.check(table, &mut problems),
+            let found = self.tables.get(&table.name.to_lowercase());
+            match found.filter(|found| same(&found.name, table.name)) {
+                Some(found) => found.check(table, same, &mut problems),
                 None => problems.push(format!("table `{}` doesn't exist", table.name)),
             }
         }
@@ -71,12 +77,12 @@ impl Schema {
 }
 
 impl Table {
-    fn check(&self, table: &TableInfo, problems: &mut Vec<String>) {
+    fn check(&self, table: &TableInfo, same: fn(&str, &str) -> bool, problems: &mut Vec<String>) {
         let mut problem = |column: &str, text: &str| {
             problems.push(format!("`{}.{column}` {text}", table.name));
         };
         for column in table.columns {
-            let real = self.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column.name));
+            let real = self.columns.iter().find(|c| same(&c.name, column.name));
             let Some(real) = real else {
                 problem(column.name, "doesn't exist");
                 continue;
@@ -109,7 +115,7 @@ impl Table {
             if column.default && !real.default {
                 problem(column.name, "has no default in the database");
             }
-            let key = self.key.iter().any(|k| k.eq_ignore_ascii_case(column.name));
+            let key = self.key.iter().any(|k| same(k, column.name));
             match (key, column.key) {
                 (true, false) => {
                     problem(column.name, "is in the primary key, so it needs `#[key]`");
@@ -120,7 +126,7 @@ impl Table {
         }
         // Reading works without these, but no insert would.
         for real in &self.columns {
-            let known = table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&real.name));
+            let known = table.columns.iter().any(|c| same(c.name, &real.name));
             let optional = real.nullable != Some(false) || real.default || real.generated;
             if !(known || optional || self.view) {
                 problem(&real.name, "is required and missing from the struct");

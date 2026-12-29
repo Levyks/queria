@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 use crate::render::{Backend, Renderer};
 use crate::select::{Cells, Decode};
-use crate::value::Value;
+use crate::value::{Kind, Value};
 
 /// One statement to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,11 +13,14 @@ pub struct Statement {
     pub params: Vec<Value>,
     /// More parameter lists to run the same statement with.
     pub repeat: Vec<Vec<Value>>,
+    /// The types of the parameters after `params`, which the statement fills. Their values are
+    /// passed on as rows. Only for a database whose `RETURNING` works like this.
+    pub outputs: Vec<Kind>,
 }
 
 impl Statement {
     pub fn new(sql: String, params: Vec<Value>) -> Self {
-        Statement { sql, params, repeat: Vec::new() }
+        Statement { sql, params, repeat: Vec::new(), outputs: Vec::new() }
     }
 
     /// Whether it reads or changes rows. Others, such as `CREATE` and `SET`, can't always

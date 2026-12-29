@@ -261,7 +261,7 @@ async fn drive<K: Task>(connection: &mut Connection, mut task: K) -> Result<K::O
         connection.altered |= !statement.is_about_rows();
         // The server sees `repeat` as one prepared statement sent several times.
         let as_text = statement.params.is_empty() && !statement.is_about_rows();
-        let Statement { sql, params, repeat } = statement;
+        let Statement { sql, params, repeat, .. } = statement;
         let mut done = execute(&mut connection.conn, &sql, params, as_text, &mut task).await?;
         for params in repeat {
             let next = execute(&mut connection.conn, &sql, params, false, &mut task).await?;

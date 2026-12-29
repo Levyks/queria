@@ -63,9 +63,20 @@ pub trait Dialect: Sync {
         false
     }
 
+    /// Whether an empty text isn't the same as NULL. Otherwise it can't be stored or compared, as
+    /// `Some("")` would come back as `None`, and `== ""` would find nothing.
+    fn keeps_empty_text(&self) -> bool {
+        true
+    }
+
     /// The largest number of parameters in one statement.
     fn max_params(&self) -> usize {
         65_535
+    }
+
+    /// The largest number of values in one `IN (...)`. Longer lists are written as several.
+    fn max_list(&self) -> usize {
+        usize::MAX
     }
 
     /// Whether `LIKE` has `\` for escaping and compares text as `=` does. Otherwise the
@@ -74,10 +85,23 @@ pub trait Dialect: Sync {
         true
     }
 
+    /// What follows a pattern for `LIKE`, where `\` has to be chosen for escaping.
+    fn like_escape(&self) -> &'static str {
+        ""
+    }
+
     /// Whether a list of values can be sent as one array, for `= ANY(...)`. Then lists of
     /// every length share one statement.
     fn lists_are_arrays(&self) -> bool {
         false
+    }
+
+    /// What to write around a list with more values than [`max_list`](Self::max_list), which is
+    /// sent as one array: a subquery with its items as rows. Without it, such a list is written as
+    /// several.
+    fn long_list(&self, kind: Kind) -> Option<(&'static str, &'static str)> {
+        let _ = kind;
+        None
     }
 
     /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments. `kind` is
@@ -112,6 +136,12 @@ pub trait Dialect: Sync {
         true
     }
 
+    /// Whether `FOR UPDATE` works together with `take` and `skip`. Otherwise a subquery chooses the
+    /// rows, by their keys.
+    fn locks_slices(&self) -> bool {
+        true
+    }
+
     /// Whether `FOR UPDATE` can lock a table on the right of a `LEFT JOIN`.
     fn locks_outer_joins(&self) -> bool {
         true
@@ -122,7 +152,8 @@ pub trait Dialect: Sync {
     /// overwritten.
     fn rows_per_insert(&self, left: usize, overwrites: bool) -> usize;
 
-    /// What follows the table in an insert that sets no column. It makes one row.
+    /// What follows the table in an insert that sets no column. It makes one row. `{0}` stands
+    /// for the name of its first column.
     fn default_row(&self) -> &'static str {
         " DEFAULT VALUES"
     }
@@ -140,6 +171,17 @@ pub trait Dialect: Sync {
     /// Whether `INSERT ... RETURNING` gives the generated key.
     fn returning(&self) -> bool {
         false
+    }
+
+    /// Whether `RETURNING` puts what it returns into parameters, as in `RETURNING id INTO :1`,
+    /// instead of making rows. [`Statement::outputs`] has their types.
+    fn returns_into_params(&self) -> bool {
+        false
+    }
+
+    /// What stands between a table and its alias in an `INSERT` that returns something.
+    fn insert_alias(&self) -> &'static str {
+        " AS "
     }
 
     /// Whether overwriting needs to know which unique columns to look at.
@@ -163,7 +205,7 @@ pub enum Slices {
     /// `LIMIT 10 OFFSET 20`
     Limit,
     /// `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY`, which some databases only take after an
-    /// `ORDER BY`.
+    /// `ORDER BY`, and with both parts.
     Fetch { needs_order: bool },
 }
 
@@ -174,6 +216,9 @@ pub struct Merge {
     pub hint: &'static str,
     pub end: &'static str,
 }
+
+/// The operator of [`Dialect::searches_with_like`].
+pub(crate) const LIKE: &str = " LIKE ";
 
 /// How to choose where NULLs are sorted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +238,9 @@ pub enum LimitedWrites {
     ByKey,
     /// The statement changes the rows whose keys are in a subquery.
     BySubquery,
+    /// The same, and it checks the filters again itself. Where the subquery sees an older moment
+    /// than the change does, two transactions could find the same row otherwise.
+    ByCheckedSubquery,
 }
 
 /// What to do about rows that already exist.
@@ -231,6 +279,7 @@ pub struct Renderer {
     dialect: &'static dyn Dialect,
     sql: String,
     params: Vec<Value>,
+    outputs: Vec<Kind>,
     scopes: Vec<Scope>,
     aliases: u32,
     /// Parameters already written, for databases that can repeat a number.
@@ -244,6 +293,7 @@ impl Renderer {
             dialect,
             sql: String::with_capacity(256),
             params: Vec::new(),
+            outputs: Vec::new(),
             scopes: Vec::new(),
             aliases: 0,
             seen: Vec::new(),
@@ -254,7 +304,9 @@ impl Renderer {
     fn finish(self) -> Result<Statement> {
         match self.problem {
             Some(problem) => Err(Error::Unsupported(problem.to_owned())),
-            None => Ok(Statement::new(self.sql, self.params)),
+            None => {
+                Ok(Statement { outputs: self.outputs, ..Statement::new(self.sql, self.params) })
+            }
         }
     }
 
@@ -319,6 +371,7 @@ impl Renderer {
         let table = self.write_target(body, "")?;
         self.sql.push_str(" SET ");
         self.separated(", ", set, |r, (column, value)| {
+            r.not_empty(value);
             r.name(column);
             r.sql.push_str(" = ");
             r.node(value, false);
@@ -360,12 +413,38 @@ impl Renderer {
         true
     }
 
+    /// Writes the condition that a row is among the ones a sliced query finds.
+    fn chosen(&mut self, body: &Body) {
+        self.sql.push('(');
+        let keys = self.keys(body);
+        self.separated(", ", &keys, |r, key| r.node(key, true));
+        self.sql.push_str(") IN (");
+        // Its tables get aliases of their own, so the scope outside isn't in the way.
+        let outer = std::mem::take(&mut self.scopes);
+        self.query(&Body { locked: false, ..body.clone() }, &keys, false);
+        self.scopes = outer;
+        self.sql.push(')');
+    }
+
+    /// The same after the filters, which are true for these rows anyway, unless somebody changed
+    /// them since.
+    fn checked(&mut self, body: &Body) {
+        self.sql.push_str(" WHERE ");
+        if !body.filters.is_empty() {
+            self.all(&body.filters);
+            self.sql.push_str(" AND ");
+        }
+        self.chosen(body);
+    }
+
     /// The primary key, for finding the rows of a limited write.
     fn keys(&mut self, body: &Body) -> Vec<Tree> {
         let key = |name| Tree::new(Node::Column(body.from, name));
         let keys: Vec<_> = body.from.table.key().map(key).collect();
         if keys.is_empty() {
-            self.problem = Some("`take` in an update or delete needs a table with a `#[key]`");
+            self.problem = Some(
+                "`take` in an update, a delete or with `for_update` needs a table with a `#[key]`",
+            );
         }
         keys
     }
@@ -413,17 +492,13 @@ impl Renderer {
             }
             return;
         }
-        if body.sliced() && self.dialect.limited_writes() == LimitedWrites::BySubquery {
-            self.sql.push_str(" WHERE (");
-            let keys = self.keys(body);
-            self.separated(", ", &keys, |r, key| r.node(key, true));
-            self.sql.push_str(") IN (");
-            // Its tables get aliases of their own, so the scope outside isn't in the way.
-            let outer = std::mem::take(&mut self.scopes);
-            self.query(body, &keys, false);
-            self.scopes = outer;
-            self.sql.push(')');
-            return;
+        match self.dialect.limited_writes() {
+            LimitedWrites::BySubquery if body.sliced() => {
+                self.sql.push_str(" WHERE ");
+                return self.chosen(body);
+            }
+            LimitedWrites::ByCheckedSubquery if body.sliced() => return self.checked(body),
+            _ => {}
         }
         self.conditions(" WHERE ", &body.filters);
         if body.limit.is_some() {
@@ -444,6 +519,9 @@ impl Renderer {
             let known = conflict.key.iter().all(|key| columns.contains(key));
             // Without its key, which the database makes then, a row can't exist yet.
             if known && !conflict.key.is_empty() {
+                if returning.is_some() {
+                    self.problem = Some("this database can't return rows from `or_ignore`");
+                }
                 return self.merge(table, columns, rows, conflict, merge);
             }
         }
@@ -452,12 +530,19 @@ impl Renderer {
         self.table_name(table);
         if returning.is_some() {
             let alias = self.alias();
-            let _ = write!(self.sql, " AS t{alias}");
+            let _ = write!(self.sql, "{}t{alias}", self.dialect.insert_alias());
         }
         if columns.is_empty() {
             // One row, which has nothing to write.
             rows.into_iter().for_each(drop);
-            self.sql.push_str(self.dialect.default_row());
+            match self.dialect.default_row().split_once("{0}") {
+                Some((before, after)) => {
+                    self.sql.push_str(before);
+                    self.name(table.columns.first().map_or("", |c| c.name));
+                    self.sql.push_str(after);
+                }
+                None => self.sql.push_str(self.dialect.default_row()),
+            }
         } else {
             self.sql.push_str(" (");
             self.separated(", ", columns, |r, c| r.name(c));
@@ -546,6 +631,21 @@ impl Renderer {
             self.sql.push_str(" RETURNING ");
             self.separated(", ", columns, |r, column| r.node(column, true));
         }
+        if !columns.is_empty() && self.dialect.returns_into_params() {
+            self.sql.push_str(" INTO ");
+            self.separated(", ", columns, |r, column| {
+                let Some(kind) = column.kind() else {
+                    r.problem = Some(
+                        "this database has to know the types of what is returned, and the one of \
+                         an expression with SQL of its own isn't known; return columns instead",
+                    );
+                    return;
+                };
+                r.outputs.push(kind);
+                let index = r.params.len() + r.outputs.len();
+                r.dialect.placeholder(&mut r.sql, index, kind, false);
+            });
+        }
     }
 
     // Queries
@@ -627,15 +727,29 @@ impl Renderer {
             self.links(i + 1);
         }
 
-        self.conditions(" WHERE ", &body.filters);
+        let locks = body.locked && self.dialect.locks_rows();
+        let by_key = locks && body.sliced() && !self.dialect.locks_slices();
+        if by_key {
+            if !body.joins.is_empty() {
+                self.problem = Some(
+                    "this database can't lock the rows of a join together with `take`, `skip`, \
+                     `first`, `one` or `optional`",
+                );
+            }
+            self.checked(body);
+        } else {
+            self.conditions(" WHERE ", &body.filters);
+        }
         if !body.group.is_empty() {
             self.sql.push_str(" GROUP BY ");
             self.separated(", ", &body.group, |r, key| r.node(key, true));
         }
         self.conditions(" HAVING ", &body.having);
         self.order(&body.order);
-        self.slice(body);
-        if body.locked && self.dialect.locks_rows() {
+        if !by_key {
+            self.slice(body);
+        }
+        if locks {
             self.sql.push_str(" FOR UPDATE");
             let links = !self.scope().links.is_empty();
             let outer = links || body.joins.iter().any(|j| j.left);
@@ -737,9 +851,11 @@ impl Renderer {
             if needs_order && body.order.is_empty() {
                 self.sql.push_str(" ORDER BY (SELECT NULL)");
             }
-            self.sql.push_str(" OFFSET ");
-            self.param(Value::Int(largest(body.offset)), Kind::Int, false);
-            self.sql.push_str(" ROWS");
+            if body.offset > 0 || needs_order {
+                self.sql.push_str(" OFFSET ");
+                self.param(Value::Int(largest(body.offset)), Kind::Int, false);
+                self.sql.push_str(" ROWS");
+            }
             if let Some(limit) = body.limit {
                 self.sql.push_str(" FETCH NEXT ");
                 self.param(Value::Int(largest(limit)), Kind::Int, false);
@@ -901,12 +1017,24 @@ impl Renderer {
         }
     }
 
+    /// Refuses an empty text where a database would take it for NULL.
+    fn not_empty(&mut self, tree: &Tree) {
+        if !self.dialect.keeps_empty_text() && param_value(tree).is_some_and(is_empty) {
+            self.problem = Some(EMPTY);
+        }
+    }
+
     /// Two sides where one tells the database the type of the other.
     fn sides(&mut self, a: &Tree, operator: &str, b: &Tree) {
+        self.not_empty(a);
+        self.not_empty(b);
         let both = matches!((&**a, &**b), (Node::Param(..), Node::Param(..)));
         self.atom(a, both);
         self.sql.push_str(operator);
         self.atom(b, both);
+        if operator == LIKE {
+            self.sql.push_str(self.dialect.like_escape());
+        }
     }
 
     fn write(&mut self, tree: &Tree, typed: bool) {
@@ -932,34 +1060,45 @@ impl Renderer {
                 self.sql.push_str(" IS NOT NULL");
             }
             Node::InList(a, list) => {
-                if self.dialect.lists_are_arrays()
-                    && let Some(kind) = array_of(list)
+                list.iter().for_each(|item| self.not_empty(item));
+                let most = self.dialect.max_list();
+                let array = array_of(list);
+                let around = if self.dialect.lists_are_arrays() {
+                    Some((" = ANY(", ")"))
+                } else {
+                    array
+                        .filter(|_| list.len() > most)
+                        .and_then(|kind| self.dialect.long_list(kind))
+                };
+                if let Some(kind) = array
+                    && let Some((before, after)) = around
                 {
                     // Only another parameter leaves the type of the list open.
                     self.atom(a, matches!(**a, Node::Param(..)));
-                    self.sql.push_str(" = ANY(");
+                    self.sql.push_str(before);
                     self.shared(tree, kind, false, || {
                         Value::Array(list.iter().filter_map(param_value).cloned().collect())
                     });
-                    self.sql.push(')');
+                    self.sql.push_str(after);
                     return;
                 }
-                self.atom(a, false);
-                self.sql.push_str(" IN (");
-                self.separated(", ", list, |r, n| r.node(n, false));
                 // Lists are padded to a power of two, so that lists of many lengths
                 // share few statements and the database can reuse their plans. Long ones
                 // aren't, as they could then have more values than the database takes.
                 let padded = list.len().next_power_of_two();
-                if let Some(last) = list.last()
-                    && padded <= self.dialect.max_params() / 4
-                {
-                    for _ in list.len()..padded {
-                        self.sql.push_str(", ");
-                        self.node(last, false);
-                    }
-                }
-                self.sql.push(')');
+                let padded = if padded <= self.dialect.max_params() / 4 { padded } else { 0 };
+                let last = list.last().into_iter().cycle();
+                let more = last.take(padded.saturating_sub(list.len()));
+                let values: Vec<_> = list.iter().chain(more).collect();
+                let several = values.len() > most;
+                self.sql.push_str(if several { "(" } else { "" });
+                self.separated(" OR ", values.chunks(most), |r, values| {
+                    r.atom(a, false);
+                    r.sql.push_str(" IN (");
+                    r.separated(", ", values, |r, n| r.node(n, false));
+                    r.sql.push(')');
+                });
+                self.sql.push_str(if several { ")" } else { "" });
             }
             Node::InQuery(a, query) => {
                 self.atom(a, false);
@@ -1024,6 +1163,19 @@ impl Renderer {
             }
         }
         self.sql.push_str(rest);
+    }
+}
+
+/// What is wrong with a value for which [`is_empty`] is true.
+pub(crate) const EMPTY: &str = "this database keeps an empty text, or empty bytes, as NULL, so it \
+                                can't be stored or compared; use `None`, or `is_null()`";
+
+/// Whether [`Dialect::keeps_empty_text`] is about this value.
+pub(crate) fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Text(text) => text.is_empty(),
+        Value::Bytes(bytes) => bytes.is_empty(),
+        _ => false,
     }
 }
 
@@ -1129,7 +1281,25 @@ mod tests {
             NullOrder::Emulated
         }
         fn limited_writes(&self) -> LimitedWrites {
-            LimitedWrites::BySubquery
+            LimitedWrites::ByCheckedSubquery
+        }
+        fn locks_slices(&self) -> bool {
+            false
+        }
+        fn max_list(&self) -> usize {
+            3
+        }
+        fn long_list(&self, kind: Kind) -> Option<(&'static str, &'static str)> {
+            (kind == Kind::Text).then_some((" IN (ROWS(", "))"))
+        }
+        fn keeps_empty_text(&self) -> bool {
+            false
+        }
+        fn returns_into_params(&self) -> bool {
+            true
+        }
+        fn default_row(&self) -> &'static str {
+            " ({0}) VALUES (DEFAULT)"
         }
         fn rows_per_insert(&self, _: usize, _: bool) -> usize {
             1
@@ -1175,6 +1345,20 @@ mod tests {
              WHEN NOT (t1.\"id\" < t1.\"id\") THEN 0 END) \
              ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
         );
+        body.locked = true;
+        body.filters.truncate(1);
+        assert_eq!(
+            sql(Renderer::new(&Plain).select(&body, &[id()])),
+            "SELECT t1.\"id\" FROM \"jobs\" t1 WHERE t1.\"on\" = 1 AND (t1.\"id\") IN \
+             (SELECT t2.\"id\" FROM \"jobs\" t2 WHERE t2.\"on\" = 1 \
+             ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH NEXT ? ROWS ONLY) FOR UPDATE"
+        );
+        assert_eq!(
+            sql(Renderer::new(&Plain).delete(&body, &[])),
+            "DELETE t1 FROM \"jobs\" AS t1 WHERE t1.\"on\" = 1 AND (t1.\"id\") IN \
+             (SELECT t2.\"id\" FROM \"jobs\" t2 WHERE t2.\"on\" = 1 \
+             ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH NEXT ? ROWS ONLY)"
+        );
         let mut body = Body::new(from);
         body.order = vec![Sort { by: id(), descending: true, nulls_first: Some(false) }];
         assert_eq!(
@@ -1201,6 +1385,62 @@ mod tests {
     }
 
     #[test]
+    fn empty_texts() {
+        let from = Source::new(&JOBS);
+        let id = || Tree::new(Node::Column(from, "id"));
+        let empty = || Tree::new(Node::Param(Value::Text(String::new()), Kind::Text));
+        let select = |filter: Node| {
+            let mut body = Body::new(from);
+            body.filters = vec![Tree::new(filter)];
+            Renderer::new(&Plain).select(&body, &[id()])
+        };
+        assert!(select(Node::Compare(" = ", id(), empty())).is_err());
+        assert!(select(Node::InList(id(), vec![id(), empty()])).is_err());
+        assert!(select(Node::IsNull(empty())).is_ok());
+        let body = Body { everything: true, ..Body::new(from) };
+        assert!(Renderer::new(&Plain).update(&body, &[("on", empty())], &[]).is_err());
+    }
+
+    #[test]
+    fn long_lists() {
+        let from = Source::new(&JOBS);
+        let id = || Tree::new(Node::Column(from, "id"));
+        let value = |n| Tree::new(Node::Param(Value::Int(n), Kind::Int));
+        let mut body = Body::new(from);
+        let list = Tree::new(Node::InList(id(), (0..4).map(value).collect()));
+        body.filters = vec![Tree::new(Node::Not(list)), id()];
+        let statement = Renderer::new(&Plain).select(&body, &[id()]).unwrap();
+        let expected = "WHERE NOT ((t1.\"id\" IN (?, ?, ?) OR t1.\"id\" IN (?))) AND t1.\"id\" = 1";
+        assert!(statement.sql.ends_with(expected), "{}", statement.sql);
+
+        let text = |n| Tree::new(Node::Param(Value::Text(format!("{n}")), Kind::Text));
+        body.filters = vec![Tree::new(Node::InList(id(), (0..4).map(text).collect()))];
+        let statement = Renderer::new(&Plain).select(&body, &[id()]).unwrap();
+        assert!(statement.sql.ends_with("WHERE t1.\"id\" IN (ROWS(?))"), "{}", statement.sql);
+        assert!(matches!(&statement.params[..], [Value::Array(list)] if list.len() == 4));
+    }
+
+    #[test]
+    fn returning_into_params() {
+        let from = Source::new(&JOBS);
+        let column = |name| Tree::new(Node::Column(from, name));
+        let insert = |columns: &[&'static str], row, returned: &[Tree]| {
+            Renderer::new(&Plain).insert(&JOBS, columns, [row], None, Some((from, returned)))
+        };
+        let row = vec![Cell::Value(Value::Int(1), Kind::Int)];
+        let statement = insert(&["id"], row, &[column("on"), column("id")]).unwrap();
+        assert_eq!(
+            statement.sql,
+            "INSERT INTO \"jobs\" AS t1 (\"id\") VALUES (?) RETURNING t1.\"on\", t1.\"id\" INTO ?, ?"
+        );
+        assert_eq!(statement.outputs, [Kind::Bool, Kind::Int]);
+        let statement = insert(&[], Vec::new(), &[column("id")]).unwrap();
+        assert!(statement.sql.contains("AS t1 (\"id\") VALUES (DEFAULT) RETURNING"));
+        let unknown = Tree::new(Node::Template("X({0})", vec![column("id")], false));
+        assert!(insert(&[], Vec::new(), &[unknown]).is_err());
+    }
+
+    #[test]
     fn merging() {
         let row =
             || vec![Cell::Value(Value::Int(1), Kind::Int), Cell::Computed(Node::Bool(true).into())];
@@ -1218,5 +1458,10 @@ mod tests {
         let keep = Conflict { update: &[], any: true, ..conflict };
         assert!(!insert(&["id", "on"], &keep).contains("UPDATE"));
         assert_eq!(insert(&["on"], &keep), "INSERT INTO \"jobs\" (\"on\") VALUES (?)");
+        let from = Source::new(&JOBS);
+        let id = [Tree::new(Node::Column(from, "id"))];
+        let returning = Some((from, &id[..]));
+        let merge = Renderer::new(&Plain).insert(&JOBS, &["id"], [row()], Some(&keep), returning);
+        assert!(merge.is_err());
     }
 }

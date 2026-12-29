@@ -15,12 +15,13 @@ pub struct Cells<'a> {
     pub(crate) convert: Convert,
 }
 
-/// Turns a value into the one that a type of this kind is read from.
-pub type Convert = fn(Value, Kind) -> Value;
+/// Turns a value into the one that a type of this kind is read from. The last argument is whether
+/// it is an `Option`.
+pub type Convert = fn(Value, Kind, bool) -> Value;
 
 impl<'a> Cells<'a> {
     pub fn new(values: &'a mut dyn Iterator<Item = Value>) -> Self {
-        Cells { values, convert: |value, _| value }
+        Cells { values, convert: |value, _, _| value }
     }
 
     /// For a database without some of the types, such as dates in SQLite, which arrive as
@@ -37,7 +38,7 @@ impl<'a> Cells<'a> {
     /// Reads the next value. `name` is only used in an error.
     #[doc(hidden)]
     pub fn read<T: SqlType>(&mut self, name: &str) -> Result<T> {
-        T::from_value((self.convert)(self.raw(), T::KIND))
+        T::from_value((self.convert)(self.raw(), T::KIND, T::NULLABLE))
             .map_err(|e| Error::Decode { column: name.to_owned(), message: e.0 })
     }
 }

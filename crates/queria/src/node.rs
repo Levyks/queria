@@ -246,6 +246,24 @@ impl Node {
         }
     }
 
+    /// The type of its value, as far as the tree tells.
+    pub fn kind(&self) -> Option<Kind> {
+        match self {
+            Node::Column(source, name) => {
+                source.table.columns.iter().find(|c| c.name == *name).map(|c| c.kind)
+            }
+            Node::Param(_, kind) => Some(*kind),
+            Node::CountRows => Some(Kind::Int),
+            Node::Math(_, a, b) => a.kind().or_else(|| b.kind()),
+            Node::Case(branches, _) => branches.first()?.1.kind(),
+            Node::Scalar(query) => query.columns.first()?.kind(),
+            Node::Function(function, kind, _) => Some(function.returns(*kind)),
+            Node::Template(_, _, false) => None,
+            Node::Bool(_) => Some(Kind::Bool),
+            node => node.is_condition().then_some(Kind::Bool),
+        }
+    }
+
     pub fn each_source(&self, f: &mut dyn FnMut(Source)) {
         match self {
             Node::Column(source, _) => f(*source),

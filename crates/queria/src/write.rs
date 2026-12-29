@@ -5,7 +5,9 @@ use crate::error::{Error, Result};
 use crate::expr::{Assign, Col};
 use crate::node::{Cell, Node, Source, Tree};
 use crate::query::Query;
-use crate::render::{Backend, Conflict, ConflictTarget, Dialect, Renderer, Returning};
+use crate::render::{
+    Backend, Conflict, ConflictTarget, Dialect, EMPTY, Renderer, Returning, is_empty,
+};
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
 use crate::task::{self, Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
@@ -310,6 +312,13 @@ fn statements(
     conflict: Option<&Conflict<'_>>,
     returning: Option<(Source, &[Tree])>,
 ) -> VecDeque<Result<Statement>> {
+    let empty = |cell: &Cell| match cell {
+        Cell::Value(value, _) => is_empty(value),
+        Cell::Computed(_) => false,
+    };
+    if !dialect.keeps_empty_text() && rows.iter().flatten().any(empty) {
+        return [Err(Error::Unsupported(EMPTY.to_owned()))].into();
+    }
     let most = (dialect.max_params() / columns.len().max(1)).max(1);
     let overwrites = conflict.is_some_and(|c| !c.update.is_empty());
     let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
