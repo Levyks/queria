@@ -68,8 +68,8 @@ struct Setting {
 
 async fn server() -> Server {
     let server = Server::new().await;
-    assert_eq!(server.db.migrate(MIGRATIONS).await.unwrap(), 1);
-    assert_eq!(server.db.migrate(MIGRATIONS).await.unwrap(), 0);
+    assert_eq!(server.migrate(MIGRATIONS).await, 1);
+    assert_eq!(server.migrate(MIGRATIONS).await, 0);
     server
 }
 

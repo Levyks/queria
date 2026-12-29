@@ -122,7 +122,7 @@ fn sample(id: u128) -> Sample {
 async fn types() {
     let server = Server::new().await;
     let db = &server.db;
-    db.migrate(TYPES).await.unwrap();
+    server.migrate(TYPES).await;
     db.check_schema(&[Sample::TABLE]).await.unwrap();
     let full = sample(1);
     samples().insert(db, [&full]).await.unwrap();
@@ -281,7 +281,7 @@ fn empty_sample() -> Sample {
 async fn what_is_different() {
     let server = Server::new().await;
     let db = &server.single();
-    db.migrate(TYPES).await.unwrap();
+    server.migrate(TYPES).await;
     let full = sample(1);
     let short = Sample { code: "a".into(), body: None, ..sample(2) };
     samples().insert(db, [&full, &short]).await.unwrap();
@@ -497,7 +497,7 @@ struct Job {
 async fn returning_and_upserts() {
     let server = Server::new().await;
     let db = &server.db;
-    db.migrate(JOBS).await.unwrap();
+    server.migrate(JOBS).await;
     db.check_schema(&[Owner::TABLE, Job::TABLE]).await.unwrap();
     let owner = insert!(Owner { name: "ann" }).id(db).await.unwrap();
     let list: Vec<String> = (0..5).map(|i| format!("c{i}")).collect();
@@ -561,7 +561,7 @@ async fn defaults() {
     let db = &server.db;
     let create = "CREATE TABLE seats (tenant VARCHAR2(9) DEFAULT 'eu',
                   no NUMBER GENERATED ALWAYS AS IDENTITY, PRIMARY KEY (tenant, no))";
-    sql(create).execute(db).await.unwrap();
+    server.make(create).await;
     assert_eq!(insert!(Seat {}).id(db).await.unwrap(), 1);
     assert_eq!(insert!(Seat {} for _ in 0..3).run(db).await.unwrap(), 3);
     let made = insert!(Seat {}).returning(|s| (s.tenant, s.no)).one(db).await.unwrap();
@@ -574,7 +574,7 @@ async fn defaults() {
 async fn locks_with_links() {
     let server = Server::new().await;
     let db = &server.db;
-    db.migrate(JOBS).await.unwrap();
+    server.migrate(JOBS).await;
     let ann = insert!(Owner { name: "ann" }).id(db).await.unwrap();
     insert!(Job { code: "a", region: "eu", owner_id: ann }).run(db).await.unwrap();
     insert!(Job { code: "b", region: "eu" }).run(db).await.unwrap();
@@ -727,7 +727,7 @@ async fn check_reports_every_difference() {
         id: uuid::Uuid,
     }
     let server = Server::new().await;
-    server.db.migrate(TYPES).await.unwrap();
+    server.migrate(TYPES).await;
     let tables = [WrongRow::TABLE, Elsewhere::TABLE];
     let Err(Error::Schema(problems)) = server.db.check_schema(&tables).await else {
         panic!("it should fail");

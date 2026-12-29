@@ -6,6 +6,7 @@ use queria::function::Function;
 use queria::private::{Node, Operand, Tree, equal, pattern, template};
 use queria::{Comparable, Kind, SqlType};
 
+use crate::dialect::Form;
 use crate::{Cond, Oracle};
 
 /// Text regardless of upper and lower case, and regular expressions.
@@ -45,7 +46,7 @@ fn like<O: Operand<Backend = Oracle>>(
     before: &str,
     function: &'static str,
 ) -> Cond {
-    match pattern(&Oracle, &text, before, "%") {
+    match pattern(&Form::Current, &text, before, "%") {
         Some(pattern) => {
             let args = vec![operand.to_tree(), pattern];
             template("UPPER({0}) LIKE UPPER({1}) ESCAPE '\\'", args)

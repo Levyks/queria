@@ -3,13 +3,16 @@ use std::future::Future;
 use deadpool::managed::{Object, PoolError};
 use oracle_thin::{Config, QueryResult, Value as Wire};
 use queria::transaction::{self, Begin, BoxFuture, Savepoint};
-use queria::{Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer};
+use queria::{
+    Cells, Dialect, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
+};
 
 use crate::Oracle;
 use crate::connect::{self, Effect, Manager, Places, Pool, Server, effect};
 use crate::convert::{
     commit_error, convert, error, from_oracle, longer_output, output, to_oracle, unify,
 };
+use crate::dialect::Form;
 
 /// A pool of connections to an Oracle database. Cloning it is cheap, and every clone is the same
 /// pool.
@@ -214,6 +217,11 @@ impl Connection {
         self.server.as_mut().expect("it is there until dropped")
     }
 
+    /// How SQL is written for the version of its server.
+    pub(crate) fn form(&self) -> Form {
+        *self.server.as_ref().expect("it is there until dropped").form
+    }
+
     /// `None` once the pool is gone.
     fn pool(&self) -> Option<Pool> {
         Object::pool(self.server.as_ref()?)
@@ -244,6 +252,10 @@ impl Drop for Connection {
 impl transaction::Connection for Connection {
     // Only the failed statement is undone.
     const FAILURE_SPOILS: bool = false;
+
+    fn dialect(&self) -> &'static dyn Dialect {
+        self.server.as_ref().expect("it is there until dropped").form
+    }
 
     async fn begin(&mut self, begin: Begin) -> Result<()> {
         self.open = true;
@@ -352,7 +364,16 @@ impl Connection {
         }
         let mut rows = Vec::with_capacity(1 + statement.repeat.len());
         for params in std::iter::once(&statement.params).chain(&statement.repeat) {
-            rows.push(params.iter().cloned().map(to_oracle).collect::<Result<Vec<_>>>()?);
+            let mut row = Vec::with_capacity(params.len() + statement.into.len());
+            for (i, param) in params.iter().enumerate() {
+                row.push(match (param, statement.kinds.get(i)) {
+                    (Value::Array(list), Some(kind)) => {
+                        self.server().list(*kind, list.clone()).await?
+                    }
+                    (value, _) => to_oracle(value.clone())?,
+                });
+            }
+            rows.push(row);
         }
         unify(&mut rows, &statement.kinds);
         for row in &mut rows {
@@ -643,30 +664,39 @@ fn give(values: &mut dyn Iterator<Item = Value>, task: &mut impl Task) -> Result
 }
 
 impl Reader<Oracle> for &Db {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(transaction::run(self, task))
+        Box::pin(transaction::run(self, make))
     }
 }
 impl Writer<Oracle> for &Db {}
 
 impl Reader<Oracle> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 
 impl Reader<Oracle> for &WriteTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 impl Writer<Oracle> for &WriteTx {}

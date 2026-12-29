@@ -2,7 +2,7 @@
 //! that a blocking and an asynchronous adapter can both drive it.
 
 use crate::error::{Error, Result};
-use crate::render::{Backend, Renderer};
+use crate::render::{Backend, Dialect, Renderer};
 use crate::select::{Cells, Decode};
 use crate::value::{Kind, Value};
 
@@ -166,7 +166,12 @@ pub trait Task: Send {
 /// A database or a transaction that can read.
 #[diagnostic::on_unimplemented(message = "`{Self}` can't run queries")]
 pub trait Reader<B: Backend>: Copy {
-    fn run<'a, K: Task + 'a>(self, task: K) -> B::Output<'a, K::Output>
+    /// Runs what `make` returns. It gets the dialect of the server, which can depend on its
+    /// version, so nothing is written before there is a connection.
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> B::Output<'a, K::Output>
     where
         Self: 'a;
 }

@@ -222,17 +222,21 @@ async fn deadlocks_are_tried_again() {
     let db = &server.db;
     insert!(Note { id, body: "x", ratio: 0.0 } for id in 1..=2).run(db).await.unwrap();
     let tries = Arc::new(AtomicI64::new(0));
+    // Each has changed its first row before either goes on.
+    let ready = Arc::new(tokio::sync::Barrier::new(2));
     let both = |first: i64, second: i64| {
-        let (db, tries) = (db.clone(), tries.clone());
+        let (db, tries, ready) = (db.clone(), tries.clone(), ready.clone());
         tokio::spawn(async move {
             db.write(async |tx| {
-                tries.fetch_add(1, Ordering::Relaxed);
+                let earlier = tries.fetch_add(1, Ordering::Relaxed);
                 let add = |id: i64| {
                     let one = notes().filter(|n| n.id == id);
                     one.update(&tx, |n| [n.ratio.set(n.ratio + 1.0)])
                 };
                 add(first).await?;
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                if earlier < 2 {
+                    ready.wait().await;
+                }
                 add(second).await
             })
             .await

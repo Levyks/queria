@@ -31,7 +31,7 @@ pub struct Settings {
 async fn generated_structs_work() {
     let server = common::Server::new().await;
     let db = &server.db;
-    assert_eq!(db.migrate(MIGRATIONS).await.unwrap(), 2);
+    assert_eq!(server.migrate(MIGRATIONS).await, 2);
     db.check_schema(TABLES).await.unwrap();
 
     let in_box = insert!(MeterBox { asset_no: "7", r#type: "wall" }).id(db).await.unwrap();

@@ -24,14 +24,15 @@ impl Db {
     /// Changing one that was applied is an error. So is one that failed halfway: a
     /// statement such as `CREATE TABLE` can't be undone, so a person must look.
     pub fn migrate(&self, migrations: &[Migration<'_>]) -> Result<usize> {
-        self.run(Migrate::new(migrations, |sql| {
+        let task = Migrate::new(migrations, |sql| {
             trixdb_sql::dialect::mysql::script::split_statements(sql).map_err(error)
-        })?)
+        })?;
+        self.run(|_| task)
     }
 
     /// The tables and views this database has.
     pub fn schema(&self) -> Result<Schema> {
-        self.run(ReadSchema::new())
+        self.run(|_| ReadSchema::new())
     }
 
     /// Compares structs with the database and reports every difference at once. Meant for

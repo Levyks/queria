@@ -116,6 +116,13 @@ pub trait Dialect: Sync {
         vec![values]
     }
 
+    /// Writes a condition for several arrays of one list together, with the number and the values of
+    /// each, after the value to look for. Otherwise each gets a condition of its own.
+    fn in_arrays(&self, sql: &mut String, kind: Kind, arrays: &[(usize, &[Value])]) -> bool {
+        let _ = (sql, kind, arrays);
+        false
+    }
+
     /// Writes what follows a value to look for it in an array, the parameter at `index`.
     fn in_array(&self, sql: &mut String, index: usize, kind: Kind, _values: &[Value]) {
         sql.push_str(" = ANY(");
@@ -296,6 +303,9 @@ pub enum Slices {
     /// `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY`. A database that `needs_order` only takes it
     /// after an `ORDER BY` and with both parts, and has `TOP (10)` for the first rows.
     Fetch { needs_order: bool },
+    /// `WHERE ROWNUM <= 10`, for Oracle before 12.1. It numbers rows before they are sorted, so a
+    /// sorted query stands in another one. That one can't use columns from further outside.
+    Rownum,
 }
 
 /// How a write says what it returns.
@@ -417,6 +427,8 @@ pub struct Renderer {
     no_query: Option<&'static str>,
     /// What follows each table of the query being written.
     hint: &'static str,
+    /// The next query is about the value of its first row.
+    first: bool,
     problem: Option<&'static str>,
 }
 
@@ -436,6 +448,7 @@ impl Renderer {
             grouped: Vec::new(),
             no_query: None,
             hint: "",
+            first: false,
             problem: None,
         }
     }
@@ -984,6 +997,10 @@ impl Renderer {
     /// name, which a query in `FROM` needs.
     fn query(&mut self, body: &Body, columns: &[Tree], named: bool) {
         self.problem = self.problem.or(body.problem);
+        if body.sliced() && !body.locked && self.dialect.slices() == Slices::Rownum {
+            return self.by_rownum(body, columns, named);
+        }
+        let first = std::mem::take(&mut self.first);
         let mut scope = Scope::default();
         for source in body.sources() {
             if self.scopes.iter().any(|s| s.tables.iter().any(|t| t.source.id == source.id)) {
@@ -1020,7 +1037,16 @@ impl Renderer {
             if i > 0 {
                 self.sql.push_str(", ");
             }
-            self.node(column, true);
+            if first {
+                // Of rows that are equally first, any will do.
+                self.sql.push_str("MAX(");
+                self.node(column, true);
+                self.sql.push_str(") KEEP (DENSE_RANK FIRST");
+                self.order(&body.order);
+                self.sql.push(')');
+            } else {
+                self.node(column, true);
+            }
             if named {
                 let _ = write!(self.sql, " AS c{i}");
             }
@@ -1067,7 +1093,9 @@ impl Renderer {
         }
         self.grouped = grouped;
         self.conditions(" HAVING ", &body.having);
-        self.order(&body.order);
+        if !first {
+            self.order(&body.order);
+        }
         self.grouped = outer;
         if !by_key {
             self.slice(body);
@@ -1088,6 +1116,65 @@ impl Renderer {
             }
         }
         self.scopes.pop();
+    }
+
+    /// Writes a query with `take` or `skip` for [`Slices::Rownum`].
+    fn by_rownum(&mut self, body: &Body, columns: &[Tree], named: bool) {
+        let whole = body.distinct || body.total || !body.group.is_empty();
+        let mut all = Body { limit: None, offset: 0, ..body.clone() };
+        let limit = body.limit.map(|limit| Value::Int(largest(limit.saturating_add(body.offset))));
+        // Whether it doesn't matter which rows these are. Without columns, only whether there are any
+        // is of interest.
+        let any = body.order.is_empty() || columns.is_empty();
+        if any && body.offset == 0 && limit_leaves_one(body) && (body.total || columns.is_empty()) {
+            all.order.clear();
+            return self.query(&all, columns, named);
+        }
+        if let (true, 0, false, Some(limit)) = (any, body.offset, whole, &limit) {
+            all.order.clear();
+            let limit = Tree::new(Node::Param(limit.clone(), Kind::Int));
+            all.filters.push(Tree::new(Node::Template("ROWNUM <= {0}", vec![limit], true)));
+            return self.query(&all, columns, named);
+        }
+        if self.uses_outside(body, columns) {
+            self.problem = Some(
+                "before Oracle 12.1, a query that uses columns of the one around it can't have \
+                 `skip`, or `take` together with `order_by`, `distinct` or `group_by`",
+            );
+        }
+        self.sql.push_str("SELECT ");
+        self.separated(", ", 0..columns.len(), |r, i| {
+            let _ = write!(r.sql, "c{i}");
+        });
+        self.sql.push_str(if columns.is_empty() { "1 FROM (" } else { " FROM (" });
+        if body.offset > 0 {
+            self.sql.push_str("SELECT q.*, ROWNUM AS n FROM (");
+        }
+        self.query(&all, columns, true);
+        self.sql.push(')');
+        if body.offset > 0 {
+            self.sql.push_str(" q");
+        }
+        if let Some(limit) = limit {
+            self.sql.push_str(" WHERE ROWNUM <= ");
+            self.param(limit, Kind::Int, false);
+        }
+        if body.offset > 0 {
+            self.sql.push_str(") WHERE n > ");
+            self.param(Value::Int(largest(body.offset)), Kind::Int, false);
+        }
+    }
+
+    /// Whether a query inside another uses columns of that one.
+    fn uses_outside(&self, body: &Body, columns: &[Tree]) -> bool {
+        let mut uses = false;
+        let mut look = |source: Source| {
+            let mut tables = self.scopes.iter().flat_map(|scope| &scope.tables);
+            uses |= tables.any(|table| table.source.id == source.id);
+        };
+        columns.iter().for_each(|column| column.each_source(&mut look));
+        body.each_source(&mut look);
+        uses
     }
 
     fn scope(&mut self) -> &mut Scope {
@@ -1203,6 +1290,10 @@ impl Renderer {
     }
 
     fn slice(&mut self, body: &Body) {
+        if self.dialect.slices() == Slices::Rownum {
+            // `by_rownum` has written it.
+            return;
+        }
         if let Slices::Fetch { needs_order } = self.dialect.slices() {
             if !body.sliced() || self.has_top(body) {
                 return;
@@ -1482,13 +1573,13 @@ impl Renderer {
             Node::InQuery(a, query) => {
                 self.atom(a, false);
                 self.sql.push_str(" IN ");
-                self.nested(query);
+                self.nested(&query.body, &query.columns);
             }
             Node::Exists(query) => {
                 self.sql.push_str("EXISTS ");
-                self.nested(query);
+                self.nested(&query.body, &query.columns);
             }
-            Node::Scalar(query) => self.nested(query),
+            Node::Scalar(query) => self.scalar(query),
             Node::Function(function, kind, args) => {
                 let text = self.dialect.function(*function, *kind);
                 if function.is_aggregate() {
@@ -1568,21 +1659,52 @@ impl Renderer {
             numbers
         });
         let several = numbers.len() > 1;
+        if several {
+            let array = |index: usize| (index, array_values(&self.params[index - 1]));
+            let arrays: Vec<_> = numbers.clone().map(array).collect();
+            let mut together = String::new();
+            if self.dialect.in_arrays(&mut together, kind, &arrays) {
+                self.atom(of, matches!(**of, Node::Param(..)));
+                self.sql.push_str(&together);
+                return;
+            }
+        }
         self.sql.push_str(if several { "(" } else { "" });
         self.separated(" OR ", numbers, |r, index| {
             // Only another parameter leaves the type of the list open.
             r.atom(of, matches!(**of, Node::Param(..)));
-            let Value::Array(values) = &r.params[index - 1] else {
-                unreachable!("only a list has the number of a list")
-            };
-            r.dialect.in_array(&mut r.sql, index, kind, values);
+            r.dialect.in_array(&mut r.sql, index, kind, array_values(&r.params[index - 1]));
         });
         self.sql.push_str(if several { ")" } else { "" });
     }
 
-    fn nested(&mut self, query: &Subquery) {
+    /// Writes a query with one value. Several rows are an error in the database.
+    fn scalar(&mut self, Subquery { body, columns }: &Subquery) {
+        let sorted = body.offset == 0 && !body.order.is_empty() && body.group.is_empty();
+        if sorted
+            && limit_leaves_one(body)
+            && self.dialect.slices() == Slices::Rownum
+            && self.uses_outside(body, columns)
+        {
+            // With room for a second row, the order doesn't matter: it would be an error anyway.
+            self.first = body.limit == Some(1);
+            // The first of the values is the same with and without repeating them.
+            let distinct = body.distinct && !self.first;
+            let mut body = Body { limit: None, distinct, ..body.clone() };
+            if !self.first {
+                body.order.clear();
+            }
+            self.problem = self.problem.or(self.no_query);
+            self.sql.push('(');
+            self.query(&body, columns, false);
+            self.sql.push(')');
+            return;
+        }
+        self.nested(body, columns);
+    }
+
+    fn nested(&mut self, body: &Body, columns: &[Tree]) {
         self.problem = self.problem.or(self.no_query);
-        let body = &query.body;
         let emulated = self.dialect.null_order() == NullOrder::Emulated;
         if emulated
             && body.distinct
@@ -1596,7 +1718,7 @@ impl Renderer {
             );
         }
         self.sql.push('(');
-        self.unordered(&query.body, &query.columns, false);
+        self.unordered(body, columns, false);
         self.sql.push(')');
     }
 
@@ -1647,6 +1769,10 @@ fn without_repeats(order: &[Sort]) -> Vec<&Sort> {
     kept
 }
 
+fn limit_leaves_one(body: &Body) -> bool {
+    body.limit.is_some_and(|limit| limit > 0)
+}
+
 fn largest(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -1680,6 +1806,13 @@ fn can_be_empty(tree: &Tree) -> bool {
             args.iter().any(can_be_empty)
         }
         _ => false,
+    }
+}
+
+fn array_values(param: &Value) -> &[Value] {
+    match param {
+        Value::Array(values) => values,
+        _ => unreachable!("only a list has the number of a list"),
     }
 }
 

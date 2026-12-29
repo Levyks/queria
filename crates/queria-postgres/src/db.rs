@@ -7,7 +7,8 @@ use futures_util::StreamExt as _;
 use futures_util::future::{join, maybe_done};
 use queria::transaction::{self, Begin, BoxFuture, Savepoint};
 use queria::{
-    Cells, DatabaseError, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
+    Backend, Cells, DatabaseError, Dialect, Done, Error, ErrorKind, Reader, Result, Statement,
+    Task, Value, Writer,
 };
 use tokio_postgres::{Config, Row, RowStream, SimpleQueryMessage};
 
@@ -262,6 +263,10 @@ impl Drop for Connection {
 
 impl transaction::Connection for Connection {
     const FAILURE_SPOILS: bool = true;
+
+    fn dialect(&self) -> &'static dyn Dialect {
+        Postgres::DIALECT
+    }
 
     async fn begin(&mut self, begin: Begin) -> Result<()> {
         self.wait(match begin {
@@ -581,30 +586,39 @@ fn give(row: &Row, task: &mut impl Task) -> Result<bool> {
 }
 
 impl Reader<Postgres> for &Db {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(transaction::run(self, task))
+        Box::pin(transaction::run(self, make))
     }
 }
 impl Writer<Postgres> for &Db {}
 
 impl Reader<Postgres> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 
 impl Reader<Postgres> for &WriteTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 impl Writer<Postgres> for &WriteTx {}

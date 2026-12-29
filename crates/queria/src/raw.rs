@@ -38,23 +38,23 @@ impl<B: Backend> Sql<B> {
 
     /// Every row.
     pub fn to_vec<'a, T: FromRow>(self, db: impl Reader<B> + 'a) -> B::Output<'a, Vec<T>> {
-        db.run(self.fetch(Vec::new()))
+        db.run(|_| self.fetch(Vec::new()))
     }
 
     /// The first row, or `None`. The rest of the result isn't waited for, so don't use this
     /// for a `SELECT` whose functions write something.
     pub fn first<'a, T: FromRow>(self, db: impl Reader<B> + 'a) -> B::Output<'a, Option<T>> {
-        db.run(self.fetch(First(None)))
+        db.run(|_| self.fetch(First(None)))
     }
 
     /// The only row. None or several are an error.
     pub fn one<'a, T: FromRow>(self, db: impl Reader<B> + 'a) -> B::Output<'a, T> {
-        db.run(self.fetch(ExactlyOne(Optional(None))))
+        db.run(|_| self.fetch(ExactlyOne(Optional(None))))
     }
 
     /// The only row, or `None`. Several are an error.
     pub fn optional<'a, T: FromRow>(self, db: impl Reader<B> + 'a) -> B::Output<'a, Option<T>> {
-        db.run(self.fetch(Optional(None)))
+        db.run(|_| self.fetch(Optional(None)))
     }
 
     /// Calls a function for each row, without keeping them all in memory. An error stops
@@ -64,12 +64,12 @@ impl<B: Backend> Sql<B> {
         db: impl Reader<B> + 'a,
         f: impl FnMut(T) -> Result<()> + Send + 'a,
     ) -> B::Output<'a, ()> {
-        db.run(self.fetch(Each(f)))
+        db.run(|_| self.fetch(Each(f)))
     }
 
     /// Runs a statement that returns no rows, and returns how many it changed.
     pub fn execute<'a>(self, db: impl Writer<B> + 'a) -> B::Output<'a, u64> {
-        db.run(Change {
+        db.run(|_| Change {
             statement: Some(Ok(self.statement)),
             affected: 0,
             atomic: Atomic::No,

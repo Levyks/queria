@@ -6,7 +6,7 @@ use crate::expr::{Assign, Cond, Expr, IntoCond, Operand, Order, OrderBy};
 use crate::group::{Group, GroupKey, Totals};
 use crate::link::{Children, WithMany};
 use crate::node::{Body, Join, Node, Source, Subquery, Tree};
-use crate::render::{Backend, Returning};
+use crate::render::{Backend, Dialect, Renderer, Returning};
 use crate::select::{Decode, Select};
 use crate::table::{Cols, Table};
 use crate::task::{
@@ -82,8 +82,11 @@ impl<T: Table> Query<T> {
         D: Writer<T::Backend> + 'a,
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        let statement = self.update_statement(f(self.cols), &[]);
-        db.run(Change { statement, affected: 0, atomic: Atomic::No, finish: Ok })
+        let set = self.assigned(f(self.cols));
+        db.run(move |dialect| {
+            let statement = update(dialect, &self.body, set, &[]);
+            Change { statement, affected: 0, atomic: Atomic::No, finish: Ok }
+        })
     }
 
     /// Like `update`, for one row at most. Returns whether there was one. If several
@@ -97,28 +100,22 @@ impl<T: Table> Query<T> {
         D: Writer<T::Backend> + 'a,
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        let statement = self.update_statement(f(self.cols), &[]);
-        db.run(Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one })
+        let set = self.assigned(f(self.cols));
+        db.run(move |dialect| {
+            let statement = update(dialect, &self.body, set, &[]);
+            Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one }
+        })
     }
 
-    fn update_statement(
-        &self,
-        set: impl IntoIterator<Item = Assign<T::Backend>>,
-        returning: &[Tree],
-    ) -> Option<Result<Statement>> {
-        let mut list = Vec::new();
-        for assign in set {
+    fn assigned(&self, set: impl IntoIterator<Item = Assign<T::Backend>>) -> Result<Assigned> {
+        let checked = |assign: Assign<T::Backend>| {
             if assign.source.id != self.body.from.id || assign.source.path.is_some() {
                 let message = "an update can only set columns of the table it updates";
-                return Some(Err(Error::Unsupported(message.to_owned())));
+                return Err(Error::Unsupported(message.to_owned()));
             }
-            list.push((assign.column, assign.value));
-        }
-        if list.is_empty() {
-            // Every assignment was behind an `if` that was false.
-            return None;
-        }
-        Some(task::renderer::<T::Backend>().update(&self.body, &list, returning))
+            Ok((assign.column, assign.value))
+        };
+        set.into_iter().map(checked).collect()
     }
 
     /// Deletes the matching rows and returns how many there were. The query needs a
@@ -127,8 +124,10 @@ impl<T: Table> Query<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let statement = Some(task::renderer::<T::Backend>().delete(&self.body, &[]));
-        db.run(Change { statement, affected: 0, atomic: Atomic::No, finish: Ok })
+        db.run(move |dialect| {
+            let statement = Some(Renderer::new(dialect).delete(&self.body, &[]));
+            Change { statement, affected: 0, atomic: Atomic::No, finish: Ok }
+        })
     }
 
     /// Like `delete`, for one row at most. If several match, none is deleted and this is
@@ -137,8 +136,10 @@ impl<T: Table> Query<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let statement = Some(task::renderer::<T::Backend>().delete(&self.body, &[]));
-        db.run(Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one })
+        db.run(move |dialect| {
+            let statement = Some(Renderer::new(dialect).delete(&self.body, &[]));
+            Change { statement, affected: 0, atomic: Atomic::Write, finish: at_most_one }
+        })
     }
 
     /// The SQL and parameters of `update` and `update_one`, for logging and tests.
@@ -146,7 +147,8 @@ impl<T: Table> Query<T> {
     where
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        self.update_statement(f(self.cols), &[]).unwrap_or_else(sets_nothing)
+        let set = self.assigned(f(self.cols));
+        update(T::Backend::DIALECT, &self.body, set, &[]).unwrap_or_else(sets_nothing)
     }
 
     /// The SQL and parameters of `delete` and `delete_one`, for logging and tests.
@@ -187,8 +189,11 @@ impl<T: Table, R: Send + 'static> Changed<T, R> {
         D: Writer<T::Backend> + 'a,
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        let statement = self.query.update_statement(f(self.query.cols), &self.columns);
-        db.run(self.written(statement))
+        let set = self.query.assigned(f(self.query.cols));
+        db.run(move |dialect| {
+            let statement = update(dialect, &self.query.body, set, &self.columns);
+            self.written(statement)
+        })
     }
 
     /// Deletes the matching rows and returns what was asked of each. The query needs a
@@ -197,8 +202,10 @@ impl<T: Table, R: Send + 'static> Changed<T, R> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let statement = task::renderer::<T::Backend>().delete(&self.query.body, &self.columns);
-        db.run(self.written(Some(statement)))
+        db.run(move |dialect| {
+            let statement = Renderer::new(dialect).delete(&self.query.body, &self.columns);
+            self.written(Some(statement))
+        })
     }
 
     /// The SQL and parameters of `update`, for logging and tests.
@@ -206,8 +213,9 @@ impl<T: Table, R: Send + 'static> Changed<T, R> {
     where
         I: IntoIterator<Item = Assign<T::Backend>>,
     {
-        let statement = self.query.update_statement(f(self.query.cols), &self.columns);
-        statement.unwrap_or_else(sets_nothing)
+        let set = self.query.assigned(f(self.query.cols));
+        update(T::Backend::DIALECT, &self.query.body, set, &self.columns)
+            .unwrap_or_else(sets_nothing)
     }
 
     /// The SQL and parameters of `delete`, for logging and tests.
@@ -221,6 +229,22 @@ impl<T: Table, R: Send + 'static> Changed<T, R> {
             decoder: self.decoder,
             collect: Vec::new(),
         }
+    }
+}
+
+/// The columns that an update sets.
+type Assigned = Vec<(&'static str, Tree)>;
+
+/// `None` if every assignment was behind an `if` that was false.
+fn update(
+    dialect: &'static dyn Dialect,
+    body: &Body,
+    set: Result<Assigned>,
+    returning: &[Tree],
+) -> Option<Result<Statement>> {
+    match set {
+        Ok(set) if set.is_empty() => None,
+        set => Some(set.and_then(|set| Renderer::new(dialect).update(body, &set, returning))),
     }
 }
 
@@ -376,7 +400,7 @@ impl<C: Cols> Query<C> {
     where
         D: Reader<C::Backend> + 'a,
     {
-        db.run(scalar(self.exists_sql()))
+        db.run(move |dialect| scalar(Renderer::new(dialect).exists(&self.body)))
     }
 
     /// The SQL and parameters of `exists`, for logging and tests.
@@ -389,18 +413,22 @@ impl<C: Cols> Query<C> {
     where
         D: Reader<C::Backend> + 'a,
     {
-        db.run(scalar(self.count_sql()))
+        db.run(move |dialect| scalar(self.counted(dialect)))
     }
 
     /// The SQL and parameters of `count`, for logging and tests.
     pub fn count_sql(&self) -> Result<Statement> {
+        self.counted(C::Backend::DIALECT)
+    }
+
+    fn counted(&self, dialect: &'static dyn Dialect) -> Result<Statement> {
         // Only different rows are told apart by what is in them.
         let columns = if self.body.distinct {
             self.body.whole_rows()
         } else {
             vec![Tree::new(Node::Bool(true))]
         };
-        task::renderer::<C::Backend>().count(&self.body, &columns)
+        Renderer::new(dialect).count(&self.body, &columns)
     }
 
     /// The smallest value, or `None` without rows.
@@ -525,12 +553,13 @@ impl<T: Send + 'static, B: Backend> Selected<T, B> {
         task::renderer::<B>().select(&self.body, &self.columns)
     }
 
-    fn fetch<C: Collect<T>>(self, collect: C) -> Fetch<T, C> {
-        Fetch { statement: Some(self.to_sql()), decoder: self.decoder, collect }
+    fn fetch<C: Collect<T>>(self, dialect: &'static dyn Dialect, collect: C) -> Fetch<T, C> {
+        let statement = Renderer::new(dialect).select(&self.body, &self.columns);
+        Fetch { statement: Some(statement), decoder: self.decoder, collect }
     }
 
     pub fn exists<'a, D: Reader<B> + 'a>(self, db: D) -> B::Output<'a, bool> {
-        db.run(scalar(self.exists_sql()))
+        db.run(move |dialect| scalar(Renderer::new(dialect).exists(&self.body)))
     }
 
     /// The SQL and parameters of `exists`, for logging and tests.
@@ -540,7 +569,7 @@ impl<T: Send + 'static, B: Backend> Selected<T, B> {
 
     /// The number of rows this query returns.
     pub fn count<'a, D: Reader<B> + 'a>(self, db: D) -> B::Output<'a, i64> {
-        db.run(scalar(self.count_sql()))
+        db.run(move |dialect| scalar(Renderer::new(dialect).count(&self.body, &self.columns)))
     }
 
     /// The SQL and parameters of `count`, for logging and tests.
@@ -566,7 +595,7 @@ macro_rules! runners {
             $self,
             db: D,
         ) -> <$backend as Backend>::Output<'a, Vec<$row>> {
-            db.run($on.fetch(Vec::new()))
+            db.run(move |dialect| $on.fetch(dialect, Vec::new()))
         }
 
         /// The first row, or `None`.
@@ -574,7 +603,7 @@ macro_rules! runners {
             $self,
             db: D,
         ) -> <$backend as Backend>::Output<'a, Option<$row>> {
-            db.run($on.take(1).fetch(First(None)))
+            db.run(move |dialect| $on.take(1).fetch(dialect, First(None)))
         }
 
         /// The only row. None or several are an error.
@@ -582,7 +611,7 @@ macro_rules! runners {
             $self,
             db: D,
         ) -> <$backend as Backend>::Output<'a, $row> {
-            db.run($on.take(2).fetch(ExactlyOne(Optional(None))))
+            db.run(move |dialect| $on.take(2).fetch(dialect, ExactlyOne(Optional(None))))
         }
 
         /// The only row, or `None`. Several are an error.
@@ -590,7 +619,7 @@ macro_rules! runners {
             $self,
             db: D,
         ) -> <$backend as Backend>::Output<'a, Option<$row>> {
-            db.run($on.take(2).fetch(Optional(None)))
+            db.run(move |dialect| $on.take(2).fetch(dialect, Optional(None)))
         }
 
         /// Calls a function for each row, without keeping them all in memory. An error
@@ -600,7 +629,7 @@ macro_rules! runners {
             D: $access<$backend> + 'a,
             F: FnMut($row) -> Result<()> + Send + 'a,
         {
-            db.run($on.fetch(Each(f)))
+            db.run(move |dialect| $on.fetch(dialect, Each(f)))
         }
     };
 }

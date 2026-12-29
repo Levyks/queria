@@ -4,7 +4,9 @@ use std::ops::{Deref, DerefMut};
 use deadpool::managed::{Object, PoolError};
 use futures_util::TryStreamExt as _;
 use queria::transaction::{self, Begin, BoxFuture, Savepoint};
-use queria::{Cells, Dialect as _, Done, Error, Reader, Result, Statement, Task, Value, Writer};
+use queria::{
+    Backend, Cells, Dialect, Done, Error, Reader, Result, Statement, Task, Value, Writer,
+};
 use tiberius::error::Error as DriverError;
 use tiberius::{Column, ColumnData, CommandItem, Config, Row};
 
@@ -290,6 +292,10 @@ impl transaction::Connection for Connection {
     /// Some errors undo the whole transaction, and others only the statement, or the rest of a
     /// batch. Going on without looking would save one part and not the other.
     const FAILURE_SPOILS: bool = true;
+
+    fn dialect(&self) -> &'static dyn Dialect {
+        SqlServer::DIALECT
+    }
 
     async fn begin(&mut self, begin: Begin) -> Result<()> {
         let level = match begin {
@@ -668,30 +674,39 @@ fn has_word(sql: &str, words: &[&str]) -> bool {
 }
 
 impl Reader<SqlServer> for &Db {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(transaction::run(self, task))
+        Box::pin(transaction::run(self, make))
     }
 }
 impl Writer<SqlServer> for &Db {}
 
 impl Reader<SqlServer> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 
 impl Reader<SqlServer> for &WriteTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 impl Writer<SqlServer> for &WriteTx {}

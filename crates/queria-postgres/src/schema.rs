@@ -44,7 +44,7 @@ impl Db {
 
     /// The tables and views this database has, except those of extensions.
     pub async fn schema(&self) -> Result<Schema> {
-        self.run(ReadSchema::default()).await
+        self.run(|_| ReadSchema::default()).await
     }
 
     /// Compares structs with the database and reports every difference at once. Meant for

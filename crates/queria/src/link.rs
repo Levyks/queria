@@ -8,10 +8,10 @@ use crate::error::{Error, Result};
 use crate::expr::{Cond, Expr, IntoCond, Operand, OrderBy};
 use crate::node::{Node, Source, Tree};
 use crate::query::{Query, Selected, exists};
-use crate::render::Backend;
+use crate::render::{Backend, Dialect, Renderer};
 use crate::select::{Cells, Select};
 use crate::table::{Cols, Table};
-use crate::task::{self, Atomic, Reader, Statement, Task};
+use crate::task::{Atomic, Reader, Statement, Task};
 use crate::value::{Number, SqlType, Value};
 
 /// The rows of another table that refer to this one, such as `m.changes()`.
@@ -141,12 +141,12 @@ impl<T: Send + 'static, B: Backend> ManySelected<T, B> {
         self.child.kind().unwrap_or(crate::Kind::Text)
     }
 
-    fn statement(&self, keys: &[Value]) -> Result<Statement> {
+    fn statement(&self, dialect: &'static dyn Dialect, keys: &[Value]) -> Result<Statement> {
         let kind = self.kind();
         let list = keys.iter().map(|k| Arc::new(Node::Param(k.clone(), kind))).collect();
         let mut body = self.query.body.clone();
         body.filters.insert(0, Arc::new(Node::InList(self.child.clone(), list)));
-        task::renderer::<B>().select(&body, &self.query.columns)
+        Renderer::new(dialect).select(&body, &self.query.columns)
     }
 }
 
@@ -202,44 +202,49 @@ impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
     /// The SQL and parameters of `to_vec`, for logging and tests: the rows, and then their
     /// linked rows. The second needs keys that the first finds, so NULL stands for them.
     pub fn to_sql(&self) -> Result<[Statement; 2]> {
-        Ok([self.parents.to_sql()?, self.children.statement(&[Value::Null])?])
+        Ok([self.parents.to_sql()?, self.children.statement(B::DIALECT, &[Value::Null])?])
     }
 
     /// Every row with its linked rows.
     pub fn to_vec<'a, D: Reader<B> + 'a>(self, db: D) -> B::Output<'a, Vec<(P, Vec<C>)>> {
-        db.run(self.load(Ok))
+        db.run(move |dialect| self.load(dialect, Ok))
     }
 
     /// The first row with its linked rows, or `None`.
     pub fn first<'a, D: Reader<B> + 'a>(mut self, db: D) -> B::Output<'a, Option<(P, Vec<C>)>> {
         self.parents = self.parents.take(1);
-        db.run(self.load(|mut rows| Ok(rows.pop())))
+        db.run(move |dialect| self.load(dialect, |mut rows| Ok(rows.pop())))
     }
 
     /// The only row with its linked rows. None or several are an error.
     pub fn one<'a, D: Reader<B> + 'a>(mut self, db: D) -> B::Output<'a, (P, Vec<C>)> {
         self.parents = self.parents.take(2);
-        db.run(self.load(|mut rows| match rows.len() {
-            0 => Err(Error::NoRows),
-            1 => Ok(rows.remove(0)),
-            _ => Err(Error::TooManyRows),
-        }))
+        db.run(move |dialect| {
+            self.load(dialect, |mut rows| match rows.len() {
+                0 => Err(Error::NoRows),
+                1 => Ok(rows.remove(0)),
+                _ => Err(Error::TooManyRows),
+            })
+        })
     }
 
     /// The only row with its linked rows, or `None`. Several are an error.
     pub fn optional<'a, D: Reader<B> + 'a>(mut self, db: D) -> B::Output<'a, Option<(P, Vec<C>)>> {
         self.parents = self.parents.take(2);
-        db.run(self.load(|mut rows| match rows.len() {
-            0 | 1 => Ok(rows.pop()),
-            _ => Err(Error::TooManyRows),
-        }))
+        db.run(move |dialect| {
+            self.load(dialect, |mut rows| match rows.len() {
+                0 | 1 => Ok(rows.pop()),
+                _ => Err(Error::TooManyRows),
+            })
+        })
     }
 
-    fn load<T, F>(self, finish: F) -> Load<P, C, B, F>
+    fn load<T, F>(self, dialect: &'static dyn Dialect, finish: F) -> Load<P, C, B, F>
     where
         F: FnOnce(Vec<(P, Vec<C>)>) -> Result<T>,
     {
         Load {
+            dialect,
             parents: self.parents,
             step: Step::Start,
             children: self.children,
@@ -262,6 +267,7 @@ enum Step {
 }
 
 struct Load<P, C, B, F> {
+    dialect: &'static dyn Dialect,
     parents: Selected<P, B>,
     step: Step,
     children: ManySelected<C, B>,
@@ -290,18 +296,19 @@ where
     fn next(&mut self) -> Result<Option<Statement>> {
         if self.step == Step::Start {
             self.step = Step::Parents;
-            return self.parents.to_sql().map(Some);
+            let parents = &self.parents;
+            return Renderer::new(self.dialect).select(&parents.body, &parents.columns).map(Some);
         }
         self.step = Step::Children;
         let left = self.keys.len() - self.sent;
-        let together = B::DIALECT.lists_are_arrays(left, self.children.kind());
+        let together = self.dialect.lists_are_arrays(left, self.children.kind());
         let now = if together { left } else { left.min(KEYS) };
         let keys = &self.keys[self.sent..self.sent + now];
         if keys.is_empty() {
             return Ok(None);
         }
         self.sent += keys.len();
-        self.children.statement(keys).map(Some)
+        self.children.statement(self.dialect, keys).map(Some)
     }
 
     fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {

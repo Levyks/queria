@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use queria::blocking::{self, Begin, Savepoint};
-use queria::{Cells, Done, Error, Reader, Result, Statement, Task, Value, Writer};
+use queria::{
+    Backend, Cells, Dialect, Done, Error, Reader, Result, Statement, Task, Value, Writer,
+};
 use trixdb::{Outcome, Session, SessionConfig};
 
 use crate::TrixDb;
@@ -201,31 +203,40 @@ impl blocking::Connection for Connection {
 }
 
 impl Reader<TrixDb> for &Db {
-    fn run<'a, K: Task + 'a>(self, task: K) -> Result<K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> Result<K::Output>
     where
         Self: 'a,
     {
         let mut connection = blocking::Pool::connection(self, Begin::Write)?;
-        blocking::run(&mut connection, task)
+        blocking::run(&mut connection, make(TrixDb::DIALECT))
     }
 }
 impl Writer<TrixDb> for &Db {}
 
 impl Reader<TrixDb> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> Result<K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> Result<K::Output>
     where
         Self: 'a,
     {
-        self.run_task(task)
+        self.run_task(make(TrixDb::DIALECT))
     }
 }
 
 impl Reader<TrixDb> for &WriteTx<'_> {
-    fn run<'a, K: Task + 'a>(self, task: K) -> Result<K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> Result<K::Output>
     where
         Self: 'a,
     {
-        self.run_task(task)
+        self.run_task(make(TrixDb::DIALECT))
     }
 }
 impl Writer<TrixDb> for &WriteTx<'_> {}

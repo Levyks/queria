@@ -10,6 +10,7 @@ use std::time::Instant;
 use crate::blocking::{ATTEMPTS, is_conflict, pause};
 pub use crate::blocking::{Begin, Savepoint};
 use crate::error::{Error, Result};
+use crate::render::Dialect;
 use crate::task::{Atomic, Task};
 
 /// What the running methods of an asynchronous adapter return.
@@ -30,6 +31,9 @@ pub trait Connection: Sized + Send + 'static {
     /// Whether a failed statement makes the rest of its transaction fail too, until it goes
     /// back to a savepoint.
     const FAILURE_SPOILS: bool;
+
+    /// How to write SQL for the server that this is connected to.
+    fn dialect(&self) -> &'static dyn Dialect;
 
     fn begin(&mut self, begin: Begin) -> impl Future<Output = Result<()>> + Send;
 
@@ -54,8 +58,12 @@ pub trait Connection: Sized + Send + 'static {
 }
 
 /// Runs one operation, in a transaction if it needs one.
-pub async fn run<P: Pool, K: Task>(pool: &P, task: K) -> Result<K::Output> {
+pub async fn run<P: Pool, K: Task>(
+    pool: &P,
+    make: impl FnOnce(&'static dyn Dialect) -> K + Send,
+) -> Result<K::Output> {
     let mut connection = pool.connection().await?;
+    let task = make(connection.dialect());
     let begin = match task.atomic() {
         Atomic::No => {
             let result = connection.run(task).await;
@@ -190,12 +198,16 @@ struct SharedRead<C> {
 
 impl<C: Connection> ReadTx<C> {
     #[doc(hidden)]
-    pub async fn run_task<K: Task>(&self, task: K) -> Result<K::Output> {
+    pub async fn run_task<K: Task>(
+        &self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send,
+    ) -> Result<K::Output> {
         let mut guard = self.0.connection.lock().await;
         if self.0.running.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
         let connection = guard.as_mut().ok_or_else(ended)?;
+        let task = make(connection.dialect());
         self.0.running.store(true, Ordering::Relaxed);
         let result = connection.run(task).await;
         self.0.running.store(false, Ordering::Relaxed);
@@ -368,11 +380,15 @@ impl<C: Connection> WriteTx<C> {
     }
 
     #[doc(hidden)]
-    pub async fn run_task<K: Task>(&self, task: K) -> Result<K::Output> {
+    pub async fn run_task<K: Task>(
+        &self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send,
+    ) -> Result<K::Output> {
         // Kept until the end, so that no other call gets between the savepoints.
         let mut guard = self.shared.connection.lock().await;
         let connection = guard.as_mut().ok_or_else(ended)?;
         self.usable()?;
+        let task = make(connection.dialect());
         if task.atomic() != Atomic::Write {
             return self.drive(connection, task).await;
         }

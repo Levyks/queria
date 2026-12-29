@@ -237,9 +237,10 @@ fn explain(part: &Part<'_>, e: oracle_thin::Error) -> String {
 
 /// Why a procedure or the like can't run. It was made nevertheless.
 async fn compilation_errors(connection: &Connection, part: &Part<'_>) -> Result<(bool, String)> {
-    let sql = "SELECT line, text FROM user_errors
-               WHERE attribute = 'ERROR' AND name = :1
-               ORDER BY sequence FETCH NEXT 1 ROWS ONLY";
+    let sql = "SELECT * FROM (
+                   SELECT line, text FROM user_errors
+                   WHERE attribute = 'ERROR' AND name = :1 ORDER BY sequence
+               ) WHERE ROWNUM = 1";
     let name = [created(part.sql).into()];
     let row = connection.query_opt(sql, &name).await.map_err(error)?;
     let message = match row {

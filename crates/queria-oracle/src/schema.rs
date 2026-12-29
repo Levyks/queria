@@ -1,16 +1,21 @@
 use std::collections::HashSet;
 
 use queria::schema::{Column, Link, Schema, Table};
-use queria::{Atomic, Cells, Kind, Reader as _, Result, Statement, TableInfo, Task};
+use queria::transaction::{Connection as _, Pool as _};
+use queria::{Atomic, Cells, Kind, Result, Statement, TableInfo, Task};
 
 use crate::Db;
-use crate::dialect::{folded, unfolded};
+use crate::dialect::{Form, folded, unfolded};
 
 impl Db {
     /// The tables and views this database has, except those of Oracle itself. Names in upper
     /// case are written in lower case here, as in structs.
     pub async fn schema(&self) -> Result<Schema> {
-        self.run(ReadSchema::default()).await
+        let mut connection = self.connection().await?;
+        // It sends no statements that need each other, so there is no transaction.
+        let result = connection.run(ReadSchema::new(connection.form())).await;
+        connection.release();
+        result
     }
 
     /// Compares structs with the database and reports every difference at once. Meant for
@@ -26,8 +31,8 @@ impl Db {
 }
 
 /// Reads a [`Schema`] from the data dictionary.
-#[derive(Default)]
 struct ReadSchema {
+    form: Form,
     step: usize,
     current: String,
     schema: Schema,
@@ -45,11 +50,40 @@ struct ForeignKey {
     to: String,
 }
 
-/// Users that people made, and the current one.
-const OURS: &str = "(owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
-    OR owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N'))";
+/// The users that came with the database, which 11g has no mark for. These are the ones in the
+/// "2 Day + Security Guide" of 11.2, without those for the sample tables.
+const THEIRS: &str = "'ANONYMOUS', 'APEX_PUBLIC_USER', 'APPQOSSYS', 'CTXSYS', 'DBSNMP', 'DIP',
+    'EXFSYS', 'FLOWS_FILES', 'LBACSYS', 'MDDATA', 'MDSYS', 'MGMT_VIEW', 'OLAPSYS', 'ORACLE_OCM',
+    'ORDDATA', 'ORDPLUGINS', 'ORDSYS', 'OUTLN', 'OWBSYS', 'OWBSYS_AUDIT', 'SI_INFORMTN_SCHEMA',
+    'SPATIAL_CSW_ADMIN_USR', 'SPATIAL_WFS_ADMIN_USR', 'SYS', 'SYSMAN', 'SYSTEM', 'WKPROXY', 'WKSYS',
+    'WK_TEST', 'WMSYS', 'XDB', 'XS$NULL'";
 
 impl ReadSchema {
+    fn new(form: Form) -> Self {
+        ReadSchema {
+            form,
+            step: 0,
+            current: String::new(),
+            schema: Schema::default(),
+            plain: HashSet::new(),
+            keys: Vec::new(),
+        }
+    }
+
+    /// The condition that a view's row is about a user that people made, or the current one.
+    fn ours(&self, view: &str) -> String {
+        let made = match self.form {
+            Form::Current => "oracle_maintained = 'N'".to_owned(),
+            Form::Before12 => {
+                format!("username NOT IN ({THEIRS}) AND NOT REGEXP_LIKE(username, '^APEX_[0-9]+$')")
+            }
+        };
+        format!(
+            "({view}.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+                OR {view}.owner IN (SELECT username FROM all_users WHERE {made}))"
+        )
+    }
+
     fn table(&self, cells: &mut Cells<'_>) -> Result<String> {
         let owner: String = cells.read("owner")?;
         let table: String = cells.read("table_name")?;
@@ -81,36 +115,48 @@ impl Task for ReadSchema {
             2 => format!(
                 "SELECT o.owner, o.name, o.is_view, c.comments
                  FROM (
-                     SELECT owner, table_name AS name,
-                            CASE WHEN (owner, table_name) IN
+                     SELECT a.owner, a.table_name AS name,
+                            CASE WHEN (a.owner, a.table_name) IN
                                 (SELECT owner, mview_name FROM all_mviews) THEN 1 ELSE 0 END
                                 AS is_view
-                     FROM all_tables
+                     FROM all_tables a
                      WHERE nested = 'NO' AND secondary = 'N' AND dropped = 'NO'
                          AND iot_name IS NULL AND table_name NOT LIKE 'MLOG$\\_%' ESCAPE '\\'
-                         AND {OURS}
+                         AND {}
                      UNION ALL
-                     SELECT owner, view_name, 1 FROM all_views WHERE {OURS}
+                     SELECT v.owner, v.view_name, 1 FROM all_views v WHERE {}
                  ) o
-                 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.name"
+                 LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.name",
+                self.ours("a"),
+                self.ours("v")
             ),
             // `default_length` instead of the default, which is a `LONG`.
-            3 => format!(
-                "SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_length,
-                        c.char_length, c.data_precision, c.data_scale, c.nullable,
-                        CASE WHEN c.default_length > 0 THEN 1 ELSE 0 END,
-                        CASE WHEN c.virtual_column = 'YES' OR c.identity_column = 'YES'
-                             THEN 1 ELSE 0 END,
-                        c.identity_column, n.comments, j.format
-                 FROM all_tab_cols c
-                 LEFT JOIN all_col_comments n ON n.owner = c.owner
-                     AND n.table_name = c.table_name AND n.column_name = c.column_name
-                 LEFT JOIN all_json_columns j ON j.owner = c.owner
-                     AND j.table_name = c.table_name AND j.column_name = c.column_name
-                 WHERE c.hidden_column = 'NO' AND {}
-                 ORDER BY c.owner, c.table_name, c.column_id",
-                OURS.replace("owner ", "c.owner ")
-            ),
+            3 => {
+                let (identity, format, json) = match self.form {
+                    Form::Current => (
+                        "c.identity_column",
+                        "j.format",
+                        "LEFT JOIN all_json_columns j ON j.owner = c.owner
+                             AND j.table_name = c.table_name AND j.column_name = c.column_name",
+                    ),
+                    Form::Before12 => ("'NO'", "NULL", ""),
+                };
+                format!(
+                    "SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_length,
+                            c.char_length, c.data_precision, c.data_scale, c.nullable,
+                            CASE WHEN c.default_length > 0 THEN 1 ELSE 0 END,
+                            CASE WHEN c.virtual_column = 'YES' OR {identity} = 'YES'
+                                 THEN 1 ELSE 0 END,
+                            {identity}, n.comments, {format}
+                     FROM all_tab_cols c
+                     LEFT JOIN all_col_comments n ON n.owner = c.owner
+                         AND n.table_name = c.table_name AND n.column_name = c.column_name
+                     {json}
+                     WHERE c.hidden_column = 'NO' AND {}
+                     ORDER BY c.owner, c.table_name, c.column_id",
+                    self.ours("c")
+                )
+            }
             4 => format!(
                 "SELECT k.owner, k.table_name, k.constraint_name, k.constraint_type,
                         c.column_name, c.position, r.owner, r.table_name, r.column_name
@@ -121,7 +167,19 @@ impl Task for ReadSchema {
                      AND r.constraint_name = k.r_constraint_name AND r.position = c.position
                  WHERE k.constraint_type IN ('P', 'R') AND {}
                  ORDER BY k.owner, k.table_name, k.constraint_name, c.position",
-                OURS.replace("owner ", "k.owner ")
+                self.ours("k")
+            ),
+            // What triggers write into new rows, as there are no identity columns.
+            5 if self.form == Form::Before12 => format!(
+                "SELECT DISTINCT c.table_owner, c.table_name, c.column_name
+                 FROM all_triggers t
+                 JOIN all_trigger_cols c ON c.trigger_owner = t.owner
+                     AND c.trigger_name = t.trigger_name AND c.table_owner = t.table_owner
+                     AND c.table_name = t.table_name
+                 WHERE t.trigger_type IN ('BEFORE EACH ROW', 'COMPOUND') AND t.status = 'ENABLED'
+                     AND t.triggering_event LIKE '%INSERT%' AND c.column_usage LIKE 'NEW%OUT'
+                     AND {}",
+                self.ours("t")
             ),
             _ => return Ok(None),
         };
@@ -159,8 +217,13 @@ impl Task for ReadSchema {
                 let comment: Option<String> = cells.read("comments")?;
                 let json: Option<String> = cells.read("format")?;
                 let mut kinds = ty.kinds();
-                if json.is_some() && kinds.first() == Some(&Kind::Text) {
-                    kinds.insert(0, Kind::Json);
+                if kinds.first() == Some(&Kind::Text) {
+                    match self.form {
+                        Form::Current if json.is_some() => kinds.insert(0, Kind::Json),
+                        Form::Current => {}
+                        // It can't check JSON, so any text may be some.
+                        Form::Before12 => kinds.push(Kind::Json),
+                    }
                 }
                 if identity == "YES" {
                     whole_first(&mut kinds);
@@ -185,6 +248,19 @@ impl Task for ReadSchema {
                     comment: comment.unwrap_or_default(),
                     ..Column::default()
                 });
+            }
+            5 => {
+                let table = self.table(cells)?;
+                let column = unfolded(&cells.read::<String>("column_name")?);
+                let table = self.schema.tables.get_mut(&table);
+                if let Some(table) = table.filter(|table| table.key == [&*column])
+                    && let Some(real) = table.columns.iter_mut().find(|c| c.name == column)
+                {
+                    real.default = true;
+                    if real.kinds.contains(&Kind::Int) {
+                        whole_first(&mut real.kinds);
+                    }
+                }
             }
             _ => {
                 let name = self.table(cells)?;

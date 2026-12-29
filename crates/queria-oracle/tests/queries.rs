@@ -1,6 +1,8 @@
 //! Forms of queries whose SQL Oracle is stricter about than others. These need the server that
 //! `common` describes.
 
+mod common;
+
 use queria_oracle::prelude::*;
 use queria_oracle::{Migration, test};
 
@@ -88,6 +90,135 @@ async fn links_and_subqueries(db: Db) {
     );
     let leaves = items().filter(|i| !i.below().exist() && i.above().label == "a!");
     assert_eq!(leaves.delete(db).await.unwrap(), 1);
+}
+
+/// `take` and `skip` in a query inside another, where 11g has to write them in other ways.
+#[test(MIGRATIONS)]
+#[queries]
+async fn slices_inside_a_query(db: Db) {
+    let db = &db;
+    let version = "SELECT version FROM product_component_version WHERE ROWNUM = 1";
+    let old = sql(version).one::<String>(db).await.unwrap().starts_with("11.");
+    let sorted = || items().order_by(|i| i.id);
+
+    // The value of the first row, also if that is NULL or there is none.
+    let first = sorted().select(|i| {
+        (
+            i.below().order_by_desc(|b| b.price).order_by(|b| b.id).first(|b| b.id),
+            i.below().order_by(|b| b.label.asc().nulls_first()).first(|b| b.label),
+            i.below()
+                .order_by_desc(|b| b.above().price)
+                .order_by_desc(|b| b.id)
+                .first(|b| b.id > 2),
+            i.below().first(|b| b.parent),
+        )
+    });
+    let expected = [
+        (Some(2), None, Some(true), Some(1)),
+        (Some(4), Some("b".to_owned()), Some(true), Some(2)),
+        (None, None, None, None),
+        (None, None, None, None),
+    ];
+    assert_eq!(first.to_vec(db).await.unwrap(), expected);
+    let below = |i: Items| items().filter(move |b| b.parent == i.id).order_by(|b| b.price);
+    let least = sorted().select(|i| below(i).select(|b| b.price).distinct().take(1).as_value());
+    let least = least.to_vec(db).await.unwrap();
+    assert_eq!(least, [Some(number("2.5")), Some(number("0")), None, None]);
+    // One of two rows would be a guess.
+    let several = sorted().select(|i| below(i).select(|b| b.id).take(2).as_value());
+    let error = several.to_vec(db).await.unwrap_err().to_string();
+    assert!(error.starts_with("ORA-01427"), "{error}");
+
+    let ids = async |query: Query<Items>| query.select(|i| i.id).to_vec(db).await;
+    assert_eq!(ids(sorted().filter(|i| below(i).take(1).is_not_empty())).await.unwrap(), [1, 2]);
+    assert!(ids(sorted().filter(|i| below(i).take(0).is_not_empty())).await.unwrap().is_empty());
+    // These don't use the query around them.
+    let dearest = items().order_by_desc(|i| i.price).order_by(|i| i.id).skip(1).take(2);
+    let dearest = sorted().filter(|i| i.id.is_in(dearest.select(|d| d.id)));
+    assert_eq!(ids(dearest).await.unwrap(), [1, 3]);
+    let beyond = |count: u64| sorted().filter(move |_| items().skip(count).is_not_empty());
+    assert_eq!(ids(beyond(3)).await.unwrap().len(), 4);
+    assert!(ids(beyond(4)).await.unwrap().is_empty());
+    assert_eq!(items().skip(3).count(db).await.unwrap(), 1);
+    assert_eq!(items().order_by(|i| i.id).skip(1).take(2).exists(db).await.unwrap(), true);
+    assert_eq!(items().take(u64::MAX).count(db).await.unwrap(), 4);
+
+    let second = ids(sorted().filter(|i| below(i).skip(1).is_not_empty())).await;
+    let cheapest = below;
+    let cheapest = sorted().filter(|i| i.id != cheapest(i).select(|b| b.id).take(1).as_value());
+    assert_eq!(ids(cheapest).await.unwrap(), [1, 2]);
+    match second {
+        Ok(ids) => assert_eq!((ids, old), (vec![1], false)),
+        Err(e) => assert!(old && e.to_string().contains("before Oracle 12.1"), "{e}"),
+    }
+}
+
+/// Lists of more than a thousand values, of every type that they can have.
+#[tokio::test(flavor = "multi_thread")]
+#[queries]
+async fn long_lists() {
+    #[table("lots", cols = Lots)]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Lot {
+        #[key]
+        id: i64,
+        text: String,
+        cost: rust_decimal::Decimal,
+        ratio: f64,
+        code: uuid::Uuid,
+        day: jiff::civil::Date,
+        at: jiff::civil::DateTime,
+        seen: jiff::Timestamp,
+    }
+    let server = common::Server::new().await;
+    let db = &server.db;
+    let create =
+        "CREATE TABLE lots (id NUMBER(9) PRIMARY KEY, text VARCHAR2(30) NOT NULL, cost NUMBER NOT NULL,
+                  ratio BINARY_DOUBLE NOT NULL, code RAW(16) NOT NULL, day DATE NOT NULL,
+                  at TIMESTAMP NOT NULL, seen TIMESTAMP WITH TIME ZONE NOT NULL)";
+    sql(create).execute(db).await.unwrap();
+    let start: jiff::civil::DateTime = "2026-01-01T00:00:00.25".parse().unwrap();
+    let lot = |id: i64| Lot {
+        id,
+        // As spaces, quotes and other alphabets have to survive.
+        text: format!(" 'é😀\"{id}\\ "),
+        cost: rust_decimal::Decimal::new(id * 1001, 3),
+        ratio: id as f64 / 8.0,
+        code: uuid::Uuid::from_u128(id as u128),
+        day: start.date().checked_add(jiff::Span::new().days(id % 5000)).unwrap(),
+        at: start.checked_add(jiff::Span::new().minutes(id)).unwrap(),
+        seen: jiff::Timestamp::from_second(id * 3600).unwrap(),
+    };
+    let rows: Vec<Lot> = (1..=4000).map(lot).collect();
+    lots().insert(db, &rows).await.unwrap();
+    let list: Vec<Lot> = (2001..=6000).map(lot).collect();
+    let count = async |query: Query<Lots>| query.count(db).await.unwrap();
+    macro_rules! both {
+        ($column:ident, $inside:expr, $outside:expr) => {
+            let values: Vec<_> = list.iter().map(|l| l.$column.clone()).collect();
+            let name = stringify!($column);
+            assert_eq!(count(lots().filter(|l| l.$column.is_in(&values))).await, $inside, "{name}");
+            let without = lots().filter(|l| !l.$column.is_in(&values));
+            assert_eq!(count(without).await, $outside, "not {name}");
+        };
+    }
+    both!(id, 2000, 2000);
+    both!(cost, 2000, 2000);
+    both!(ratio, 2000, 2000);
+    both!(code, 2000, 2000);
+    both!(day, 3000, 1000);
+    both!(at, 2000, 2000);
+    both!(seen, 2000, 2000);
+    both!(text, 2000, 2000);
+
+    // More than one array holds, and with other dates in the first than in the last.
+    let ids: Vec<i64> = (1001..=101_000).collect();
+    assert_eq!(count(lots().filter(|l| l.id.is_in(&ids))).await, 3000);
+    assert_eq!(count(lots().filter(|l| !l.id.is_in(&ids))).await, 1000);
+    let whole = |id: i64| lot(id).at.with().subsec_nanosecond(0).build().unwrap();
+    let times: Vec<_> = (1..40_000).map(whole).chain([lot(7).at]).collect();
+    assert_eq!(count(lots().filter(|l| l.at.is_in(&times))).await, 1);
+    server.end().await;
 }
 
 /// What a list, a limit and a lock need in Oracle.

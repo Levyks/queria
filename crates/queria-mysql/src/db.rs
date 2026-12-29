@@ -176,6 +176,10 @@ impl transaction::Connection for Connection {
     // Only the failed statement is undone.
     const FAILURE_SPOILS: bool = false;
 
+    fn dialect(&self) -> &'static dyn Dialect {
+        MySql::DIALECT
+    }
+
     async fn begin(&mut self, begin: Begin) -> Result<()> {
         const SNAPSHOT: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
         // A level is only for the next transaction.
@@ -228,30 +232,39 @@ impl transaction::Connection for Connection {
 }
 
 impl Reader<MySql> for &Db {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(transaction::run(self, task))
+        Box::pin(transaction::run(self, make))
     }
 }
 impl Writer<MySql> for &Db {}
 
 impl Reader<MySql> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 
 impl Reader<MySql> for &WriteTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> BoxFuture<'a, K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> BoxFuture<'a, K::Output>
     where
         Self: 'a,
     {
-        Box::pin(self.run_task(task))
+        Box::pin(self.run_task(make))
     }
 }
 impl Writer<MySql> for &WriteTx {}

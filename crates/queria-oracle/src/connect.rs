@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
-use oracle_thin::{Config, Connection, ServiceMethod};
+use oracle_thin::{Config, Connection, ObjectType, ServiceMethod, Value as Wire};
 use percent_encoding::percent_decode_str;
-use queria::{Error, Result, Statement};
+use queria::{Error, Kind, Result, Statement, Value};
 
+use crate::convert::{self, to_oracle};
+use crate::dialect::{self, Form};
 use crate::login::Logins;
 
 /// Statements that each connection keeps ready. Servers allow 300 at once by default, and the
@@ -34,7 +36,10 @@ pub struct Server {
     pub connection: Connection,
     /// What the session was like before the first block ran.
     before: Option<Vec<Setting>>,
+    /// How to write SQL for its version.
+    pub form: &'static Form,
     pub places: Arc<Places>,
+    lists: Arc<Lists>,
 }
 
 /// Something that lasts as long as the connection.
@@ -85,11 +90,23 @@ impl Places {
     }
 }
 
+/// The types for long lists before Oracle 12.1. They belong to the database, so what one connection
+/// asked about them is right for all.
+#[derive(Default)]
+struct Lists(Mutex<HashMap<&'static str, ObjectType>>);
+
+impl Lists {
+    fn lock(&self) -> MutexGuard<'_, HashMap<&'static str, ObjectType>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub struct Manager {
     config: Config,
     /// When tables may have changed last.
     changed: Mutex<Option<Instant>>,
     places: Arc<Places>,
+    lists: Arc<Lists>,
     logins: Arc<Logins>,
 }
 
@@ -226,6 +243,7 @@ pub fn pool_with(config: Config, most: usize) -> Pool {
         config,
         changed: Mutex::new(None),
         places: Arc::default(),
+        lists: Arc::default(),
         logins: Arc::default(),
     })
     .max_size(most.max(1))
@@ -250,14 +268,20 @@ impl managed::Manager for Manager {
 
     async fn create(&self) -> Result<Server, oracle_thin::Error> {
         let connection = self.logins.connection(&self.config).await?;
-        let [version, release, ..] = connection.server_version();
-        // `FETCH FIRST` and `JSON_TABLE` are among what comes with it.
-        if version < 12 {
+        let version = connection.server_version();
+        if version < [11, 2, 0, 0, 0] {
+            let [version, release, ..] = version;
             let message =
-                format!("Queria needs Oracle 12.1 or newer, and this is {version}.{release}");
+                format!("Queria needs Oracle 11.2 or newer, and this is {version}.{release}");
             return Err(oracle_thin::Error::Config(message));
         }
-        Ok(Server { connection, before: None, places: Arc::clone(&self.places) })
+        Ok(Server {
+            connection,
+            before: None,
+            form: Form::of(version),
+            places: Arc::clone(&self.places),
+            lists: Arc::clone(&self.lists),
+        })
     }
 
     async fn recycle(&self, server: &mut Server, metrics: &Metrics) -> RecycleResult<Self::Error> {
@@ -275,6 +299,35 @@ impl managed::Manager for Manager {
 }
 
 impl Server {
+    /// A long list as the parameter that [`Form`] has written.
+    pub async fn list(&self, kind: Kind, values: Vec<Value>) -> Result<Wire> {
+        let Some((name, _)) = dialect::list(kind, &values).filter(|_| *self.form == Form::Before12)
+        else {
+            return to_oracle(Value::Array(values));
+        };
+        let known = self.lists.lock().get(name).cloned();
+        let ty = match known {
+            Some(ty) => ty,
+            None => {
+                let ty = self.connection.object_type(&format!("SYS.{name}")).await;
+                let ty = ty.map_err(convert::error)?;
+                self.lists.lock().insert(name, ty.clone());
+                ty
+            }
+        };
+        let texts = name == "ODCIVARCHAR2LIST";
+        let item = |value| match to_oracle(value)? {
+            Wire::Float(v) => {
+                let message = format!("{v} can't be in a list of more than 1000 values");
+                Err(Error::Unsupported(message))
+            }
+            Wire::Date(date) | Wire::Timestamp(date) if texts => Ok(date.to_string().into()),
+            item => Ok(item),
+        };
+        let items = values.into_iter().map(item).collect::<Result<Vec<_>>>()?;
+        ty.list(items).map(Wire::Object).map_err(convert::error)
+    }
+
     /// Remembers what a block could change, as Oracle doesn't tell what it was afterwards.
     pub async fn expect_changes(&mut self) -> Result<(), oracle_thin::Error> {
         if self.before.is_none() {

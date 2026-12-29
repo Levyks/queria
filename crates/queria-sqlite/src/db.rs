@@ -2,7 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use queria::blocking::{self, Begin, Savepoint};
-use queria::{Atomic, Cells, Done, Error, Reader, Result, Statement, Task, Value, Writer};
+use queria::{
+    Atomic, Backend, Cells, Dialect, Done, Error, Reader, Result, Statement, Task, Value, Writer,
+};
 use rusqlite::fallible_iterator::FallibleIterator;
 
 use crate::Sqlite;
@@ -362,10 +364,14 @@ impl<K: Task> Task for Started<K> {
 }
 
 impl Reader<Sqlite> for &Db {
-    fn run<'a, K: Task + 'a>(self, mut task: K) -> Result<K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> Result<K::Output>
     where
         Self: 'a,
     {
+        let mut task = make(Sqlite::DIALECT);
         let begin = match task.atomic() {
             Atomic::No => {
                 let Some(first) = task.next()? else { return task.finish() };
@@ -383,20 +389,26 @@ impl Reader<Sqlite> for &Db {
 impl Writer<Sqlite> for &Db {}
 
 impl Reader<Sqlite> for &ReadTx {
-    fn run<'a, K: Task + 'a>(self, task: K) -> Result<K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> Result<K::Output>
     where
         Self: 'a,
     {
-        self.run_task(task)
+        self.run_task(make(Sqlite::DIALECT))
     }
 }
 
 impl Reader<Sqlite> for &WriteTx<'_> {
-    fn run<'a, K: Task + 'a>(self, task: K) -> Result<K::Output>
+    fn run<'a, K: Task + 'a>(
+        self,
+        make: impl FnOnce(&'static dyn Dialect) -> K + Send + 'a,
+    ) -> Result<K::Output>
     where
         Self: 'a,
     {
-        self.run_task(task)
+        self.run_task(make(Sqlite::DIALECT))
     }
 }
 impl Writer<Sqlite> for &WriteTx<'_> {}

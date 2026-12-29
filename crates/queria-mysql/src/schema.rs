@@ -21,12 +21,13 @@ impl Db {
     /// Changing one that was applied is an error. So is one that failed halfway: a
     /// statement such as `CREATE TABLE` can't be undone, so a person must look.
     pub async fn migrate(&self, migrations: &[Migration<'_>]) -> Result<usize> {
-        self.run(Migrate::new(migrations, split_statements)?).await
+        let task = Migrate::new(migrations, split_statements)?;
+        self.run(|_| task).await
     }
 
     /// The tables and views this database has.
     pub async fn schema(&self) -> Result<Schema> {
-        self.run(ReadSchema::new()).await
+        self.run(|_| ReadSchema::new()).await
     }
 
     /// Compares structs with the database and reports every difference at once. Meant for

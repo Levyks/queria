@@ -160,11 +160,9 @@ async fn indexes_are_used() {
     assert_eq!(things().filter(|t| t.at.is_in(&halves)).count(db).await.unwrap(), 1500);
     let few: Vec<_> = (1..=1500).map(|n| hour(1_000_000 + n)).collect();
     assert_eq!(things().filter(|t| t.day.is_in(&few) && t.id > 0).count(db).await.unwrap(), 0);
-    let blocks = reads(
-        &server,
-        "SELECT COUNT(*) FROM \"THINGS\" t1 WHERE t1.\"DAY\" IN (SELECT CAST(v AS DATE)%\"ID\"",
-    )
-    .await;
+    let blocks =
+        reads(&server, "SELECT COUNT(*) FROM \"THINGS\" t1 WHERE t1.\"DAY\" IN (SELECT %\"ID\"")
+            .await;
     assert!(blocks < 5000, "{blocks}");
     server.end().await;
 }
@@ -400,7 +398,11 @@ async fn others_change_tables() {
         sql("SELECT id FROM lasting").one::<i64>(&tx).await?;
         sql("SELECT COUNT(*) FROM recent").one::<i64>(&tx).await
     });
-    assert_eq!(late.await.unwrap_err().kind(), Some(&ErrorKind::Conflict));
+    match late.await {
+        // 11g knows that the table is older than the transaction.
+        Ok(count) => assert_eq!(count, 3),
+        Err(e) => assert_eq!(e.kind(), Some(&ErrorKind::Conflict)),
+    }
     server.end().await;
     db.clone().close().await.unwrap();
 }
@@ -468,8 +470,12 @@ async fn tables_made_elsewhere_in_the_pool() {
     client.execute(&make("by_client"), &[]).await.unwrap();
     drop(client);
     assert_eq!(read("by_client").await, 0);
-    let slow =
-        format!("BEGIN DBMS_SESSION.SLEEP(7); EXECUTE IMMEDIATE '{}'; END;", make("by_block"));
+    // Every version can wait like this, and without a privilege.
+    let slow = format!(
+        "DECLARE t DATE := SYSDATE + 7 / 86400;
+         BEGIN WHILE SYSDATE < t LOOP NULL; END LOOP; EXECUTE IMMEDIATE '{}'; END;",
+        make("by_block")
+    );
     sql(slow).execute(db).await.unwrap();
     assert_eq!(read("by_block").await, 0);
     server.end().await;
@@ -558,11 +564,10 @@ async fn upserts_with_nulls() {
     }
     let server = Server::new().await;
     let db = &server.db;
-    sql("CREATE TABLE places (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a NUMBER(9),
-         b VARCHAR2(9), c NUMBER(9) UNIQUE, runs NUMBER(9) NOT NULL, UNIQUE (a, b))")
-    .execute(db)
-    .await
-    .unwrap();
+    let create =
+        "CREATE TABLE places (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a NUMBER(9),
+                  b VARCHAR2(9), c NUMBER(9) UNIQUE, runs NUMBER(9) NOT NULL, UNIQUE (a, b))";
+    server.make(create).await;
     for runs in [1, 2, 3] {
         let list = [(Some(1), None), (Some(1), Some("x")), (None, Some("x")), (None, None)];
         let list = list.map(|(a, b): (Option<i64>, Option<&str>)| (a, b));
@@ -606,9 +611,11 @@ async fn upserts_with_nulls_use_the_key() {
     }
     let server = Server::new().await;
     let db = &server.db;
-    for text in [
+    let create =
         "CREATE TABLE spots (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a NUMBER(9),
-         b VARCHAR2(9), runs NUMBER(9) NOT NULL, UNIQUE (a, b))",
+                  b VARCHAR2(9), runs NUMBER(9) NOT NULL, UNIQUE (a, b))";
+    server.make(create).await;
+    for text in [
         "INSERT INTO spots (a, b, runs)
          SELECT LEVEL, DECODE(MOD(LEVEL, 2), 0, 'y'), 0 FROM dual CONNECT BY LEVEL <= 50000",
         "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, 'SPOTS'); END;",

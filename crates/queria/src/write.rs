@@ -10,7 +10,7 @@ use crate::render::{
 };
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
-use crate::task::{self, Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
+use crate::task::{Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
 use crate::value::{Kind, SqlType};
 
 /// Rows to insert. Made by `insert!`.
@@ -52,19 +52,16 @@ impl<T: Table> Insert<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        let key: Vec<_> = T::INFO.key().collect();
-        let ignore = Conflict { key: &key, update: &[], any: true };
-        let ignore = self.ignore.then_some(&ignore);
-        db.run(InsertAll { statements: self.statements(ignore, None), inserted: 0 })
+        db.run(move |dialect| InsertAll {
+            statements: self.plain_statements(dialect, None),
+            inserted: 0,
+        })
     }
 
     /// The SQL and parameters of `run`, for logging and tests. A long list can need several
     /// statements.
     pub fn to_sql(&self) -> Result<Vec<Statement>> {
-        let key: Vec<_> = T::INFO.key().collect();
-        let ignore = Conflict { key: &key, update: &[], any: true };
-        let ignore = self.ignore.then_some(&ignore);
-        self.clone().statements(ignore, None).into_iter().collect()
+        self.clone().plain_statements(T::Backend::DIALECT, None).into_iter().collect()
     }
 
     /// Inserts one row and returns the value the database made for it: a generated column,
@@ -74,40 +71,52 @@ impl<T: Table> Insert<T> {
         D: Writer<T::Backend> + 'a,
         T::Generated: SqlType,
     {
+        db.run(move |dialect| InsertId::<T::Generated> {
+            statement: Some(self.id_statement(dialect)),
+            id: None,
+        })
+    }
+
+    fn id_statement(self, dialect: &'static dyn Dialect) -> Result<Statement> {
         let source = Source::new(T::INFO);
-        let returns = T::Backend::DIALECT.returning();
+        let returns = dialect.returning();
         let generated = T::INFO.generated();
-        let returning = generated.filter(|_| returns);
-        let returning = returning.map(|c| [Tree::new(Node::Column(source, c.name))]);
-        let statement = if self.rows.len() == 1 && !self.ignore {
-            task::renderer::<T::Backend>().insert(
-                T::INFO,
-                &self.columns,
-                self.rows,
-                None,
-                returning.as_ref().map(|columns| (source, &columns[..])),
-            )
-        } else {
-            Err(Error::Unsupported("`id` needs an insert of exactly one row".to_owned()))
-        };
         // Told now, and not after the row was added.
-        let statement = match generated {
-            Some(column) if !returns && !column.generated => Err(Error::Unsupported(format!(
+        if let Some(column) = generated.filter(|column| !returns && !column.generated) {
+            return Err(Error::Unsupported(format!(
                 "this database only tells numbers that it counts itself, and not `{}`; make the \
                  key in the app",
                 column.name
-            ))),
-            _ => statement,
-        };
-        db.run(InsertId::<T::Generated> { statement: Some(statement), id: None })
+            )));
+        }
+        if self.rows.len() != 1 || self.ignore {
+            let message = "`id` needs an insert of exactly one row";
+            return Err(Error::Unsupported(message.to_owned()));
+        }
+        let returning = generated.filter(|_| returns);
+        let returning = returning.map(|c| [Tree::new(Node::Column(source, c.name))]);
+        let returning = returning.as_ref().map(|columns| (source, &columns[..]));
+        Renderer::new(dialect).insert(T::INFO, &self.columns, self.rows, None, returning)
+    }
+
+    /// Without an upsert, but perhaps leaving out rows that exist.
+    fn plain_statements(
+        self,
+        dialect: &'static dyn Dialect,
+        returning: Option<(Source, &[Tree])>,
+    ) -> VecDeque<Result<Statement>> {
+        let key: Vec<_> = T::INFO.key().collect();
+        let ignore = Conflict { key: &key, update: &[], any: true };
+        let ignore = self.ignore.then_some(&ignore);
+        self.statements(dialect, ignore, returning)
     }
 
     fn statements(
         self,
+        dialect: &'static dyn Dialect,
         conflict: Option<&Conflict<'_>>,
         returning: Option<(Source, &[Tree])>,
     ) -> VecDeque<Result<Statement>> {
-        let dialect = T::Backend::DIALECT;
         statements(dialect, T::INFO, &self.columns, self.rows, conflict, returning)
     }
 
@@ -121,12 +130,11 @@ impl<T: Table> Insert<T> {
         let source = Source::new(T::INFO);
         let mut columns = Vec::new();
         let decoder = f(T::at(source)).columns(&mut columns);
-        let key: Vec<_> = T::INFO.key().collect();
-        let ignore = Conflict { key: &key, update: &[], any: true };
-        let ignore = self.ignore.then_some(&ignore);
         InsertReturning {
             rows: self.rows.len(),
-            statements: self.statements(ignore, Some((source, &columns))),
+            statements: Box::new(move |dialect| {
+                self.plain_statements(dialect, Some((source, &columns)))
+            }),
             decoder: Arc::new(decoder),
             of: std::marker::PhantomData,
         }
@@ -140,11 +148,14 @@ impl<T: Table> Insert<T> {
     }
 }
 
+/// Writes the statements for a server.
+type Statements = Box<dyn FnOnce(&'static dyn Dialect) -> VecDeque<Result<Statement>> + Send>;
+
 /// An insert that returns something of each new row. Made by [`Insert::returning`].
 #[must_use = "an insert does nothing until `one` or `to_vec`"]
 pub struct InsertReturning<R, B> {
     rows: usize,
-    statements: VecDeque<Result<Statement>>,
+    statements: Statements,
     decoder: Arc<dyn Decode<Out = R>>,
     of: std::marker::PhantomData<fn() -> B>,
 }
@@ -152,28 +163,30 @@ pub struct InsertReturning<R, B> {
 impl<R: Send + 'static, B: Backend> InsertReturning<R, B> {
     /// Inserts one row and returns what was asked of it.
     pub fn one<'a, D: Writer<B> + 'a>(self, db: D) -> B::Output<'a, R> {
-        let rows = self.rows;
-        let mut task = self.task(ExactlyOne(Optional(None)));
-        if rows != 1 {
-            let message = "`one` needs an insert of exactly one row".to_owned();
-            task.statements = [Err(Error::Unsupported(message))].into();
-        }
-        db.run(task)
+        db.run(move |dialect| {
+            let rows = self.rows;
+            let mut task = self.task(dialect, ExactlyOne(Optional(None)));
+            if rows != 1 {
+                let message = "`one` needs an insert of exactly one row".to_owned();
+                task.statements = [Err(Error::Unsupported(message))].into();
+            }
+            task
+        })
     }
 
     /// Inserts every row, or none, and returns what was asked of the ones that were added.
     pub fn to_vec<'a, D: Writer<B> + 'a>(self, db: D) -> B::Output<'a, Vec<R>> {
-        db.run(self.task(Vec::new()))
+        db.run(move |dialect| self.task(dialect, Vec::new()))
     }
 
     /// The SQL and parameters, for logging and tests. A long list can need several
     /// statements.
     pub fn to_sql(self) -> Result<Vec<Statement>> {
-        self.statements.into_iter().collect()
+        (self.statements)(B::DIALECT).into_iter().collect()
     }
 
-    fn task<C: Collect<R>>(self, collect: C) -> Written<R, C> {
-        Written { statements: self.statements, decoder: self.decoder, collect }
+    fn task<C: Collect<R>>(self, dialect: &'static dyn Dialect, collect: C) -> Written<R, C> {
+        Written { statements: (self.statements)(dialect), decoder: self.decoder, collect }
     }
 }
 
@@ -229,20 +242,20 @@ impl<T: Table> Upsert<T> {
     where
         D: Writer<T::Backend> + 'a,
     {
-        db.run(Quiet(self.task()))
+        db.run(move |dialect| Quiet(self.task(dialect)))
     }
 
     /// The SQL and parameters of `run`, for logging and tests. A list can need several
     /// statements.
     pub fn to_sql(&self) -> Result<Vec<Statement>> {
-        self.clone().task().statements.into_iter().collect()
+        self.clone().task(T::Backend::DIALECT).statements.into_iter().collect()
     }
 
-    fn task(self) -> InsertAll {
+    fn task(self, dialect: &'static dyn Dialect) -> InsertAll {
         let key: Vec<_> = T::INFO.key().collect();
         let columns = &self.insert.columns;
         let known = !self.on.is_empty() && self.on.iter().all(|c| columns.contains(c));
-        if T::Backend::DIALECT.needs_conflict_target() && !known && !columns.is_empty() {
+        if dialect.needs_conflict_target() && !known && !columns.is_empty() {
             let message = "an upsert must set the columns that tell whether a row exists: the \
                            primary key, or the ones chosen with `.on(|t| t.column)`";
             let problem = Err(Error::Unsupported(message.to_owned()));
@@ -251,7 +264,8 @@ impl<T: Table> Upsert<T> {
         let fixed = |c: &&str| key.contains(c) || self.on.contains(c) || self.keep.contains(c);
         let update: Vec<_> = columns.iter().copied().filter(|c| !fixed(c)).collect();
         let conflict = Conflict { key: &self.on, update: &update, any: false };
-        InsertAll { statements: self.insert.statements(Some(&conflict), None), inserted: 0 }
+        let statements = self.insert.statements(dialect, Some(&conflict), None);
+        InsertAll { statements, inserted: 0 }
     }
 }
 

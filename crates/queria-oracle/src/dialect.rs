@@ -13,10 +13,48 @@ pub struct Oracle;
 
 impl Backend for Oracle {
     type Output<'a, T: Send + 'a> = BoxFuture<'a, T>;
-    const DIALECT: &'static dyn Dialect = &Oracle;
+    /// What `to_sql` shows, as it knows no server.
+    const DIALECT: &'static dyn Dialect = &Form::Current;
 }
 impl Returning for Oracle {}
 impl ConflictTarget for Oracle {}
+
+/// How SQL is written, which depends on the version of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Current,
+    /// Before 12.1, which brought `FETCH FIRST` and `JSON_TABLE`.
+    Before12,
+}
+
+impl Form {
+    pub fn of([version, ..]: [u8; 5]) -> &'static Form {
+        if version < 12 { &Form::Before12 } else { &Form::Current }
+    }
+}
+
+/// How many values a [`list`] can have.
+const LONGEST_LIST: usize = 32_767;
+
+/// Before 12.1, a long list is a value of a collection type that every database has. Returns that
+/// type, and how to get the value of an item. `None` for what none of them holds.
+pub fn list(kind: Kind, values: &[Value]) -> Option<(&'static str, &'static str)> {
+    let value = "COLUMN_VALUE";
+    match kind {
+        Kind::Bool | Kind::Int | Kind::Decimal | Kind::Float => Some(("ODCINUMBERLIST", value)),
+        Kind::Text => Some(("ODCIVARCHAR2LIST", value)),
+        Kind::Bytes | Kind::Uuid => Some(("ODCIRAWLIST", value)),
+        Kind::Date => Some(("ODCIDATELIST", value)),
+        Kind::DateTime | Kind::Timestamp if values.iter().all(has_whole_seconds) => {
+            Some(("ODCIDATELIST", value))
+        }
+        // There is none for fractions of a second.
+        Kind::DateTime | Kind::Timestamp => {
+            Some(("ODCIVARCHAR2LIST", "TO_TIMESTAMP(COLUMN_VALUE, 'YYYY-MM-DD HH24:MI:SS.FF')"))
+        }
+        _ => None,
+    }
+}
 
 /// The name in the database of a name in a struct. Oracle turns names without quotes into upper
 /// case, so `books` is `BOOKS`. One with an upper-case letter is taken as it is, and so is what
@@ -115,7 +153,7 @@ macro_rules! month_later {
     };
 }
 
-impl Dialect for Oracle {
+impl Dialect for Form {
     fn quote(&self) -> char {
         '"'
     }
@@ -134,7 +172,10 @@ impl Dialect for Oracle {
     }
 
     fn slices(&self) -> Slices {
-        Slices::Fetch { needs_order: false }
+        match self {
+            Form::Current => Slices::Fetch { needs_order: false },
+            Form::Before12 => Slices::Rownum,
+        }
     }
 
     /// Every value is sent with its type, also a NULL. Naming one here would change what a number
@@ -157,13 +198,52 @@ impl Dialect for Oracle {
         1000
     }
 
-    /// The array is a JSON text. Many short lists take the server seconds to read, and there is
-    /// one such statement for every length.
+    /// The array is a JSON text, or a [`list`]. Many short lists take the server seconds to read, and
+    /// there is one such statement for every length.
     fn lists_are_arrays(&self, length: usize, kind: Kind) -> bool {
         length > self.max_list() && in_json(kind).is_some()
     }
 
+    fn split_array(&self, _: Kind, values: Vec<Value>) -> Vec<Vec<Value>> {
+        match self {
+            Form::Current => vec![values],
+            Form::Before12 => values.chunks(LONGEST_LIST).map(<[_]>::to_vec).collect(),
+        }
+    }
+
+    /// 11g would go through all of the arrays for each row if they had conditions of their own.
+    fn in_arrays(&self, sql: &mut String, kind: Kind, arrays: &[(usize, &[Value])]) -> bool {
+        if *self != Form::Before12 {
+            return false;
+        }
+        let lists = arrays.iter().map(|(index, values)| {
+            let (ty, value) = list(kind, values).expect("it is only asked for these");
+            (index, ty, value)
+        });
+        let lists: Vec<_> = lists.collect();
+        let mut values = arrays.iter().flat_map(|(_, values)| *values);
+        let has_null = values.any(|value| matches!(value, Value::Null));
+        let mixed = lists.iter().any(|(_, ty, _)| *ty != lists[0].1);
+        for (i, (index, ty, value)) in lists.iter().enumerate() {
+            sql.push_str(if i == 0 { " IN (" } else { " UNION ALL " });
+            let value = match *ty {
+                "ODCIDATELIST" if mixed => "CAST(COLUMN_VALUE AS TIMESTAMP)",
+                _ => value,
+            };
+            let _ = write!(sql, "SELECT {value} FROM TABLE(:{index})");
+            if !has_null {
+                // Then it can join a table to what `NOT IN` leaves out.
+                let _ = write!(sql, " WHERE {value} IS NOT NULL");
+            }
+        }
+        sql.push(')');
+        true
+    }
+
     fn in_array(&self, sql: &mut String, index: usize, kind: Kind, values: &[Value]) {
+        if self.in_arrays(sql, kind, &[(index, values)]) {
+            return;
+        }
         let (mut value, ty) = in_json(kind).expect("it is only asked for these");
         if ty == "TIMESTAMP" && values.iter().all(has_whole_seconds) {
             // A `DATE` can only use its index then, and a `TIMESTAMP` can too.
