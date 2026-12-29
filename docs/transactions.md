@@ -16,7 +16,7 @@ db.write(|tx| {
 
 It saves on `Ok`, and undoes everything on `Err` or a panic. Use `tx` for every call inside, not `db`.
 
-On Postgres and MySQL the closure is asynchronous, and gets `tx` by value:
+On a server the closure is asynchronous, and gets `tx` by value:
 
 ```rust,ignore
 db.write(async |tx| {

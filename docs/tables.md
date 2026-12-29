@@ -56,6 +56,8 @@ The tool reads your `Cargo.toml` to find out which database you use:
 | TrixDB | TrixDB, inside the program | |
 | MySQL | TrixDB, with its own extensions turned off | |
 | Postgres | a container of `postgres:18`, removed afterwards | `--features postgres` |
+| SQL Server | the same with Microsoft's image for 2022, if you set `ACCEPT_EULA=Y` | `--features sqlserver` |
+| Oracle | the same with `gvenzl/oracle-free:23-slim-faststart` | `--features oracle` |
 
 You can choose another place:
 
@@ -66,7 +68,7 @@ queria generate --database library.db
 ```
 
 - `--docker` uses a new container, and removes it afterwards. For MySQL, install with `--features mysql`.
-- `--server` makes a new database on that server, and drops it afterwards.
+- `--server` makes a new database on that server, and drops it afterwards. On Oracle it is a new user.
 - `--database` doesn't run the migrations. It only reads the database as it is.
 
 ## Settings
@@ -126,5 +128,5 @@ db.check_schema(TABLES)?;    // optional: compares it with your structs
 
 - Several programs can start at once. One does the work, and the others wait.
 - Changing a file that already ran is an error. Add a new file instead.
-- On SQLite and Postgres each file runs in a transaction, so one that fails leaves nothing behind. A statement that can't run in one, such as `VACUUM` or `CREATE INDEX CONCURRENTLY`, needs a file of its own that starts with the line `-- no-transaction`.
-- MySQL and TrixDB save each `CREATE` and `ALTER` at once. If a file stops halfway, the next start says so and doesn't go on until you repair it.
+- On SQLite, Postgres and SQL Server each file runs in a transaction, so one that fails leaves nothing behind. A statement that can't run in one, such as `VACUUM` or `CREATE INDEX CONCURRENTLY`, needs a file of its own that starts with the line `-- no-transaction`.
+- MySQL, TrixDB and Oracle save each `CREATE` and `ALTER` at once. If a file stops halfway, the next start says so and doesn't go on until you repair it.

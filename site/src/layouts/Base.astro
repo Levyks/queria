@@ -7,7 +7,7 @@ import Mark from '../components/Mark.astro';
 import Search from '../components/Search.astro';
 import { url } from '../lib/url';
 interface Props { title: string; description?: string; section?: string }
-const { title, description = 'Typed queries for Rust on SQLite, Postgres, MySQL and TrixDB. Write filters as plain Rust, see the SQL, and let the compiler find the mistakes.', section } = Astro.props;
+const { title, description = 'Typed queries for Rust on SQLite, Postgres, MySQL, SQL Server, Oracle and TrixDB. Write filters as plain Rust, see the SQL, and let the compiler find the mistakes.', section } = Astro.props;
 const nav = [['guides', 'Guides', 'guides/getting-started/'], ['databases', 'Databases', 'guides/databases/'], ['performance', 'Speed', 'performance/']];
 ---
 <!doctype html>

@@ -2,7 +2,7 @@
 
 ## Functions of the database
 
-Columns and expressions have methods for the common functions. Queria writes them in the way of each database, so `due.add_days(14)` works on all four:
+Columns and expressions have methods for the common functions. Queria writes them in the way of each database, so `due.add_days(14)` works on all six:
 
 | On | Methods |
 | --- | --- |
@@ -78,4 +78,4 @@ let decades: Vec<Decade> =
     .to_vec(db)?;
 ```
 
-Use `?` for each value, and `$1`, `$2` on Postgres. It runs with `to_vec`, `first`, `one`, `optional` and `each`, or with `execute` if it returns no rows. The compiler can't check it, so a test should run it.
+Use `?` for each value. Three databases have numbers instead: `$1` on Postgres, `@P1` on SQL Server and `:1` on Oracle. It runs with `to_vec`, `first`, `one`, `optional` and `each`, or with `execute` if it returns no rows. The compiler can't check it, so a test should run it.

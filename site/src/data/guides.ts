@@ -14,11 +14,13 @@ export const guides = [
     ['testing', 'Tests', 'A database for each test.'],
   ] },
   { title: 'Databases', items: [
-    ['databases', 'How they differ', 'Compare the four, and their connections.'],
+    ['databases', 'How they differ', 'Compare the six, and their connections.'],
     ['sqlite', 'SQLite', 'Files, settings, full-text search, how values are kept.'],
     ['trixdb', 'TrixDB', 'The one that speaks MySQL inside your program.'],
     ['postgres', 'Postgres', 'Arrays, enums, JSON, and fewer trips.'],
     ['mysql', 'MySQL', 'What MySQL does in its own way.'],
+    ['sqlserver', 'SQL Server', 'Snapshots, text and its collations, encryption.'],
+    ['oracle', 'Oracle', 'Names, empty text, types, and blocks of PL/SQL.'],
   ] },
   { title: 'Reference', items: [
     ['limits', 'Known limits', 'What Queria cannot do.'],

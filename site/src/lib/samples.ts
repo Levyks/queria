@@ -3,6 +3,8 @@ import source from '../../../docs/library/src/samples.rs?raw';
 import sqlite from '../../../docs/library/recorded/sqlite.txt?raw';
 import postgres from '../../../docs/library/recorded/postgres.txt?raw';
 import mysql from '../../../docs/library/recorded/mysql.txt?raw';
+import sqlserver from '../../../docs/library/recorded/sqlserver.txt?raw';
+import oracle from '../../../docs/library/recorded/oracle.txt?raw';
 import results from '../../../docs/library/recorded/results.txt?raw';
 
 // TrixDB speaks the SQL of MySQL, so it would show the same.
@@ -10,6 +12,8 @@ export const databases = [
   { id: 'sqlite', name: 'SQLite', waits: false, sql: parts(sqlite) },
   { id: 'postgres', name: 'Postgres', waits: true, sql: parts(postgres) },
   { id: 'mysql', name: 'MySQL', waits: true, sql: parts(mysql) },
+  { id: 'sqlserver', name: 'SQL Server', waits: true, sql: parts(sqlserver) },
+  { id: 'oracle', name: 'Oracle', waits: true, sql: parts(oracle) },
 ];
 const found = parts(results);
 
@@ -40,7 +44,7 @@ export function lines(sql: string) {
     let out = '';
     for (let i = 0; i < line.length; i++) {
       depth += line[i] === '(' ? 1 : line[i] === ')' ? -1 : 0;
-      const word = depth === 0 && line.slice(i).match(/^ (FROM|LEFT JOIN|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|SET|VALUES|AND) /);
+      const word = depth === 0 && line.slice(i).match(/^ (FROM|LEFT JOIN|WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|FETCH|SET|VALUES|SELECT|AND) /);
       out += word ? (word[1] === 'AND' ? '\n ' : '\n') : '';
       if (!word || word[1] === 'AND') out += line[i];
     }

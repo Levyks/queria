@@ -48,7 +48,7 @@ const themes = { light: codeLight as any, dark: codeDark as any };
   .rust { border-right: 1px solid var(--line); }
   .head { display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px 0 22px; font-size: 0.86rem; color: var(--muted); }
   .choice { display: flex; gap: 2px; margin-left: auto; padding: 2px; border-radius: 8px; background: var(--hover); }
-  .choice button { padding: 3px 10px; border: 0; border-radius: 6px; background: none; font-size: 0.84rem; color: var(--muted); }
+  .choice button { padding: 3px 10px; border: 0; border-radius: 6px; background: none; font-size: 0.84rem; color: var(--muted); white-space: nowrap; }
   .choice button:hover { color: var(--text); }
   .choice button[aria-pressed='true'] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / 0.12); }
   .explorer :global(pre) { padding: 6px 22px 12px; font-size: 0.815rem; line-height: 1.68; overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
@@ -65,7 +65,10 @@ const themes = { light: codeLight as any, dark: codeDark as any };
   }
   @media (max-width: 460px) {
     .head { padding-left: 16px; }
-    .choice button { padding: 3px 7px; }
+    .sql .head { padding: 0 8px; }
+    .sql .head > span { display: none; }
+    .choice { margin: 0 auto; }
+    .choice button { padding: 3px 6px; font-size: 0.82rem; }
     .explorer :global(pre), .rust p, .result { padding-inline: 16px; }
   }
 </style>

@@ -22,7 +22,7 @@ let found = books()
 | `.min(db, …)`, `.max(db, …)`, `.sum(db, …)` | one value |
 | `.each(db, …)` | nothing. It calls you for each row, without collecting them |
 
-On Postgres and MySQL, add `.await`.
+With a database on a server, add `.await`.
 
 ## Conditions
 

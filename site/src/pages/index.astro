@@ -39,6 +39,8 @@ const databases = [
   ['TrixDB', 'In your program', '0.2.3', 'trixdb'],
   ['Postgres', 'On a server, with .await', '13 and 18', 'postgres'],
   ['MySQL', 'On a server, with .await', '8.4', 'mysql'],
+  ['SQL Server', 'On a server, with .await', '2022', 'sqlserver'],
+  ['Oracle', 'On a server, with .await', '21 and 23', 'oracle'],
 ];
 ---
 <Base title="Queria">
@@ -46,7 +48,7 @@ const databases = [
     <header>
       <h1>Queries in<br />plain&nbsp;Rust</h1>
       <div>
-        <p>Queria brings the style of LINQ and Entity Framework Core to Rust. Filters, joins and updates are ordinary closures, checked while you compile and sent as SQL to SQLite, Postgres, MySQL or TrixDB.</p>
+        <p>Queria brings the style of LINQ and Entity Framework Core to Rust. Filters, joins and updates are ordinary closures, checked while you compile and sent as SQL to SQLite, Postgres, MySQL, SQL Server, Oracle or TrixDB.</p>
         <div class="go">
           <a class="button primary" href={url('guides/getting-started/')}>Get started</a>
           <Install />
@@ -101,7 +103,7 @@ const databases = [
     <section>
       <div class="intro">
         <h2>A database for every test</h2>
-        <p>Each test gets its own, with your migrations applied. On SQLite and TrixDB it is a copy in memory. On Postgres it is a new database, dropped afterwards.</p>
+        <p>Each test gets its own, with your migrations applied. On SQLite and TrixDB it is a copy in memory. On Postgres, SQL Server and Oracle it is made on a server, and dropped afterwards.</p>
         <p><a href={url('guides/testing/')}>Testing guide</a></p>
       </div>
       <div class="box"><Source code={sample(testing)} name="tests" /></div>
@@ -109,7 +111,7 @@ const databases = [
 
     <section>
       <div class="intro">
-        <h2>Four databases</h2>
+        <h2>Six databases</h2>
         <p>One crate for each. The queries look the same, and the compiler refuses what a database can't do.</p>
         <p><a href={url('guides/databases/')}>How they differ</a></p>
       </div>

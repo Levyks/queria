@@ -1,6 +1,6 @@
 # Your first queries
 
-Make a small library in SQLite, put a book in it, and ask for it back. The other databases work the same way: only the crate changes, and Postgres and MySQL need `.await`.
+Make a small library in SQLite, put a book in it, and ask for it back. The other databases work the same way: only the crate changes, and those on a server need `.await`.
 
 ## Create a project
 

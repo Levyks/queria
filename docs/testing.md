@@ -19,9 +19,11 @@ Tests run at the same time without seeing each other.
 | --- | --- |
 | SQLite and TrixDB | In memory. The migrations run once, and every test gets a copy |
 | Postgres | On the server in `QUERIA_POSTGRES_URL`, made for this test and dropped afterwards |
+| SQL Server | The same, with `QUERIA_SQLSERVER_URL` |
+| Oracle | A new user on the server in `QUERIA_ORACLE_URL`, dropped afterwards |
 | MySQL | Not supported. Make a database yourself |
 
-On Postgres the test is asynchronous:
+With a server the test is asynchronous:
 
 ```rust,ignore
 #[queria_postgres::test(crate::schema::MIGRATIONS)]
@@ -30,7 +32,7 @@ async fn a_returned_book_is_free(db: Db) {
 }
 ```
 
-The user in the address must be allowed to create databases:
+The user in the address must be allowed to create databases, or users on Oracle. For Postgres:
 
 ```powershell
 docker run -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres

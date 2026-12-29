@@ -89,7 +89,7 @@ loans().everything().delete(db)?;
 
 ## Return what was written
 
-On SQLite and Postgres, `returning` gives something of each row, as it is afterwards, in the same statement:
+On every database except MySQL and TrixDB, `returning` gives something of each row, as it is afterwards, in the same statement:
 
 ```rust
 let (id, copies) = insert!(Book { title: "Persuasion", author_id: id })
