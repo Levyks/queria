@@ -136,8 +136,8 @@ pub const fn single_key(table: &'static TableInfo) -> &'static str {
 }
 
 /// Builds the expression `sql_fn!` describes.
-pub fn template<T, B>(text: &'static str, args: Vec<Tree>) -> Expr<T, B> {
-    Expr::of(Node::Template(text, args))
+pub fn template<T: SqlType, B>(text: &'static str, args: Vec<Tree>) -> Expr<T, B> {
+    Expr::of(Node::Template(text, args, T::KIND == Kind::Bool))
 }
 
 /// Builds a condition or a value from an operator that one database has.

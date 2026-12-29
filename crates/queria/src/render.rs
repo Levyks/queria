@@ -32,6 +32,28 @@ pub trait Dialect: Sync {
     /// The character around identifiers.
     fn quote(&self) -> char;
 
+    /// Writes the name of a table or column.
+    fn name(&self, sql: &mut String, name: &str) {
+        quote(sql, self.quote(), name);
+    }
+
+    /// Whether a condition is a value like any other. Otherwise `WHERE` only takes conditions,
+    /// a result or a column only takes values, and truth is kept as 1 and 0. In the text of a
+    /// function, `{?0}` is an argument that has to be a condition.
+    fn has_booleans(&self) -> bool {
+        true
+    }
+
+    /// What follows a `SELECT` without a table.
+    fn no_table(&self) -> &'static str {
+        ""
+    }
+
+    /// How `take` and `skip` are written.
+    fn slices(&self) -> Slices {
+        Slices::Limit
+    }
+
     /// Writes a parameter. `index` starts at 1. `typed` is false where the database can
     /// tell the type from the other side of a comparison.
     fn placeholder(&self, sql: &mut String, index: usize, kind: Kind, typed: bool);
@@ -72,6 +94,17 @@ pub trait Dialect: Sync {
 
     /// How `take` works in an `UPDATE` or `DELETE`.
     fn limited_writes(&self) -> LimitedWrites;
+
+    /// What stands between a table and its alias in an `UPDATE` or `DELETE`.
+    fn write_alias(&self) -> &'static str {
+        " AS "
+    }
+
+    /// Whether these are written `UPDATE t1 SET ... FROM table AS t1` and
+    /// `DELETE t1 FROM table AS t1`.
+    fn writes_from(&self) -> bool {
+        false
+    }
 
     /// Whether `FOR UPDATE` exists. A database where only one transaction writes at a time
     /// doesn't need it.
@@ -114,8 +147,32 @@ pub trait Dialect: Sync {
         false
     }
 
-    /// Writes what happens when an inserted row already exists.
-    fn conflict(&self, sql: &mut String, conflict: &Conflict<'_>);
+    /// How rows that may exist are written, for a database that has `MERGE` for it.
+    fn merge(&self) -> Option<Merge> {
+        None
+    }
+
+    /// Writes what happens when an inserted row already exists. Not used with `merge`.
+    fn conflict(&self, sql: &mut String, conflict: &Conflict<'_>) {
+        let _ = (sql, conflict);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slices {
+    /// `LIMIT 10 OFFSET 20`
+    Limit,
+    /// `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY`, which some databases only take after an
+    /// `ORDER BY`.
+    Fetch { needs_order: bool },
+}
+
+/// The parts of a `MERGE` that databases write in their own way.
+#[derive(Clone, Copy, Debug)]
+pub struct Merge {
+    /// After the table's name.
+    pub hint: &'static str,
+    pub end: &'static str,
 }
 
 /// How to choose where NULLs are sorted.
@@ -207,7 +264,7 @@ impl Renderer {
     }
 
     fn name(&mut self, name: &str) {
-        quote(&mut self.sql, self.dialect.quote(), name);
+        self.dialect.name(&mut self.sql, name);
     }
 
     fn separated<I: IntoIterator>(
@@ -232,24 +289,22 @@ impl Renderer {
     }
 
     pub fn count(mut self, body: &Body, columns: &[Tree]) -> Result<Statement> {
-        let mut body = body.clone();
-        if !body.sliced() {
-            body.order.clear();
-        }
         if body.sliced() || body.distinct || body.total || !body.group.is_empty() {
             self.sql.push_str("SELECT COUNT(*) FROM (");
-            self.query(&body, columns, true);
+            self.unordered(body, columns, true);
             self.sql.push_str(") counted");
         } else {
-            self.query(&body, &[Tree::new(Node::CountRows)], false);
+            self.unordered(body, &[Tree::new(Node::CountRows)], false);
         }
         self.finish()
     }
 
     pub fn exists(mut self, body: &Body) -> Result<Statement> {
-        self.sql.push_str("SELECT EXISTS (");
-        self.query(body, &[], false);
-        self.sql.push(')');
+        let booleans = self.dialect.has_booleans();
+        self.sql.push_str(if booleans { "SELECT EXISTS (" } else { "SELECT CASE WHEN EXISTS (" });
+        self.unordered(body, &[], false);
+        self.sql.push_str(if booleans { ")" } else { ") THEN 1 ELSE 0 END" });
+        self.sql.push_str(self.dialect.no_table());
         self.finish()
     }
 
@@ -261,13 +316,14 @@ impl Renderer {
     ) -> Result<Statement> {
         let picked = self.pick(body);
         self.sql.push_str("UPDATE ");
-        self.write_target(body)?;
+        let table = self.write_target(body, "")?;
         self.sql.push_str(" SET ");
         self.separated(", ", set, |r, (column, value)| {
             r.name(column);
             r.sql.push_str(" = ");
             r.node(value, false);
         });
+        self.sql.push_str(&table);
         if picked {
             self.sql.push_str(" FROM picked");
         }
@@ -278,8 +334,9 @@ impl Renderer {
 
     pub fn delete(mut self, body: &Body, returning: &[Tree]) -> Result<Statement> {
         let picked = self.pick(body);
-        self.sql.push_str("DELETE FROM ");
-        self.write_target(body)?;
+        self.sql.push_str("DELETE ");
+        let table = self.write_target(body, "FROM ")?;
+        self.sql.push_str(&table);
         if picked {
             self.sql.push_str(" USING picked");
         }
@@ -313,7 +370,9 @@ impl Renderer {
         keys
     }
 
-    fn write_target(&mut self, body: &Body) -> Result<()> {
+    /// Writes the table to change, with `before` in front. Returns what has to follow the
+    /// changes.
+    fn write_target(&mut self, body: &Body, before: &str) -> Result<String> {
         if body.filters.is_empty() && body.limit.is_none() && !body.everything {
             return Err(Error::Unfiltered);
         }
@@ -325,13 +384,23 @@ impl Renderer {
             self.problem = Some("this database can't update or delete with `skip`");
         }
         let alias = self.alias();
+        let start = self.sql.len();
         self.table_name(body.from.table);
-        // Some databases insist on `AS` here.
-        let _ = write!(self.sql, " AS t{alias}");
+        // Some databases insist on `AS` here, and one refuses it.
+        let _ = write!(self.sql, "{}t{alias}", self.dialect.write_alias());
+        let table = self.sql.split_off(start);
+        let later = if self.dialect.writes_from() {
+            let _ = write!(self.sql, "t{alias}");
+            format!(" FROM {table}")
+        } else {
+            self.sql.push_str(before);
+            self.sql.push_str(&table);
+            String::new()
+        };
         // Never ready: these statements have no joins, so links become subqueries.
         let placed = Placed { source: body.from, alias, by_name: false, ready: false };
         self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
-        Ok(())
+        Ok(later)
     }
 
     fn write_tail(&mut self, body: &Body, picked: bool) {
@@ -371,6 +440,14 @@ impl Renderer {
         conflict: Option<&Conflict<'_>>,
         returning: Option<(Source, &[Tree])>,
     ) -> Result<Statement> {
+        if let (Some(conflict), Some(merge)) = (conflict, self.dialect.merge()) {
+            let known = conflict.key.iter().all(|key| columns.contains(key));
+            // Without its key, which the database makes then, a row can't exist yet.
+            if known && !conflict.key.is_empty() {
+                return self.merge(table, columns, rows, conflict, merge);
+            }
+        }
+        let conflict = conflict.filter(|_| self.dialect.merge().is_none());
         self.sql.push_str("INSERT INTO ");
         self.table_name(table);
         if returning.is_some() {
@@ -407,6 +484,60 @@ impl Renderer {
         self.finish()
     }
 
+    /// Inserts rows, or changes or keeps the ones that exist.
+    fn merge(
+        mut self,
+        table: &'static TableInfo,
+        columns: &[&'static str],
+        rows: impl IntoIterator<Item = Vec<Cell>>,
+        conflict: &Conflict<'_>,
+        merge: Merge,
+    ) -> Result<Statement> {
+        self.sql.push_str("MERGE INTO ");
+        self.table_name(table);
+        self.sql.push_str(merge.hint);
+        self.sql.push_str(" t1 USING (");
+        self.separated(" UNION ALL ", rows, |r, row| {
+            r.sql.push_str("SELECT ");
+            r.separated(", ", row.into_iter().zip(columns), |r, (cell, column)| {
+                match cell {
+                    Cell::Value(value, kind) => r.param(value, kind, true),
+                    Cell::Computed(tree) => r.node(&tree, true),
+                }
+                r.sql.push_str(" AS ");
+                r.name(column);
+            });
+            r.sql.push_str(r.dialect.no_table());
+        });
+        self.sql.push_str(") n ON (");
+        let new = |r: &mut Self, column: &&str| {
+            r.sql.push_str("n.");
+            r.name(column);
+        };
+        self.separated(" AND ", conflict.key, |r, column| {
+            r.sql.push_str("t1.");
+            r.name(column);
+            r.sql.push_str(" = ");
+            new(r, column);
+        });
+        self.sql.push(')');
+        if !conflict.update.is_empty() {
+            self.sql.push_str(" WHEN MATCHED THEN UPDATE SET ");
+            self.separated(", ", conflict.update, |r, column| {
+                r.name(column);
+                r.sql.push_str(" = ");
+                new(r, column);
+            });
+        }
+        self.sql.push_str(" WHEN NOT MATCHED THEN INSERT (");
+        self.separated(", ", columns, |r, column| r.name(column));
+        self.sql.push_str(") VALUES (");
+        self.separated(", ", columns, new);
+        self.sql.push(')');
+        self.sql.push_str(merge.end);
+        self.finish()
+    }
+
     fn returning(&mut self, columns: &[Tree]) {
         if !columns.is_empty() {
             if !self.dialect.returning_knows_alias() {
@@ -432,6 +563,15 @@ impl Renderer {
     fn table(&mut self, table: &TableInfo, alias: u32) {
         self.table_name(table);
         let _ = write!(self.sql, " t{alias}");
+    }
+
+    /// Writes a query whose order says nothing, unless it decides which rows there are. Some
+    /// databases refuse it then.
+    fn unordered(&mut self, body: &Body, columns: &[Tree], named: bool) {
+        if body.sliced() || body.order.is_empty() {
+            return self.query(body, columns, named);
+        }
+        self.query(&Body { order: Vec::new(), ..body.clone() }, columns, named);
     }
 
     /// Without `columns` this writes `SELECT 1`. `named` gives each column a distinct
@@ -483,7 +623,7 @@ impl Renderer {
             let alias = self.scope().tables[i + 1].alias;
             self.table(join.source.table, alias);
             self.sql.push_str(" ON ");
-            self.node(&join.on, true);
+            self.condition(&join.on);
             self.links(i + 1);
         }
 
@@ -549,7 +689,7 @@ impl Renderer {
         }
         self.sql.push_str(keyword);
         if let [only] = list {
-            self.node(only, true);
+            self.condition(only);
         } else {
             self.all(list);
         }
@@ -559,8 +699,8 @@ impl Renderer {
     fn all(&mut self, list: &[Tree]) {
         self.separated(" AND ", list, |r, n| match &**n {
             // Handwritten SQL may have an `OR` in it too.
-            Node::Any(_) | Node::Template(..) => r.atom(n, true),
-            _ => r.node(n, true),
+            Node::Any(_) | Node::Template(..) => r.condition_atom(n),
+            _ => r.condition(n),
         });
     }
 
@@ -572,8 +712,11 @@ impl Renderer {
         self.separated(", ", order, |r, sort| {
             let native = r.dialect.null_order() == NullOrder::Native;
             if let (Some(first), false) = (sort.nulls_first, native) {
+                let booleans = r.dialect.has_booleans();
+                r.sql.push_str(if booleans { "" } else { "CASE WHEN " });
                 r.atom(&sort.by, true);
-                r.sql.push_str(if first { " IS NOT NULL, " } else { " IS NULL, " });
+                r.sql.push_str(if first { " IS NOT NULL" } else { " IS NULL" });
+                r.sql.push_str(if booleans { ", " } else { " THEN 1 ELSE 0 END, " });
             }
             r.node(&sort.by, true);
             if sort.descending {
@@ -587,6 +730,23 @@ impl Renderer {
 
     fn slice(&mut self, body: &Body) {
         let largest = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        if let Slices::Fetch { needs_order } = self.dialect.slices() {
+            if !body.sliced() {
+                return;
+            }
+            if needs_order && body.order.is_empty() {
+                self.sql.push_str(" ORDER BY (SELECT NULL)");
+            }
+            self.sql.push_str(" OFFSET ");
+            self.param(Value::Int(largest(body.offset)), Kind::Int, false);
+            self.sql.push_str(" ROWS");
+            if let Some(limit) = body.limit {
+                self.sql.push_str(" FETCH NEXT ");
+                self.param(Value::Int(largest(limit)), Kind::Int, false);
+                self.sql.push_str(" ROWS ONLY");
+            }
+            return;
+        }
         match body.limit {
             Some(limit) => {
                 self.sql.push_str(" LIMIT ");
@@ -678,6 +838,46 @@ impl Renderer {
         }
     }
 
+    /// Writes something that is true or false, where the database expects that.
+    fn condition(&mut self, tree: &Tree) {
+        match &**tree {
+            _ if self.dialect.has_booleans() => self.write(tree, true),
+            Node::Bool(value) => self.sql.push_str(if *value { "1 = 1" } else { "1 = 0" }),
+            node if node.is_condition() => self.write(tree, true),
+            _ => {
+                self.atom(tree, true);
+                self.sql.push_str(" = 1");
+            }
+        }
+    }
+
+    /// The same as an operand.
+    fn condition_atom(&mut self, tree: &Tree) {
+        if self.dialect.has_booleans() {
+            return self.atom(tree, true);
+        }
+        self.sql.push('(');
+        self.condition(tree);
+        self.sql.push(')');
+    }
+
+    /// Writes a value.
+    fn node(&mut self, tree: &Tree, typed: bool) {
+        match &**tree {
+            _ if self.dialect.has_booleans() => self.write(tree, typed),
+            Node::Bool(value) => self.sql.push(if *value { '1' } else { '0' }),
+            node if node.is_condition() => {
+                // Neither is for NULL, which stays that.
+                self.sql.push_str("CASE WHEN ");
+                self.write(tree, true);
+                self.sql.push_str(" THEN 1 WHEN NOT ");
+                self.condition_atom(tree);
+                self.sql.push_str(" THEN 0 END");
+            }
+            _ => self.write(tree, typed),
+        }
+    }
+
     /// Writes an expression as an operand, in parentheses if it needs them.
     fn atom(&mut self, tree: &Tree, typed: bool) {
         let whole = match &**tree {
@@ -689,7 +889,7 @@ impl Renderer {
             | Node::Case(..)
             | Node::CountRows => true,
             Node::Function(f, kind, _) => is_call(self.dialect.function(*f, *kind)),
-            Node::Template(text, _) => is_call(text),
+            Node::Template(text, ..) => is_call(text),
             _ => false,
         };
         if whole {
@@ -709,7 +909,7 @@ impl Renderer {
         self.atom(b, both);
     }
 
-    fn node(&mut self, tree: &Tree, typed: bool) {
+    fn write(&mut self, tree: &Tree, typed: bool) {
         match &**tree {
             Node::Column(source, name) => self.column(*source, name),
             Node::Param(value, kind) => self.shared(tree, *kind, typed, || value.clone()),
@@ -718,10 +918,10 @@ impl Renderer {
                 self.sides(a, operator, b)
             }
             Node::All(list) => self.all(list),
-            Node::Any(list) => self.separated(" OR ", list, |r, n| r.node(n, true)),
+            Node::Any(list) => self.separated(" OR ", list, |r, n| r.condition(n)),
             Node::Not(a) => {
                 self.sql.push_str("NOT ");
-                self.atom(a, true);
+                self.condition_atom(a);
             }
             Node::IsNull(a) => {
                 self.atom(a, true);
@@ -774,12 +974,12 @@ impl Renderer {
             Node::Function(function, kind, args) => {
                 self.template(self.dialect.function(*function, *kind), args);
             }
-            Node::Template(text, args) => self.template(text, args),
+            Node::Template(text, args, _) => self.template(text, args),
             Node::Case(branches, otherwise) => {
                 self.sql.push_str("CASE");
                 for (when, then) in branches {
                     self.sql.push_str(" WHEN ");
-                    self.node(when, true);
+                    self.condition(when);
                     self.sql.push_str(" THEN ");
                     self.node(then, true);
                 }
@@ -795,7 +995,7 @@ impl Renderer {
 
     fn nested(&mut self, query: &Subquery) {
         self.sql.push('(');
-        self.query(&query.body, &query.columns, false);
+        self.unordered(&query.body, &query.columns, false);
         self.sql.push(')');
     }
 
@@ -805,13 +1005,16 @@ impl Renderer {
             let (before, tail) = rest.split_at(start);
             self.sql.push_str(before);
             let argument = tail.find('}').and_then(|end| {
-                let open = tail[1..end].strip_prefix('=');
-                let index: usize = open.unwrap_or(&tail[1..end]).parse().ok()?;
-                Some((end, args.get(index)?, open.is_none()))
+                let inside = &tail[1..end];
+                let index = inside.trim_start_matches(['=', '?']);
+                Some((end, args.get(index.parse::<usize>().ok()?)?, inside.as_bytes()[0]))
             });
             match argument {
-                Some((end, tree, typed)) => {
-                    self.atom(tree, typed);
+                Some((end, tree, mark)) => {
+                    match mark {
+                        b'?' => self.condition_atom(tree),
+                        mark => self.atom(tree, mark != b'='),
+                    }
                     rest = &tail[end + 1..];
                 }
                 None => {
@@ -886,7 +1089,8 @@ fn is_call(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_call;
+    use super::*;
+    use crate::table::ColumnInfo;
 
     #[test]
     fn calls() {
@@ -895,5 +1099,124 @@ mod tests {
         assert!(!is_call("LOWER({0}) || LOWER({1})"));
         assert!(!is_call("{0} -> {1}"));
         assert!(!is_call("NOT ({0} <=> {1})"));
+    }
+
+    /// A database without booleans and `LIMIT`, and with `MERGE`.
+    struct Plain;
+    impl Dialect for Plain {
+        fn quote(&self) -> char {
+            '"'
+        }
+        fn placeholder(&self, sql: &mut String, _: usize, _: Kind, _: bool) {
+            sql.push('?');
+        }
+        fn has_booleans(&self) -> bool {
+            false
+        }
+        fn no_table(&self) -> &'static str {
+            " FROM DUAL"
+        }
+        fn slices(&self) -> Slices {
+            Slices::Fetch { needs_order: true }
+        }
+        fn writes_from(&self) -> bool {
+            true
+        }
+        fn merge(&self) -> Option<Merge> {
+            Some(Merge { hint: " WITH (HOLDLOCK)", end: ";" })
+        }
+        fn null_order(&self) -> NullOrder {
+            NullOrder::Emulated
+        }
+        fn limited_writes(&self) -> LimitedWrites {
+            LimitedWrites::BySubquery
+        }
+        fn rows_per_insert(&self, _: usize, _: bool) -> usize {
+            1
+        }
+        fn function(&self, function: Function, _: Kind) -> &'static str {
+            match function {
+                Function::IsTrue => "CASE WHEN {?0} THEN 1 ELSE 0 END",
+                _ => "INSTR({0}, {1}) > 0",
+            }
+        }
+    }
+
+    const fn column(name: &'static str, kind: Kind, key: bool) -> ColumnInfo {
+        let (nullable, generated, default) = (false, false, false);
+        ColumnInfo { name, field: name, kind, nullable, key, generated, default }
+    }
+    static JOBS: TableInfo = TableInfo {
+        name: "jobs",
+        columns: &[column("id", Kind::Int, true), column("on", Kind::Bool, false)],
+    };
+
+    #[test]
+    fn without_booleans() {
+        let from = Source::new(&JOBS);
+        let id = || Tree::new(Node::Column(from, "id"));
+        let on = || Tree::new(Node::Column(from, "on"));
+        let small = || Tree::new(Node::Compare(" < ", id(), id()));
+        let mut body = Body::new(from);
+        body.filters = vec![
+            on(),
+            Tree::new(Node::Not(on())),
+            Tree::new(Node::Any(vec![small(), Tree::new(Node::Bool(false))])),
+            Tree::new(Node::Compare(" = ", on(), small())),
+        ];
+        body.limit = Some(5);
+        let chosen = [on(), Tree::new(Node::Function(Function::IsTrue, Kind::Bool, vec![on()]))];
+        let sql = |statement: Result<Statement>| statement.unwrap().sql;
+        assert_eq!(
+            sql(Renderer::new(&Plain).select(&body, &chosen)),
+            "SELECT t1.\"on\", CASE WHEN (t1.\"on\" = 1) THEN 1 ELSE 0 END FROM \"jobs\" t1 \
+             WHERE t1.\"on\" = 1 AND NOT (t1.\"on\" = 1) AND (t1.\"id\" < t1.\"id\" OR 1 = 0) \
+             AND t1.\"on\" = (CASE WHEN t1.\"id\" < t1.\"id\" THEN 1 \
+             WHEN NOT (t1.\"id\" < t1.\"id\") THEN 0 END) \
+             ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        );
+        let mut body = Body::new(from);
+        body.order = vec![Sort { by: id(), descending: true, nulls_first: Some(false) }];
+        assert_eq!(
+            sql(Renderer::new(&Plain).select(&body, &[id()])),
+            "SELECT t1.\"id\" FROM \"jobs\" t1 \
+             ORDER BY CASE WHEN t1.\"id\" IS NULL THEN 1 ELSE 0 END, t1.\"id\" DESC"
+        );
+        body.filters = vec![small()];
+        assert_eq!(
+            sql(Renderer::new(&Plain).exists(&body)),
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM \"jobs\" t1 WHERE t1.\"id\" < t1.\"id\") \
+             THEN 1 ELSE 0 END FROM DUAL"
+        );
+        assert_eq!(
+            sql(Renderer::new(&Plain).update(&body, &[("on", small())], &[])),
+            "UPDATE t1 SET \"on\" = CASE WHEN t1.\"id\" < t1.\"id\" THEN 1 \
+             WHEN NOT (t1.\"id\" < t1.\"id\") THEN 0 END FROM \"jobs\" AS t1 \
+             WHERE t1.\"id\" < t1.\"id\""
+        );
+        assert_eq!(
+            sql(Renderer::new(&Plain).delete(&body, &[])),
+            "DELETE t1 FROM \"jobs\" AS t1 WHERE t1.\"id\" < t1.\"id\""
+        );
+    }
+
+    #[test]
+    fn merging() {
+        let row =
+            || vec![Cell::Value(Value::Int(1), Kind::Int), Cell::Computed(Node::Bool(true).into())];
+        let conflict = Conflict { key: &["id"], update: &["on"], any: false };
+        let insert = |columns: &[&'static str], conflict: &Conflict<'_>| {
+            let row = row().into_iter().take(columns.len()).collect();
+            Renderer::new(&Plain).insert(&JOBS, columns, [row], Some(conflict), None).unwrap().sql
+        };
+        assert_eq!(
+            insert(&["id", "on"], &conflict),
+            "MERGE INTO \"jobs\" WITH (HOLDLOCK) t1 USING (SELECT ? AS \"id\", 1 AS \"on\" FROM DUAL) n \
+             ON (t1.\"id\" = n.\"id\") WHEN MATCHED THEN UPDATE SET \"on\" = n.\"on\" \
+             WHEN NOT MATCHED THEN INSERT (\"id\", \"on\") VALUES (n.\"id\", n.\"on\");"
+        );
+        let keep = Conflict { update: &[], any: true, ..conflict };
+        assert!(!insert(&["id", "on"], &keep).contains("UPDATE"));
+        assert_eq!(insert(&["on"], &keep), "INSERT INTO \"jobs\" (\"on\") VALUES (?)");
     }
 }

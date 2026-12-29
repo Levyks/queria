@@ -56,8 +56,8 @@ pub enum Node {
     Scalar(Arc<Subquery>),
     /// The kind is the one of the first argument.
     Function(Function, Kind, Vec<Tree>),
-    /// SQL text with `{0}`, `{1}`, ... for the arguments.
-    Template(&'static str, Vec<Tree>),
+    /// SQL text with `{0}`, `{1}`, ... for the arguments, and whether it is a condition.
+    Template(&'static str, Vec<Tree>, bool),
     Case(Vec<(Tree, Tree)>, Option<Tree>),
     CountRows,
 }
@@ -222,6 +222,30 @@ impl Body {
 }
 
 impl Node {
+    /// Whether this is true or false by itself, and not a value that is.
+    pub fn is_condition(&self) -> bool {
+        match self {
+            Node::Compare(..)
+            | Node::All(_)
+            | Node::Any(_)
+            | Node::Not(_)
+            | Node::IsNull(_)
+            | Node::IsNotNull(_)
+            | Node::InList(..)
+            | Node::InQuery(..)
+            | Node::Exists(_) => true,
+            Node::Function(function, ..) => matches!(
+                function,
+                Function::Contains
+                    | Function::StartsWith
+                    | Function::EndsWith
+                    | Function::IsDistinctFrom
+            ),
+            Node::Template(_, _, condition) => *condition,
+            _ => false,
+        }
+    }
+
     pub fn each_source(&self, f: &mut dyn FnMut(Source)) {
         match self {
             Node::Column(source, _) => f(*source),
@@ -233,7 +257,7 @@ impl Node {
             Node::All(list)
             | Node::Any(list)
             | Node::Function(_, _, list)
-            | Node::Template(_, list) => list.iter().for_each(|n| n.each_source(f)),
+            | Node::Template(_, list, _) => list.iter().for_each(|n| n.each_source(f)),
             Node::Not(a) | Node::IsNull(a) | Node::IsNotNull(a) => a.each_source(f),
             Node::InList(a, list) => {
                 a.each_source(f);

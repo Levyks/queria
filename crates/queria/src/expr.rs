@@ -330,7 +330,7 @@ macro_rules! both {
         impl<T: Number, B> Neg for $kind<T, B> {
             type Output = Expr<T, B>;
             fn neg(self) -> Expr<T, B> {
-                Expr::of(Node::Template("(-{0})", vec![self.tree()]))
+                Expr::of(Node::Template("(-{0})", vec![self.tree()], false))
             }
         }
 
