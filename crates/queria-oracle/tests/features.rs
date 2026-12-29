@@ -238,10 +238,8 @@ async fn types() {
         [s.local.set("-009999-01-01T00:00:00".parse::<jiff::civil::DateTime>().unwrap())]
     });
     assert!(late.await.unwrap_err().to_string().contains("between the years"));
-    let object = sql("SELECT XMLTYPE('<a/>') AS x FROM dual").one::<String>(db).await;
-    assert!(
-        object.unwrap_err().to_string().contains("column X: the type SYS.XMLTYPE can't be read")
-    );
+    let xml = sql("SELECT XMLTYPE('<a/>') AS x FROM dual").one::<String>(db).await.unwrap();
+    assert_eq!(xml.trim(), "<a/>");
     assert_eq!(samples().count(db).await.unwrap(), 3);
     server.end().await;
 }

@@ -3,7 +3,7 @@ use std::future::Future;
 use deadpool::managed::{Object, PoolError};
 use oracle_thin::{Config, QueryResult, Value as Wire};
 use queria::transaction::{self, Begin, BoxFuture, Savepoint};
-use queria::{Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Writer};
+use queria::{Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer};
 
 use crate::Oracle;
 use crate::connect::{self, Effect, Manager, Places, Pool, Server, effect};
@@ -383,7 +383,7 @@ impl Connection {
         if may_change_tables {
             self.expect_change();
         }
-        let mut result = result.map_err(|e| failed(task, e))?;
+        let result = result.map_err(|e| failed(task, e))?;
         self.reads = self.reads.map(|reads| reads + 1);
         if !self.open && !reads && self.server().connection.in_transaction() {
             // Not together with the statement, which takes no notice of a cancelled call while it
@@ -403,28 +403,28 @@ impl Connection {
         let done = Done { affected: result.rows_affected, ..Done::default() };
         if !statement.into.is_empty() {
             // Each place has one value for every row.
-            let mut places: Vec<_> =
-                result.outputs.into_iter().map(|values| values.into_iter()).collect();
-            while let Some(first) = places[0].next() {
-                let rest = places[1..].iter_mut().filter_map(Iterator::next);
-                if !give(std::iter::once(first).chain(rest), task)? {
+            for row in 0..result.outputs[0].len() {
+                let values = result.outputs.iter().filter_map(|place| place.get(row));
+                let values = values.map(|value| from_oracle(value.into()));
+                let values = values.collect::<Result<Vec<_>>>()?;
+                if !give(&mut values.into_iter(), task)? {
                     break;
                 }
             }
             return Ok(done);
         }
-        loop {
-            for row in std::mem::take(&mut result.rows) {
-                if !give(row.into_values().into_iter(), task)? {
-                    return Ok(done);
-                }
+        let mut rows = result.into_rows(&self.server().connection);
+        let mut values = Vec::new();
+        while let Some(row) = rows.next().await.map_err(|e| failed(task, e))? {
+            // All of them before the first is given out, as one that can't be read is an error.
+            for value in row.values() {
+                values.push(from_oracle(value.map_err(|e| failed(task, e))?)?);
             }
-            if !result.has_more_rows {
-                return Ok(done);
+            if !give(&mut values.drain(..), task)? {
+                break;
             }
-            let next = self.server().connection.fetch_more(&result, result.next_fetch()).await;
-            result = next.map_err(|e| failed(task, e))?;
         }
+        Ok(done)
     }
 
     /// Runs a statement for each list of values, and gets its first rows.
@@ -638,8 +638,8 @@ async fn run(
     }
 }
 
-fn give(values: impl Iterator<Item = Wire>, task: &mut impl Task) -> Result<bool> {
-    task.row(&mut Cells::converting(&mut values.map(from_oracle), convert))
+fn give(values: &mut dyn Iterator<Item = Value>, task: &mut impl Task) -> Result<bool> {
+    task.row(&mut Cells::converting(values, convert))
 }
 
 impl Reader<Oracle> for &Db {

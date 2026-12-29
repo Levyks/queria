@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use oracle_thin::{DateTime, Interval, Number, OracleType, Value as Wire};
+use oracle_thin::{DateTime, Interval, Number, OracleType, Value as Wire, ValueRef};
 use queria::{Constraint, DatabaseError, Error, ErrorKind, Kind, Result, Value, calendar};
 
 use crate::dialect::unfolded;
@@ -184,17 +184,20 @@ pub fn longer_output(output: &Wire) -> Option<Wire> {
     }
 }
 
-pub fn from_oracle(value: Wire) -> Value {
-    match value {
-        Wire::Integer(v) => Value::Int(v),
+/// Such as an object is an error, as it would look like a NULL otherwise.
+pub fn from_oracle(value: ValueRef<'_>) -> Result<Value> {
+    use ValueRef as Wire;
+
+    Ok(match value {
+        Wire::Null => Value::Null,
         Wire::Number(v) => match v.to_i64() {
             Some(whole) => Value::Int(whole),
             None => Value::Decimal(v.to_string()),
         },
         Wire::Float(v) => Value::Float(v),
         Wire::Boolean(v) => Value::Bool(v),
-        Wire::String(v) => Value::Text(v),
-        Wire::Bytes(v) => Value::Bytes(v),
+        Wire::String(v) => Value::Text(v.to_owned()),
+        Wire::Bytes(v) => Value::Bytes(v.to_vec()),
         Wire::Date(v) | Wire::Timestamp(v) => {
             // The year before 1 is -1 for Oracle.
             let year = if v.year < 0 { v.year + 1 } else { v.year };
@@ -205,9 +208,13 @@ pub fn from_oracle(value: Wire) -> Value {
         }
         Wire::Interval(v) if v.days == 0 && v.nanoseconds >= 0 => Value::Time(v.nanoseconds / 1000),
         Wire::Interval(v) => Value::Text(v.to_string()),
-        // The rest is only for parameters, or has been turned into a text already.
-        _ => Value::Null,
-    }
+        Wire::YearMonth(v) => Value::Text(v.to_string()),
+        other => {
+            let message =
+                format!("{other:?} can't be read, so convert it in SQL, such as to a text");
+            return Err(Error::Unsupported(message));
+        }
+    })
 }
 
 /// Turns a value into the one that a type of this kind is read from.
@@ -215,6 +222,8 @@ pub fn convert(value: Value, kind: Kind, nullable: bool) -> Value {
     match (value, kind) {
         // What trimming or replacing leaves of a text may be empty, which is NULL here.
         (Value::Null, Kind::Text) if !nullable => Value::Text(String::new()),
+        // The same goes for bytes, also for an empty LOB, whose contents are NULL.
+        (Value::Null, Kind::Bytes) if !nullable => Value::Bytes(Vec::new()),
         // A `Date` would lose the time, and not find the row again. This is reported as a value
         // that doesn't fit.
         (Value::DateTime(micros), Kind::Date) if micros % DAY != 0 => {
@@ -298,7 +307,9 @@ mod tests {
 
     #[test]
     fn dates() {
-        let back = |micros: i64| from_oracle(to_oracle(Value::DateTime(micros)).unwrap());
+        let back = |micros: i64| {
+            from_oracle((&to_oracle(Value::DateTime(micros)).unwrap()).into()).unwrap()
+        };
         for micros in [0, -1, 1, -DAY, 1_772_706_615_123_456, 253_402_300_799_999_999] {
             assert_eq!(back(micros), Value::DateTime(micros));
         }
@@ -323,8 +334,8 @@ mod tests {
         assert!(matches!(float(f64::NAN), Wire::Float(_)));
         assert!(matches!(float(1e300), Wire::Float(_)));
         let half = Wire::Number("0.5".parse().unwrap());
-        assert_eq!(from_oracle(half), Value::Decimal("0.5".to_owned()));
-        assert_eq!(from_oracle(Wire::Number(7.into())), Value::Int(7));
+        assert_eq!(from_oracle((&half).into()).unwrap(), Value::Decimal("0.5".to_owned()));
+        assert_eq!(from_oracle(ValueRef::Number(7.into())).unwrap(), Value::Int(7));
         assert!(to_oracle(Value::Decimal("NaN".to_owned())).is_err());
     }
 

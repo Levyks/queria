@@ -5,7 +5,6 @@
 
 use std::time::{Duration, Instant};
 
-use queria_oracle::oracle_thin::Value as OracleValue;
 use queria_oracle::prelude::*;
 
 #[table("queria_speed", cols = Speeds)]
@@ -41,12 +40,8 @@ async fn main() -> Result<()> {
     let client = db.client().await?;
     let text = "SELECT id, model FROM queria_speed WHERE id = :1 FETCH NEXT 1 ROWS ONLY";
     time("oracle-thin, one connection", || async {
-        let result = client.execute(text, &[1_i64.into()]).await.expect("it is there");
-        let row = result.rows.into_iter().next().expect("it is there").into_values();
-        let _: (Option<i64>, String) = match &row[..] {
-            [id, OracleValue::String(model)] => (id.as_i64(), model.clone()),
-            _ => unreachable!("the columns have other types"),
-        };
+        let row = client.query_one(text, (1,)).await.expect("it is there");
+        row.read::<(i64, String)>().expect("the columns have these types");
     })
     .await;
     let rows: Vec<_> = (2..1002_i64).map(|id| vec![id.into(), "z".into()]).collect();

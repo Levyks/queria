@@ -81,11 +81,11 @@ impl History {
                            WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
                                AND table_name = 'QUERIA_MIGRATIONS')
                    FROM dual";
-        let result = connection.execute(sql, &[]).await.map_err(error)?;
-        let row = &result.rows[0];
-        let owner = row[0].as_str().unwrap_or_default().replace('"', "\"\"");
+        let row = connection.query_one(sql, ()).await.map_err(error)?;
+        let (owner, count) = row.read::<(String, i64)>().map_err(error)?;
+        let owner = owner.replace('"', "\"\"");
         let table = format!("\"{owner}\".QUERIA_MIGRATIONS");
-        Ok(History { table, exists: row[1].as_i64() == Some(1) })
+        Ok(History { table, exists: count == 1 })
     }
 
     async fn applied(&self, connection: &Connection) -> Result<Vec<Applied>> {
@@ -93,20 +93,15 @@ impl History {
             "SELECT version, name, checksum, finished FROM {} ORDER BY version",
             self.table
         );
-        let mut result = connection.execute(&sql, &[]).await.map_err(error)?;
-        let mut applied = Vec::new();
-        loop {
-            applied.extend(result.rows.iter().map(|row| Applied {
-                version: row[0].as_i64().unwrap_or_default(),
-                name: row[1].as_str().unwrap_or_default().to_owned(),
-                checksum: row[2].as_str().unwrap_or_default().to_owned(),
-                finished: row[3].as_i64() == Some(1),
-            }));
-            if !result.has_more_rows {
-                return Ok(applied);
-            }
-            result = connection.fetch_more(&result, result.next_fetch()).await.map_err(error)?;
-        }
+        type Row = (i64, Option<String>, Option<String>, bool);
+        let rows = connection.query_as::<Row>(&sql, ()).await.map_err(error)?;
+        let applied = rows.into_iter().map(|(version, name, checksum, finished)| Applied {
+            version,
+            name: name.unwrap_or_default(),
+            checksum: checksum.unwrap_or_default(),
+            finished,
+        });
+        Ok(applied.collect())
     }
 
     /// Whether nothing is missing. One that isn't finished may be running right now.
@@ -246,12 +241,12 @@ async fn compilation_errors(connection: &Connection, part: &Part<'_>) -> Result<
                WHERE attribute = 'ERROR' AND name = :1
                ORDER BY sequence FETCH NEXT 1 ROWS ONLY";
     let name = [created(part.sql).into()];
-    let result = connection.execute(sql, &name).await.map_err(error)?;
-    let message = match result.rows.first() {
+    let row = connection.query_opt(sql, &name).await.map_err(error)?;
+    let message = match row {
         Some(row) => {
-            let line = row[0].as_i64().and_then(|line| usize::try_from(line).ok()).unwrap_or(1);
-            let text = row[1].as_str().unwrap_or_default().trim();
-            format!("line {}: {text}", part.line + line.max(1) - 1)
+            let (line, text) = row.read::<(usize, Option<String>)>().map_err(error)?;
+            let text = text.unwrap_or_default();
+            format!("line {}: {}", part.line + line.max(1) - 1, text.trim())
         }
         None => format!("line {}: it was made, but has mistakes", part.line),
     };

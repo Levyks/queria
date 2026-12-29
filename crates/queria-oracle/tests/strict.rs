@@ -751,3 +751,16 @@ async fn numbers_in_json() {
     }
     server.end().await;
 }
+
+/// A value that can't be read isn't NULL.
+#[tokio::test]
+async fn types_without_a_match() {
+    let server = Server::new().await;
+    let db = &server.db;
+    for value in ["SYS.ODCINUMBERLIST(1, 2)", "BFILENAME('NO', 'x')"] {
+        let found = sql(format!("SELECT {value} FROM dual")).one::<Option<i64>>(db).await;
+        assert!(matches!(found, Err(Error::Unsupported(_))), "{value}: {found:?}");
+    }
+    assert_eq!(sql("SELECT 7 FROM dual").one::<i64>(db).await.unwrap(), 7);
+    server.end().await;
+}

@@ -284,18 +284,13 @@ impl Server {
     }
 
     async fn look(&self) -> Result<Vec<Setting>, oracle_thin::Error> {
-        let mut result = self.connection.execute(LOOK, &[]).await?;
-        let mut settings = Vec::new();
-        loop {
-            settings.extend(result.rows.iter().map(|row| {
-                let text = |i: usize| row[i].as_str().unwrap_or_default().to_owned();
-                Setting { kind: text(0), name: text(1), value: text(2) }
-            }));
-            if !result.has_more_rows {
-                return Ok(settings);
-            }
-            result = self.connection.fetch_more(&result, result.next_fetch()).await?;
-        }
+        let rows = self.connection.query(LOOK, ()).await?;
+        let settings = rows.iter().map(|row| {
+            let text =
+                |column: usize| row.get::<Option<String>>(column).map(Option::unwrap_or_default);
+            Ok(Setting { kind: text(0)?, name: text(1)?, value: text(2)? })
+        });
+        settings.collect()
     }
 
     /// Undoes what a block changed. Fails if something is left, which must not reach the next
