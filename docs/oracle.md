@@ -7,7 +7,7 @@ let books = books().filter(|b| b.copies > 0).to_vec(&db).await?;
 
 It connects when first used, and needs no Oracle client.
 
-**This adapter is experimental**, and tested on versions 19, 21 and 23. Test it with your own data before you depend on it. It needs version 12.1 or newer, for the SQL that Queria writes.
+**This adapter is experimental**, and tested on versions 11g, 19, 21 and 23. Test it with your own data before you depend on it. It needs version 11.2 or newer. [What 11g can't do](#oracle-11g)
 
 ## The driver
 
@@ -16,7 +16,7 @@ We wrote our own, [`oracle-thin`](https://github.com/Levyks/oracle-thin), becaus
 - **It is async**, on tokio. Oracle's own blocks a thread for each call.
 - **It is faster** in most of what we measured, and about equal in the rest. With a millisecond to the server and back, it reads 100,000 rows in 57 ms, and Oracle's in 336 ms. [All measurements](https://levyks.github.io/oracle-thin/performance/)
 - **It is more reliable and correct** in our tests, which ran the same cases through it and Oracle's. That one ends the program, waits forever or returns wrong data in [some of them](https://levyks.github.io/oracle-thin/guides/which-driver/#bugs-in-oracles-driver).
-- **It works with Oracle 11g**, which the others don't. Queria itself still needs 12.1.
+- **It works with Oracle 11g**, which the others don't.
 
 **It is also young.** Its first version is from December 2026, and it has had little use outside our tests, which run on real servers of versions 11g, 19c, 21c and 23ai. If something goes wrong, [tell us](https://github.com/Levyks/oracle-thin/issues).
 
@@ -34,7 +34,7 @@ What an expression leaves of a text can still be empty, as in `b.title.trim()`. 
 
 | In Rust | In the database |
 | --- | --- |
-| `i64` | `NUMBER(18)`, or a `NUMBER` that is an identity |
+| `i64` | `NUMBER(18)`, or a `NUMBER` that is an identity or a key that a trigger fills |
 | `Decimal` | `NUMBER`, `NUMBER(12, 3)` |
 | `f64` | `BINARY_DOUBLE`, `FLOAT` |
 | `bool` | `NUMBER(1)` with 0 or 1, or `BOOLEAN` of version 23 |
@@ -72,6 +72,31 @@ What an expression leaves of a text can still be empty, as in `b.title.trim()`. 
 - Inside `db.write`, the two statements of `with_many` can see different moments. In `db.read`, and used directly, they see the same one.
 - Oracle can't read a table that was made or changed a moment ago in a transaction like that of `db.read`. If this program did it, Queria chooses another kind for a few seconds, which doesn't notice when somebody else empties a table with `TRUNCATE`. If another program did, the error is an `ErrorKind::Conflict`.
 - A cancelled call ends its transaction, and nothing of it is saved. The server stops working on it, except while it waits for a lock.
+
+## Keys from a trigger
+
+A key that a `BEFORE INSERT` trigger fills, usually from a sequence, is `#[default]` in the struct, and `queria generate` writes that. Leave it out of an insert, and `id` returns it:
+
+```sql
+CREATE SEQUENCE books_seq;
+CREATE TRIGGER books_key BEFORE INSERT ON books FOR EACH ROW
+BEGIN
+    IF :new.id IS NULL THEN SELECT books_seq.NEXTVAL INTO :new.id FROM dual; END IF;
+END;
+/
+```
+
+Since version 12.1, an identity column does the same: `id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY`.
+
+## Oracle 11g
+
+Queries, writes, transactions and migrations work as on newer versions. Queria finds out the version when it connects, and writes its SQL for that. `to_sql` knows no server, so it shows the SQL for 12.1 and newer. For `take`, `skip` and lists of more than 1000 values, 11g gets another one with the same result.
+
+- Identity columns don't exist, so [a trigger](#keys-from-a-trigger) makes the keys.
+- Nothing checks JSON, as `IS JSON` doesn't exist. `Json<T>` works in every text column, and `queria generate` needs it under `[types]`. After an upgrade, `check_schema` asks for the check.
+- A query inside another that uses its columns can't have `skip`, or `take` together with `order_by`, `distinct` or `group_by`. Queria says so before it sends anything. `first`, `take(1)` with `as_value`, and `take` in a condition with `is_not_empty` work.
+- Such a `first` can't be of a `CLOB`, which is ORA-00932.
+- Names can have 30 bytes.
 
 ## Your own SQL
 

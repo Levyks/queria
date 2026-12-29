@@ -133,6 +133,6 @@ A group has `count`, `count_where`, `count_distinct`, `sum`, `avg`, `min` and `m
 
 ## See the SQL
 
-`to_sql`, `count_sql` and `exists_sql` return the statement instead of running it. `statement.sql` and `statement.params` have its parts.
+`to_sql`, `count_sql` and `exists_sql` return the statement instead of running it, without needing a server. `statement.sql` and `statement.params` have its parts.
 
 The same query always gives the same SQL text, so the database can keep its plan. Values are sent apart from the text, never put into it. The one exception is the number of `take` on SQLite.
