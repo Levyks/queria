@@ -3,7 +3,8 @@ name = "queria-trixdb"
 description = "LINQ-style typed queries on TrixDB"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# TrixDB 0.2.3 needs it.
+rust-version = "1.91"
 license.workspace = true
 readme.workspace = true
 homepage.workspace = true

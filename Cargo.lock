@@ -1497,7 +1497,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oracle-rs-queria"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "aes 0.8.4",
  "cbc",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "queria"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "jiff",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "queria-cli"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "queria",
  "queria-mysql",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "queria-macros"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "queria-mysql"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "mysql_async",
@@ -1804,14 +1804,14 @@ dependencies = [
 
 [[package]]
 name = "queria-mysql-dialect"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "queria",
 ]
 
 [[package]]
 name = "queria-oracle"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "deadpool",
  "futures-util",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "queria-postgres"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "deadpool",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "queria-sqlite"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "queria",
@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "queria-sqlserver"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "deadpool",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "queria-trixdb"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "queria",

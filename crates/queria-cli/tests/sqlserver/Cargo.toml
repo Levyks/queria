@@ -2,4 +2,4 @@
 [package]
 name = "project"
 [dependencies]
-queria-sqlserver = "0.2"
+queria-sqlserver = "0.3"

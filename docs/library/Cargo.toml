@@ -3,4 +3,4 @@
 [package]
 name = "library"
 [dependencies]
-queria-sqlite = "0.2"
+queria-sqlite = "0.3"

@@ -44,7 +44,7 @@ fn postgres_makes_the_file() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
-    write("Cargo.toml", "[dependencies]\nqueria-postgres = \"0.2\"\n");
+    write("Cargo.toml", "[dependencies]\nqueria-postgres = \"0.3\"\n");
     write("migrations/V1__a.sql", "CREATE TABLE a (\n  id nothing\n);");
     let program = env!("CARGO_BIN_EXE_queria");
     let check = ["check", "--server", &url];
@@ -68,7 +68,7 @@ fn sqlserver_makes_the_file() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
-    write("Cargo.toml", "[dependencies]\nqueria-sqlserver = \"0.2\"\n");
+    write("Cargo.toml", "[dependencies]\nqueria-sqlserver = \"0.3\"\n");
     write("migrations/V1__a.sql", "SELECT 1;\nGO\nCREATE TABLE a (\n  id INT nothing\n);");
     let run = |arguments: &[&str]| {
         let mut program = Command::new(env!("CARGO_BIN_EXE_queria"));
@@ -103,7 +103,7 @@ fn oracle_makes_the_file() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
-    write("Cargo.toml", "[dependencies]\nqueria-oracle = \"0.2\"\n");
+    write("Cargo.toml", "[dependencies]\nqueria-oracle = \"0.3\"\n");
     write("migrations/V1__a.sql", "CREATE TABLE a (\n  id nothing\n);");
     let program = env!("CARGO_BIN_EXE_queria");
     let check = ["check", "--server", &url];
