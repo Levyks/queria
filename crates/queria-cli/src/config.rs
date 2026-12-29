@@ -51,6 +51,7 @@ pub enum Engine {
     TrixDb,
     MySql,
     Postgres,
+    Oracle,
     Sqlite,
 }
 
@@ -140,6 +141,7 @@ fn adapter(folder: &Path) -> Result<(Engine, String), Error> {
             "queria-trixdb" => Engine::TrixDb,
             "queria-mysql" => Engine::MySql,
             "queria-postgres" => Engine::Postgres,
+            "queria-oracle" => Engine::Oracle,
             "queria-sqlite" => Engine::Sqlite,
             _ => return None,
         };

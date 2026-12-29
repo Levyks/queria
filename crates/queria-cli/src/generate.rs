@@ -154,9 +154,9 @@ impl<'a> Writer<'a> {
         out.push('\n');
         docs(out, "", &table.comment);
         if *cols == pascal(&table.name) {
-            let _ = writeln!(out, "#[table(\"{}\")]", table.name);
+            let _ = writeln!(out, "#[table({:?})]", table.name);
         } else {
-            let _ = writeln!(out, "#[table(\"{}\", cols = {cols})]", table.name);
+            let _ = writeln!(out, "#[table({:?}, cols = {cols})]", table.name);
         }
         let derives = self.derives(&["Clone", "Debug", "PartialEq"]);
         let _ = writeln!(out, "#[derive({derives})]\npub struct {row} {{");
@@ -183,7 +183,7 @@ impl<'a> Writer<'a> {
                 out.push_str("    #[default]\n");
             }
             if field.trim_start_matches("r#") != column.name {
-                let _ = writeln!(out, "    #[column(\"{}\")]", column.name);
+                let _ = writeln!(out, "    #[column({:?})]", column.name);
             }
             self.link(out, table, names, column, &field, &mut linked);
             self.values(&mut enums, table, column, row, written);
@@ -399,7 +399,9 @@ fn singular(name: &str) -> String {
 }
 
 fn field_name(column: &str) -> String {
+    // The quotes say that a name is taken exactly.
     let mut name: String = column
+        .trim_matches('"')
         .chars()
         .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
@@ -462,6 +464,7 @@ mod tests {
         assert_eq!(field_name("TYPE"), "r#type");
         assert_eq!(field_name("self"), "self_");
         assert_eq!(field_name("2nd-name"), "_2nd_name");
+        assert_eq!(field_name("\"lower\""), "lower");
         assert_eq!(Names::new("meter_load").row, "MeterLoadRow");
     }
 }

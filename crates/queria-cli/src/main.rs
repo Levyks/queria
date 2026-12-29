@@ -19,9 +19,9 @@ queria generate    writes the file
 queria check       fails if the file isn't up to date, for CI
 
 For TrixDB, MySQL and SQLite, the migrations run inside this program (on TrixDB for MySQL), and
-for Postgres on a container. To choose another database:
+for Postgres and Oracle on a container. To choose another database:
   --docker <image>     on a new container, such as mysql:8.4, removed afterwards
-  --server <url>       on a new database of a server, dropped afterwards
+  --server <url>       on a new database of a server, dropped afterwards; for Oracle, a new user
   --database <url>     doesn't run them, but reads a database as it is; the file of an SQLite one
 
   --config <file>      instead of queria.toml, where everything is optional:
@@ -35,8 +35,14 @@ for Postgres on a container. To choose another database:
     [types]
     \"changes.state\" = \"crate::State\"   # your own type for a column";
 
-/// Where the migrations of a Postgres app run, unless another place is chosen.
-const POSTGRES: &str = "postgres:18";
+/// Where the migrations of an app run that needs a server, unless another place is chosen.
+fn usual_image(engine: Engine) -> Option<&'static str> {
+    match engine {
+        Engine::Postgres => Some("postgres:18"),
+        Engine::Oracle => Some("gvenzl/oracle-free:23-slim-faststart"),
+        Engine::TrixDb | Engine::MySql | Engine::Sqlite => None,
+    }
+}
 
 pub type Error = Box<dyn std::error::Error>;
 
@@ -88,15 +94,17 @@ fn run(mut arguments: impl Iterator<Item = String>) -> Result<(), Error> {
         (Some(url), _, _) => engines::read(engine, url)?,
         (_, Some(url), _) => engines::server(engine, &files, url)?,
         (_, _, Some(image)) => engines::docker(engine, &files, &image)?,
-        (_, _, None) if engine == Engine::Postgres => {
-            eprintln!("running the migrations on {POSTGRES} in Docker");
-            engines::docker(engine, &files, POSTGRES).map_err(|e| {
-                format!("{e}\n\nWithout Docker, use a server you have: --server postgres://...")
-            })?
-        }
-        (_, _, None) if engine == Engine::Sqlite => engines::sqlite(&files)?,
-        // Its extra types would be of no use to a program for MySQL.
-        (_, _, None) => engines::trixdb(&files, engine == Engine::MySql)?,
+        (_, _, None) => match usual_image(engine) {
+            Some(image) => {
+                eprintln!("running the migrations on {image} in Docker");
+                engines::docker(engine, &files, image).map_err(|e| {
+                    format!("{e}\n\nWithout Docker, use a server you have: --server <url>")
+                })?
+            }
+            None if engine == Engine::Sqlite => engines::sqlite(&files)?,
+            // Its extra types would be of no use to a program for MySQL.
+            None => engines::trixdb(&files, engine == Engine::MySql)?,
+        },
     };
     let code = format(generate::generate(&schema, &config.options)?);
     let output = &config.output;

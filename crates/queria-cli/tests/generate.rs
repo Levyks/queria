@@ -54,6 +54,39 @@ fn postgres_makes_the_file() {
     assert!(!error.contains("can't drop"), "{error}");
 }
 
+/// `queria-oracle/tests/generated.rs` compiles that file. This needs a server, as its other
+/// tests do.
+#[test]
+#[cfg(feature = "oracle")]
+fn oracle_makes_the_file() {
+    let url = std::env::var("QUERIA_ORACLE_URL").expect("QUERIA_ORACLE_URL");
+    passes(&queria_in("oracle", &["check", "--server", &url]));
+    let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join("oracle_mistake");
+    let write = |path: &str, text: &str| {
+        let path = project.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[dependencies]\nqueria-oracle = \"0.2\"\n");
+    write("migrations/V1__a.sql", "CREATE TABLE a (\n  id nothing\n);");
+    let program = env!("CARGO_BIN_EXE_queria");
+    let check = ["check", "--server", &url];
+    let output = Command::new(program).args(check).current_dir(&project).output().unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("`V1__a.sql`, line 2: ORA-00902"), "{error}");
+    assert!(!error.contains("can't drop"), "{error}");
+}
+
+/// Set `QUERIA_ORACLE_IMAGE` to try another version.
+#[test]
+#[ignore = "needs Docker"]
+#[cfg(feature = "oracle")]
+fn oracle_makes_the_same_file_in_docker() {
+    let image = std::env::var("QUERIA_ORACLE_IMAGE");
+    let image = image.unwrap_or("gvenzl/oracle-free:23-slim-faststart".to_owned());
+    passes(&queria_in("oracle", &["check", "--docker", &image]));
+}
+
 /// `queria-sqlite/tests/generated.rs` compiles that file.
 #[test]
 #[cfg(feature = "sqlite")]
