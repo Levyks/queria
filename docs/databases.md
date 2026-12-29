@@ -22,7 +22,7 @@ Four run on a server, and their calls need `.await`, on tokio:
 | `returning` | yes | no | yes, without links | yes |
 | Upsert on other unique columns | yes | no | yes | yes |
 | `#[test]` with its own database | yes | no | yes | yes |
-| Tested on | 13 and 18 | 8.4 | 2022 | 21 and 23 |
+| Tested on | 13 and 18 | 8.4 | 2022 | 21 and 23, [experimental](oracle.md) |
 
 MariaDB isn't supported.
 

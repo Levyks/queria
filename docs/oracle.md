@@ -5,7 +5,9 @@ let db = Db::connect("oracle://me:secret@localhost:1521/FREEPDB1?pool_max=50")?;
 let books = books().filter(|b| b.copies > 0).to_vec(&db).await?;
 ```
 
-Tested on versions 21 and 23. It connects when first used, and needs no Oracle client: the driver is written in Rust.
+It connects when first used, and needs no Oracle client: the driver is written in Rust.
+
+**This adapter is experimental.** Its driver is new too. Both are tested on versions 21 and 23, but nobody has tried 19 yet. Test it with your own data before you depend on it.
 
 ## Names
 

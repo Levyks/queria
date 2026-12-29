@@ -1,7 +1,7 @@
 # Queria
 
 LINQ-style typed queries for Rust, on SQLite and [TrixDB](https://github.com/Levyks/trixdb) (sync),
-Postgres, MySQL, SQL Server and Oracle (async).
+Postgres, MySQL, SQL Server and Oracle (async). Oracle is experimental.
 
 **[Website](https://levyks.github.io/queria/)** · [Your first queries](https://github.com/Levyks/queria/blob/main/docs/getting-started.md) · [Guides](#guides)
 

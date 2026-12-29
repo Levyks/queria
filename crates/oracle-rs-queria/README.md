@@ -8,4 +8,4 @@ It is made from [`oracle-rs`](https://github.com/stiang/oracle-rs) by Stian Gryt
 
 It is tested with Oracle 21 and 23.
 
-Licensed under MIT or Apache 2.0, as `oracle-rs` is. `NOTICE` says what comes from python-oracledb.
+Licensed under MIT or Apache 2.0, as `oracle-rs` is. `NOTICE` says what comes from python-oracledb and OracleNIO.
