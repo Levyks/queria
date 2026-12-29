@@ -54,6 +54,42 @@ fn postgres_makes_the_file() {
     assert!(!error.contains("can't drop"), "{error}");
 }
 
+/// `queria-sqlserver/tests/generated.rs` compiles that file. This needs a server, as its other
+/// tests do.
+#[test]
+#[cfg(feature = "sqlserver")]
+fn sqlserver_makes_the_file() {
+    let url = std::env::var("QUERIA_SQLSERVER_URL").expect("QUERIA_SQLSERVER_URL");
+    passes(&queria_in("sqlserver", &["check", "--server", &url]));
+    // A mistake in a migration leaves no database behind.
+    let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sqlserver");
+    let write = |path: &str, text: &str| {
+        let path = project.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[dependencies]\nqueria-sqlserver = \"0.2\"\n");
+    write("migrations/V1__a.sql", "SELECT 1;\nGO\nCREATE TABLE a (\n  id INT nothing\n);");
+    let run = |arguments: &[&str]| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_queria"));
+        program.args(arguments).current_dir(&project).env_remove("ACCEPT_EULA");
+        String::from_utf8(program.output().unwrap().stderr).unwrap()
+    };
+    let error = run(&["check", "--server", &url]);
+    assert!(error.contains("`V1__a.sql`, line 4: Incorrect syntax near 'nothing'"), "{error}");
+    assert!(!error.contains("can't drop"), "{error}");
+    // The license is for people to accept.
+    assert!(run(&["check"]).contains("ACCEPT_EULA=Y"));
+}
+
+/// Set `ACCEPT_EULA=Y` if you accept Microsoft's license.
+#[test]
+#[ignore = "needs Docker"]
+#[cfg(feature = "sqlserver")]
+fn sqlserver_makes_the_same_file_in_docker() {
+    passes(&queria_in("sqlserver", &["check"]));
+}
+
 /// `queria-sqlite/tests/generated.rs` compiles that file.
 #[test]
 #[cfg(feature = "sqlite")]

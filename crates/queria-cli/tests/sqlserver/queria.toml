@@ -1,0 +1,4 @@
+[types]
+"meters.id" = "crate::MeterId"
+"meters.settings" = "Json<crate::Settings>"
+"changes.state" = "crate::State"

@@ -8,7 +8,7 @@ license.workspace = true
 readme.workspace = true
 homepage.workspace = true
 repository.workspace = true
-keywords = ["sql", "codegen", "mysql", "postgres", "sqlite"]
+keywords = ["sql", "codegen", "mysql", "sqlite", "mssql"]
 categories = ["command-line-utilities", "database"]
 include = ["src/**", "LICENSE"]
 
@@ -24,6 +24,8 @@ trixdb = ["dep:queria-trixdb"]
 mysql = ["dep:queria-mysql", "dep:tokio"]
 # The same for Postgres.
 postgres = ["dep:queria-postgres", "dep:tokio"]
+# The same for SQL Server.
+sqlserver = ["dep:queria-sqlserver", "dep:tokio"]
 # Runs migrations on SQLite inside this program, or reads a file.
 sqlite = ["dep:queria-sqlite"]
 
@@ -32,6 +34,7 @@ queria.workspace = true
 queria-mysql = { workspace = true, optional = true }
 queria-postgres = { workspace = true, optional = true }
 queria-sqlite = { workspace = true, optional = true }
+queria-sqlserver = { workspace = true, optional = true }
 queria-trixdb = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "signal", "time"], optional = true }

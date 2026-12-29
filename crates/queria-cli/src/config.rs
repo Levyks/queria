@@ -52,6 +52,7 @@ pub enum Engine {
     MySql,
     Postgres,
     Sqlite,
+    SqlServer,
 }
 
 /// One migration file: its path and its contents.
@@ -141,6 +142,7 @@ fn adapter(folder: &Path) -> Result<(Engine, String), Error> {
             "queria-mysql" => Engine::MySql,
             "queria-postgres" => Engine::Postgres,
             "queria-sqlite" => Engine::Sqlite,
+            "queria-sqlserver" => Engine::SqlServer,
             _ => return None,
         };
         Some((engine, name.replace('-', "_")))
