@@ -12,10 +12,12 @@ homepage = "https://levyks.github.io/queria/"
 repository = "https://github.com/Levyks/queria"
 
 [workspace.dependencies]
+oracle-rs-queria = { version = "0.2.4", path = "crates/oracle-rs-queria", default-features = false }
 queria = { version = "0.2.4", path = "crates/queria" }
 queria-macros = { version = "0.2.4", path = "crates/queria-macros" }
 queria-mysql = { version = "0.2.4", path = "crates/queria-mysql" }
 queria-mysql-dialect = { version = "0.2.4", path = "crates/queria-mysql-dialect" }
+queria-oracle = { version = "0.2.4", path = "crates/queria-oracle" }
 queria-postgres = { version = "0.2.4", path = "crates/queria-postgres" }
 queria-sqlite = { version = "0.2.4", path = "crates/queria-sqlite" }
 queria-trixdb = { version = "0.2.4", path = "crates/queria-trixdb" }
