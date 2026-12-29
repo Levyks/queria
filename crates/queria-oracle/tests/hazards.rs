@@ -48,17 +48,20 @@ async fn cancelled_calls_are_never_saved_silently() {
     let other = db.begin().await.unwrap();
     insert!(Note { id: 5, body: "other" }).run(&other).await.unwrap();
     let told = Arc::new(AtomicBool::new(false));
+    let given_up = tokio::sync::Notify::new();
     let saved = db.write(async |tx| {
         let told = told.clone();
         tx.after_commit(move || told.store(true, Ordering::Relaxed));
         insert!(Note { id: 1, body: "a" }).run(&tx).await?;
         // Waits for the other transaction, and is given up.
         let slow = insert!(Note { id: 5, body: "b" });
-        let _ = tokio::time::timeout(Duration::from_millis(300), slow.run(&tx)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(300), slow.run(&tx)).await.is_err());
+        given_up.notify_one();
         Ok(())
     });
     let (saved, ()) = tokio::join!(saved, async {
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        given_up.notified().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         other.commit().await.unwrap();
     });
     assert!(saved.unwrap_err().to_string().contains("cancelled"));
@@ -151,6 +154,39 @@ async fn upserts_report_other_conflicts() {
 /// `MERGE` alone fails when another transaction adds the same row at the same time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[queries]
+async fn upserts_go_on_after_a_lost_race() {
+    let server = server().await;
+    for (first, ignore) in [(0, false), (10, true)] {
+        let ids = first..first + 5;
+        let other = server.db.begin().await.unwrap();
+        insert!(Note { id: first + 2, body: "other" }).run(&other).await.unwrap();
+        let db = server.db.clone();
+        let waiting = tokio::spawn(async move {
+            if ignore {
+                let list = insert!(Note { id, body: "x" } for id in ids);
+                list.or_ignore().run(&db).await.unwrap()
+            } else {
+                upsert!(Note { id, body: "x" } for id in ids).run(&db).await.unwrap();
+                0
+            }
+        });
+        // It adds two rows, and waits for the third.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished());
+        other.commit().await.unwrap();
+        let added = waiting.await.unwrap();
+        assert_eq!(added, if ignore { 4 } else { 0 });
+        let rows = notes().filter(|n| n.id >= first).order_by(|n| n.id).to_vec(&server.db).await;
+        let bodies: Vec<_> = rows.unwrap().into_iter().map(|n| n.body).collect();
+        assert_eq!(bodies, ["x", "x", if ignore { "other" } else { "x" }, "x", "x"]);
+    }
+    server.end().await;
+}
+
+/// One row at a time: with lists, servers of 19c to 23 sometimes wait forever for a block of the
+/// index of a small table. With no driver involved, they do the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[queries]
 async fn upserts_at_the_same_time() {
     let server = server().await;
     let next = Arc::new(AtomicI64::new(0));
@@ -158,18 +194,13 @@ async fn upserts_at_the_same_time() {
         let (db, next) = (server.db.clone(), next.clone());
         tokio::spawn(async move {
             let mut added = 0;
-            for round in 0..40 {
+            for round in 0..100 {
                 // All of them get about the same keys.
-                let first = next.fetch_add(1, Ordering::Relaxed) / 4 * 5;
-                let ids = first..first + 5;
+                let id = next.fetch_add(1, Ordering::Relaxed) / 4;
                 if round % 2 == 0 {
-                    upsert!(Note { id, body: "x", ratio: 1.0 } for id in ids)
-                        .run(&db)
-                        .await
-                        .unwrap();
+                    upsert!(Note { id, body: "x", ratio: 1.0 }).run(&db).await.unwrap();
                 } else {
-                    let list = insert!(Note { id, body: "x" } for id in ids);
-                    added += list.or_ignore().run(&db).await.unwrap();
+                    added += insert!(Note { id, body: "x" }).or_ignore().run(&db).await.unwrap();
                 }
             }
             added
@@ -179,8 +210,8 @@ async fn upserts_at_the_same_time() {
     for task in tasks.collect::<Vec<_>>() {
         added += task.await.unwrap();
     }
-    assert_eq!(notes().count(&server.db).await.unwrap(), 200);
-    assert!(added <= 200);
+    assert_eq!(notes().count(&server.db).await.unwrap(), 100);
+    assert!(added <= 100);
     server.end().await;
 }
 
@@ -496,9 +527,11 @@ async fn cancelled_at_any_moment() {
         let db = db.clone();
         tokio::spawn(async move {
             let (mut given_up, mut saved) = (0, Vec::new());
+            // About half of the calls are given up, however fast the server is.
+            let mut limit = 25_000;
             for round in 0..120_i64 {
                 let key = task * 1000 + round;
-                let soon = Duration::from_micros((key * 7919 % 50_000) as u64);
+                let soon = Duration::from_micros(limit * (key * 7919 % 2000) as u64 / 1000);
                 let call = async {
                     let rows = "SELECT :1, LEVEL FROM dual CONNECT BY LEVEL <= 300";
                     let rows: Vec<(i64, i64)> = sql(rows).bind(key).to_vec(&db).await?;
@@ -510,8 +543,12 @@ async fn cancelled_at_any_moment() {
                     Ok(written) => {
                         assert_eq!(written.unwrap(), 3);
                         saved.push(key);
+                        limit = limit * 9 / 10;
                     }
-                    Err(_) => given_up += 1,
+                    Err(_) => {
+                        given_up += 1;
+                        limit = limit * 11 / 10 + 10;
+                    }
                 }
             }
             (given_up, saved)
