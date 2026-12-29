@@ -30,30 +30,38 @@ pub fn generate(schema: &Schema, options: &Options) -> Result<String> {
     tables.remove(&"queria_migrations".to_owned());
     let mut problems = Vec::new();
     for wanted in &options.tables {
-        if !tables.contains_key(&wanted.to_lowercase()) {
+        if schema.table(wanted).is_none() {
             problems.push(format!("table `{wanted}` doesn't exist"));
         }
     }
     if !options.tables.is_empty() {
-        tables.retain(|name, _| options.tables.iter().any(|t| t.eq_ignore_ascii_case(name)));
+        let wanted = options.tables.iter().filter_map(|t| schema.table(t));
+        let wanted: BTreeSet<_> = wanted.map(|t| &t.name).collect();
+        tables.retain(|_, table| wanted.contains(&table.name));
     }
-    let exists = |path: &str| {
-        path.rsplit_once('.').is_some_and(|(table, column)| {
-            let table = schema.tables.get(&table.to_lowercase());
-            table.is_some_and(|t| t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)))
-        })
+    // The path of a column, as `path_of` writes it.
+    let find = |path: &str| {
+        let (table, column) = path.rsplit_once('.')?;
+        let table = schema.table(table)?;
+        let found = table.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column));
+        found.then(|| path_of(table, column))
     };
     let columns = || schema.tables.values().flat_map(|t| &t.columns);
     let is_enum = |name: &str| columns().any(|c| enum_name(c) == Some(name));
     let mut types = BTreeMap::new();
     for (name, ty) in &options.types {
-        if !exists(name) && !is_enum(name) {
+        let path = find(name);
+        if path.is_none() && !is_enum(name) {
             problems.push(format!("column `{name}`, which has a type, doesn't exist"));
         }
-        types.insert(name.to_lowercase(), ty.as_str());
+        types.insert(path.unwrap_or_else(|| name.to_lowercase()), ty.as_str());
     }
-    for column in options.not_null.iter().filter(|c| !exists(c)) {
-        problems.push(format!("column `{column}` in `not-null` doesn't exist"));
+    let mut not_null = BTreeSet::new();
+    for column in &options.not_null {
+        match find(column) {
+            Some(path) => drop(not_null.insert(path)),
+            None => problems.push(format!("column `{column}` in `not-null` doesn't exist")),
+        }
     }
     if !problems.is_empty() {
         return Err(Error::Schema(problems));
@@ -67,6 +75,17 @@ pub fn generate(schema: &Schema, options: &Options) -> Result<String> {
         if used.contains(&chosen.row) || used.contains(&chosen.cols) {
             // The same name in two schemas.
             chosen = Names::new(&table.name);
+        }
+        let first = chosen.clone();
+        let mut number = 1;
+        while used.contains(&chosen.row) || used.contains(&chosen.cols) {
+            // One that differs in case alone.
+            number += 1;
+            chosen = Names {
+                row: format!("{}{number}", first.row),
+                cols: format!("{}{number}", first.cols),
+                function: format!("{}_{number}", first.function),
+            };
         }
         used.extend([chosen.row.clone(), chosen.cols.clone()]);
         names.insert(key.as_str(), chosen);
@@ -94,7 +113,14 @@ pub fn generate(schema: &Schema, options: &Options) -> Result<String> {
         "// Written by `queria generate` from the database's schema. Changes here are lost.\n\n\
          use {adapter}::prelude::*;\n"
     );
-    let writer = Writer { tables: &tables, names: &names, types: &types, enums: &enums, options };
+    let writer = Writer {
+        tables: &tables,
+        names: &names,
+        types: &types,
+        not_null: &not_null,
+        enums: &enums,
+        options,
+    };
     let mut written = BTreeSet::new();
     for (key, table) in &tables {
         writer.table(&mut out, table, &names[key.as_str()], &mut written);
@@ -123,6 +149,7 @@ struct Writer<'a> {
     tables: &'a BTreeMap<&'a String, &'a Table>,
     names: &'a BTreeMap<&'a str, Names>,
     types: &'a BTreeMap<String, &'a str>,
+    not_null: &'a BTreeSet<String>,
     /// The Rust names of the database's enums.
     enums: &'a BTreeMap<&'a str, String>,
     options: &'a Options,
@@ -187,8 +214,7 @@ impl<'a> Writer<'a> {
             }
             self.link(out, table, names, column, &field, &mut linked);
             self.values(&mut enums, table, column, row, written);
-            let path = format!("{}.{}", table.name, column.name);
-            let not_null = self.options.not_null.iter().any(|c| c.eq_ignore_ascii_case(&path));
+            let not_null = self.not_null.contains(&path_of(table, &column.name));
             let nullable = column.nullable != Some(false) && !not_null;
             let ty = if nullable { format!("Option<{ty}>") } else { ty };
             let _ = writeln!(out, "    pub {field}: {ty},");
@@ -227,15 +253,21 @@ impl<'a> Writer<'a> {
         let (mut table, mut column) = (table, column);
         // Links can form a circle.
         for _ in 0..10 {
-            let path = format!("{}.{column}", table.name).to_lowercase();
-            if let Some(ty) = self.types.get(&path) {
+            if let Some(ty) = self.types.get(&path_of(table, column)) {
                 return Some(ty);
             }
             let link = table.links.iter().find(|l| l.column == column)?;
-            table = self.tables.get(&link.table.to_lowercase())?;
+            table = self.find(&link.table)?.1;
             column = &link.to;
         }
         None
+    }
+
+    /// A table by its name, and its key among the tables.
+    fn find(&self, name: &str) -> Option<(&'a str, &'a Table)> {
+        let exact = self.tables.iter().find(|(_, table)| table.name == name);
+        let found = exact.or_else(|| self.tables.get_key_value(&name.to_lowercase()));
+        found.map(|(key, table)| (key.as_str(), *table))
     }
 
     fn derives(&self, own: &[&str]) -> String {
@@ -261,8 +293,7 @@ impl<'a> Writer<'a> {
             return;
         };
         // It may not be among the wanted tables.
-        let key = link.table.to_lowercase();
-        let Some(target) = self.tables.get(&key) else {
+        let Some((key, target)) = self.find(&link.table) else {
             return;
         };
         let mut options = String::new();
@@ -272,7 +303,7 @@ impl<'a> Writer<'a> {
         let field = field.trim_start_matches("r#");
         // `data_id` that refers to a `data_id` says less about the link than the name of the
         // other table does.
-        let target_name = snake(&self.names[key.as_str()].row);
+        let target_name = snake(&self.names[key].row);
         let same = link.to != "id" && link.to.eq_ignore_ascii_case(&column.name);
         // Without `one`, a link is named like its column without `_id`.
         let short = ["_id", "_no", "_code", "_key"].iter().find_map(|s| field.strip_suffix(s));
@@ -282,11 +313,11 @@ impl<'a> Writer<'a> {
         if short != field.strip_suffix("_id").unwrap_or(field) {
             let _ = write!(options, ", one = {}", field_name(short));
         }
-        if !linked.tables.insert(key.clone()) {
+        if !linked.tables.insert(key.to_owned()) {
             // A second link to one table needs its own name there.
             let _ = write!(options, ", many = {}_by_{field}", names.function);
         }
-        let _ = writeln!(out, "    #[belongs_to({}{options})]", self.names[key.as_str()].row);
+        let _ = writeln!(out, "    #[belongs_to({}{options})]", self.names[key].row);
     }
 
     /// The Rust enum for a column, if it needs one that isn't there yet.
@@ -335,12 +366,19 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Tells a column of any table. Tables can differ in case alone, and columns in the
+/// configuration may be written in any.
+fn path_of(table: &Table, column: &str) -> String {
+    format!("{}.{}", table.name, column.to_lowercase())
+}
+
 fn docs(out: &mut String, indent: &str, comment: &str) {
     for line in comment.lines() {
         let _ = writeln!(out, "{indent}/// {line}");
     }
 }
 
+#[derive(Clone)]
 struct Names {
     row: String,
     cols: String,
@@ -453,6 +491,43 @@ fn rust_name(kind: Kind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_differ_in_case() {
+        let column = |name: &str| Column {
+            name: name.to_owned(),
+            kinds: vec![Kind::Int],
+            nullable: Some(true),
+            ..Column::default()
+        };
+        let table = |name: &str, link: Option<&str>| Table {
+            name: name.to_owned(),
+            columns: vec![column("id"), column("up_id")],
+            key: vec!["id".to_owned()],
+            links: Vec::from_iter(link.map(|table| queria::schema::Link {
+                column: "up_id".to_owned(),
+                table: table.to_owned(),
+                to: "id".to_owned(),
+            })),
+            ..Table::default()
+        };
+        let tables = [table("users", None), table("Users", Some("users"))];
+        let tables = tables.map(|table| (table.name.clone(), table)).into();
+        let options = Options {
+            adapter: "queria_oracle".to_owned(),
+            types: [("Users.id".to_owned(), "crate::Id".to_owned())].into(),
+            not_null: vec!["users.id".to_owned()],
+            ..Options::default()
+        };
+        let code = generate(&Schema { tables }, &options).unwrap();
+        let [_, first, second] = code.split("#[table(").collect::<Vec<_>>()[..] else {
+            panic!("{code}");
+        };
+        assert!(first.contains("\"Users\"") && first.contains("pub struct User {"), "{first}");
+        assert!(first.contains("pub id: Option<crate::Id>"), "{first}");
+        assert!(first.contains("#[belongs_to(User2)]"), "{first}");
+        assert!(second.contains("\"users\", cols = Users2") && second.contains("pub id: i64"));
+    }
 
     #[test]
     fn names() {

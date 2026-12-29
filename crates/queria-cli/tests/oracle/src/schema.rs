@@ -9,6 +9,17 @@ pub struct ExactRow {
     pub id: i64,
 }
 
+#[table("Readings")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    #[column("At")]
+    pub at: jiff::civil::DateTime,
+    #[column("\"lower\"")]
+    pub lower: rust_decimal::Decimal,
+    #[generated]
+    pub doubled: Option<rust_decimal::Decimal>,
+}
+
 #[table("active_meters")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveMeter {
@@ -65,25 +76,14 @@ pub struct Meter {
     // `location` is left out: the type XMLTYPE can't be read.
 }
 
-#[table("Readings")]
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reading {
-    #[column("At")]
-    pub at: jiff::civil::DateTime,
-    #[column("\"lower\"")]
-    pub lower: rust_decimal::Decimal,
-    #[generated]
-    pub doubled: Option<rust_decimal::Decimal>,
-}
-
 /// Every table above, for `check_schema`.
 pub const TABLES: &[&queria_oracle::TableInfo] = &[
     ExactRow::TABLE,
+    Reading::TABLE,
     ActiveMeter::TABLE,
     Change::TABLE,
     MeterBox::TABLE,
     Meter::TABLE,
-    Reading::TABLE,
 ];
 
 /// The files in the migrations folder, for `migrate`.
