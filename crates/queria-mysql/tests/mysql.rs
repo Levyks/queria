@@ -139,6 +139,11 @@ async fn reads() {
     assert_eq!((first.at, first.is_async, first.delivery), (at(5), false, None));
     assert_eq!(first.state, State::Failed);
 
+    // What sorts by NULL first has to be in a distinct result, and a second time says nothing.
+    let boxes = meters().order_by(|m| (m.box_id.asc().nulls_last(), m.box_id.desc()));
+    let boxes = boxes.select(|m| m.box_id).distinct().to_vec(db).await.unwrap();
+    assert_eq!(boxes, [Some("b1".to_owned()), None]);
+
     let rows = meters()
         .filter(|m| m.active && (m.phases == 3 || m.model == "Z"))
         .select(|m| (m.id, m.r#box().street, m.changes().count(), m.changes().max(|c| c.attempts)))

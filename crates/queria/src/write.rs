@@ -11,7 +11,7 @@ use crate::render::{
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
 use crate::task::{self, Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
-use crate::value::SqlType;
+use crate::value::{Kind, SqlType};
 
 /// Rows to insert. Made by `insert!`.
 #[must_use = "an insert does nothing until `run` or `id`"]
@@ -323,6 +323,18 @@ fn statements(
         Some(_) if c.any => true,
         _ => dialect.merge().is_some(),
     });
+    // Beside a computed value, a column can get a type that has no room for another row's. These
+    // types have only one size.
+    let steady = |name: &str| {
+        use Kind::{Bool, Date, DateTime, Int, Time, Timestamp, Uuid};
+        let kind = table.columns.iter().find(|c| c.name == name).map(|c| c.kind);
+        matches!(kind, Some(Bool | Int | Uuid | Date | Time | DateTime | Timestamp))
+    };
+    let has_computed = |i: usize| rows.iter().any(|row| matches!(row[i], Cell::Computed(_)));
+    let alone = alone
+        || computed
+            && dialect.rows_share_types()
+            && (0..columns.len()).any(|i| !steady(columns[i]) && has_computed(i));
     let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
     let one_by_one = rows.len() > 1 && (columns.is_empty() || alone || next(rows.len()) == 1);
     // The same statement for every row.

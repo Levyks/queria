@@ -94,6 +94,11 @@ pub trait Dialect: Sync {
         false
     }
 
+    /// Divides the values of such a list into arrays whose values fit one type together.
+    fn split_array(&self, _kind: Kind, values: Vec<Value>) -> Vec<Vec<Value>> {
+        vec![values]
+    }
+
     /// Writes what follows a value to look for it in an array, the parameter at `index`.
     fn in_array(&self, sql: &mut String, index: usize, kind: Kind, _values: &[Value]) {
         sql.push_str(" = ANY(");
@@ -110,6 +115,17 @@ pub trait Dialect: Sync {
     /// column has one of the `kinds`.
     fn array_rows(&self, sql: &mut String, index: usize, kinds: &[Kind]) {
         let _ = (sql, index, kinds);
+    }
+
+    /// Whether `VALUES` gives each column one type for all rows, which can have too few places
+    /// for the decimal number of one.
+    fn rows_share_types(&self) -> bool {
+        false
+    }
+
+    /// Whether an aggregate and a key of `GROUP BY` can have a query in them.
+    fn groups_queries(&self) -> bool {
+        true
     }
 
     /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments. `kind` is
@@ -204,6 +220,11 @@ pub trait Dialect: Sync {
     /// How rows that may exist are written, for a database that has `MERGE` for it.
     fn merge(&self) -> Option<Merge> {
         None
+    }
+
+    /// Whether a unique key has room for only one NULL. A `MERGE` finds that row then.
+    fn nulls_clash(&self) -> bool {
+        false
     }
 
     /// Writes what happens when an inserted row already exists. Not used with `merge`.
@@ -311,6 +332,13 @@ pub struct Renderer {
     aliases: u32,
     /// Parameters already written, for databases that can repeat a number.
     seen: Vec<(*const Node, bool, usize)>,
+    /// The parameters that belong to a whole list, and whether they are arrays. One list can be
+    /// written both ways.
+    lists: Vec<(*const Node, bool, std::ops::Range<usize>)>,
+    /// What the rows are grouped by, while writing what comes after that.
+    grouped: Vec<*const Node>,
+    /// Why there can't be a query where something is being written.
+    no_query: Option<&'static str>,
     /// What follows each table of the query being written.
     hint: &'static str,
     problem: Option<&'static str>,
@@ -327,6 +355,9 @@ impl Renderer {
             scopes: Vec::new(),
             aliases: 0,
             seen: Vec::new(),
+            lists: Vec::new(),
+            grouped: Vec::new(),
+            no_query: None,
             hint: "",
             problem: None,
         }
@@ -621,10 +652,19 @@ impl Renderer {
             self.dialect.array_rows(&mut self.sql, self.params.len(), &kinds);
             return;
         }
+        let share = rows.len() > 1 && self.dialect.rows_share_types();
         self.sql.push_str(" VALUES ");
         self.separated(", ", rows, |r, row| {
             r.sql.push('(');
             r.separated(", ", row, |r, cell| match cell {
+                // As text, it has as many places as it needs. The column reads it.
+                Cell::Value(value, Kind::Decimal) if share => {
+                    let value = match value {
+                        Value::Decimal(text) => Value::Text(text),
+                        other => other,
+                    };
+                    r.param(value, Kind::Text, false);
+                }
                 // Each is written once, so there is no need to remember it.
                 Cell::Value(value, kind) => r.param(value, kind, false),
                 Cell::Computed(tree) => r.node(&tree, false),
@@ -663,11 +703,20 @@ impl Renderer {
             r.sql.push_str("n.");
             r.name(column);
         };
+        let nullable = |name| table.columns.iter().any(|c| c.name == name && c.nullable);
         self.separated(" AND ", conflict.key, |r, column| {
-            r.sql.push_str("t1.");
+            let clash = r.dialect.nulls_clash() && nullable(*column);
+            r.sql.push_str(if clash { "(t1." } else { "t1." });
             r.name(column);
             r.sql.push_str(" = ");
             new(r, column);
+            if clash {
+                r.sql.push_str(" OR t1.");
+                r.name(column);
+                r.sql.push_str(" IS NULL AND ");
+                new(r, column);
+                r.sql.push_str(" IS NULL)");
+            }
         });
         self.sql.push(')');
         if !conflict.update.is_empty() {
@@ -695,16 +744,15 @@ impl Renderer {
         }
         self.scope().tables[0].called = Called::Word(rows);
         self.sql.push_str(" OUTPUT ");
+        self.no_query = Some(
+            "here `returning` only has the columns of the row itself, and no links or queries",
+        );
         self.separated(", ", columns, |r, column| r.node(column, true));
+        self.no_query = None;
         self.scope().tables[0].called = Called::Alias;
         let kinds = columns.iter().map(|column| column.kind()).collect();
         let table = self.scope().tables[0].source.table.name;
         self.output = Some(Output { table, end: self.sql.len(), kinds });
-        if columns.iter().any(|column| column.has_query()) {
-            self.problem = Some(
-                "here `returning` only has the columns of the row itself, and no links or queries",
-            );
-        }
     }
 
     fn returning(&mut self, columns: &[Tree]) {
@@ -770,6 +818,9 @@ impl Renderer {
         // The select list and everything after FROM can use every link.
         scope.tables.iter_mut().for_each(|t| t.ready = true);
         self.scopes.push(scope);
+        let plain = self.dialect.has_booleans() && self.dialect.groups_queries();
+        let keys = body.group.iter().filter(|_| !plain).map(std::sync::Arc::as_ptr).collect();
+        let outer = std::mem::replace(&mut self.grouped, keys);
 
         self.sql.push_str(if body.distinct { "SELECT DISTINCT " } else { "SELECT " });
         self.top(body);
@@ -785,7 +836,11 @@ impl Renderer {
                 let _ = write!(self.sql, " AS c{i}");
             }
         }
+        if body.distinct {
+            self.distinct_nulls(&body.order, named);
+        }
 
+        let grouped = std::mem::take(&mut self.grouped);
         self.scope().tables.iter_mut().for_each(|t| t.ready = false);
         self.sql.push_str(" FROM ");
         let hint = self.dialect.lock_hint().filter(|_| body.locked);
@@ -807,10 +862,12 @@ impl Renderer {
         self.conditions(" WHERE ", &body.filters);
         if !body.group.is_empty() {
             self.sql.push_str(" GROUP BY ");
-            self.separated(", ", &body.group, |r, key| r.node(key, true));
+            self.separated(", ", &body.group, |r, key| r.group_key(key, true));
         }
+        self.grouped = grouped;
         self.conditions(" HAVING ", &body.having);
         self.order(&body.order);
+        self.grouped = outer;
         self.slice(body);
         if body.locked && self.dialect.locks_rows() && hint.is_none() {
             self.sql.push_str(" FOR UPDATE");
@@ -886,14 +943,11 @@ impl Renderer {
             return;
         }
         self.sql.push_str(" ORDER BY ");
-        self.separated(", ", order, |r, sort| {
+        self.separated(", ", without_repeats(order), |r, sort| {
             let native = r.dialect.null_order() == NullOrder::Native;
             if let (Some(first), false) = (sort.nulls_first, native) {
-                let booleans = r.dialect.has_booleans();
-                r.sql.push_str(if booleans { "" } else { "CASE WHEN " });
-                r.atom(&sort.by, true);
-                r.sql.push_str(if first { " IS NOT NULL" } else { " IS NULL" });
-                r.sql.push_str(if booleans { ", " } else { " THEN 1 ELSE 0 END, " });
+                r.is_last(&sort.by, first);
+                r.sql.push_str(", ");
             }
             r.node(&sort.by, true);
             if sort.descending {
@@ -903,6 +957,32 @@ impl Renderer {
                 r.sql.push_str(if first { " NULLS FIRST" } else { " NULLS LAST" });
             }
         });
+    }
+
+    /// Writes whether something comes after the others because it is NULL, or because it isn't.
+    fn is_last(&mut self, by: &Tree, nulls_first: bool) {
+        let booleans = self.dialect.has_booleans();
+        self.sql.push_str(if booleans { "" } else { "CASE WHEN " });
+        self.atom(by, true);
+        self.sql.push_str(if nulls_first { " IS NOT NULL" } else { " IS NULL" });
+        self.sql.push_str(if booleans { "" } else { " THEN 1 ELSE 0 END" });
+    }
+
+    /// With `DISTINCT`, everything that sorts must be in the result. These follow from other
+    /// columns, so they make no row different, and nobody reads them.
+    fn distinct_nulls(&mut self, order: &[Sort], named: bool) {
+        if self.dialect.null_order() == NullOrder::Native {
+            return;
+        }
+        for (i, sort) in without_repeats(order).into_iter().enumerate() {
+            if let Some(first) = sort.nulls_first {
+                self.sql.push_str(", ");
+                self.is_last(&sort.by, first);
+                if named {
+                    let _ = write!(self.sql, " AS n{i}");
+                }
+            }
+        }
     }
 
     /// Whether a query has `TOP`. It can't skip rows, and `FETCH` can't take none of them.
@@ -1017,6 +1097,7 @@ impl Renderer {
             }
             // No join to use here: look the value up on its own.
             (Some(None), Some(path)) => {
+                self.problem = self.problem.or(self.no_query);
                 let Link { table, from, to } = path.link;
                 let alias = self.alias();
                 let _ = write!(self.sql, "(SELECT t{alias}.");
@@ -1040,7 +1121,7 @@ impl Renderer {
         match &**tree {
             _ if self.dialect.has_booleans() => self.write(tree, true),
             Node::Bool(value) => self.sql.push_str(if *value { "1 = 1" } else { "1 = 0" }),
-            node if node.is_condition() => self.write(tree, true),
+            node if node.is_condition() && !self.is_grouped(tree) => self.write(tree, true),
             _ => {
                 self.atom(tree, true);
                 self.sql.push_str(" = 1");
@@ -1058,9 +1139,35 @@ impl Renderer {
         self.sql.push(')');
     }
 
+    fn is_grouped(&self, tree: &Tree) -> bool {
+        self.grouped.contains(&std::sync::Arc::as_ptr(tree))
+    }
+
+    /// Writes what the rows are grouped by. The database only knows it again if it looks the
+    /// same everywhere, so a condition is written as a value here and after `HAVING`.
+    fn group_key(&mut self, tree: &Tree, typed: bool) {
+        let grouped = std::mem::take(&mut self.grouped);
+        self.without_query(|r| r.node(tree, typed));
+        self.grouped = grouped;
+    }
+
+    /// Writes an aggregate or a key.
+    fn without_query(&mut self, write: impl FnOnce(&mut Self)) {
+        let outer = self.no_query;
+        if !self.dialect.groups_queries() {
+            self.no_query = Some(
+                "here an aggregate or what `group_by` groups by can't have a query in it; \
+                 run the inner query first, or filter by it",
+            );
+        }
+        write(self);
+        self.no_query = outer;
+    }
+
     /// Writes a value.
     fn node(&mut self, tree: &Tree, typed: bool) {
         match &**tree {
+            _ if self.is_grouped(tree) => self.group_key(tree, typed),
             _ if self.dialect.has_booleans() => self.write(tree, typed),
             Node::Bool(value) => self.sql.push(if *value { '1' } else { '0' }),
             node if node.is_condition() => {
@@ -1129,13 +1236,12 @@ impl Renderer {
                 self.sql.push_str(" IS NOT NULL");
             }
             Node::InList(a, list) => {
+                // Where there can't be a query, each value is a parameter.
                 if self.dialect.lists_are_arrays(list.len())
+                    && self.no_query.is_none()
                     && let Some(kind) = array_of(list)
                 {
-                    // Only another parameter leaves the type of the list open.
-                    self.atom(a, matches!(**a, Node::Param(..)));
-                    self.in_array(tree, kind, list);
-                    return;
+                    return self.in_arrays(a, tree, kind, list);
                 }
                 self.atom(a, false);
                 self.sql.push_str(" IN (");
@@ -1160,9 +1266,19 @@ impl Renderer {
             }
             Node::Scalar(query) => self.nested(query),
             Node::Function(function, kind, args) => {
-                self.template(self.dialect.function(*function, *kind), args);
+                let text = self.dialect.function(*function, *kind);
+                if function.is_aggregate() {
+                    self.without_query(|r| r.template(text, args));
+                } else {
+                    self.template(text, args);
+                }
             }
-            Node::Template(text, args, _) => self.template(text, args),
+            Node::Template(text, args, _) => {
+                if text.contains("SELECT ") {
+                    self.problem = self.problem.or(self.no_query);
+                }
+                self.template(text, args);
+            }
             Node::Case(branches, otherwise) => {
                 self.sql.push_str("CASE");
                 for (when, then) in branches {
@@ -1181,6 +1297,11 @@ impl Renderer {
         }
     }
 
+    fn list(&self, this: *const Node, arrays: bool) -> Option<std::ops::Range<usize>> {
+        let mut lists = self.lists.iter();
+        lists.find(|(node, form, _)| *node == this && *form == arrays).map(|(.., l)| l.clone())
+    }
+
     /// Repeats the last value of a list.
     fn pad(&mut self, tree: &Tree, list: &[Tree], count: usize) {
         let Some(last) = list.last().filter(|_| count > 0) else { return };
@@ -1193,39 +1314,62 @@ impl Renderer {
         // With a number that is there already, the statement would have fewer parameters than
         // that of a longer list. The same list has the same ones wherever it is written.
         let this = std::sync::Arc::as_ptr(tree);
-        let earlier = self.seen.iter().find(|(node, ..)| *node == this).map(|&(_, _, i)| i);
-        let first = earlier.filter(|_| self.dialect.numbered()).unwrap_or_else(|| {
+        let earlier = self.list(this, false);
+        let numbers = earlier.filter(|_| self.dialect.numbered()).unwrap_or_else(|| {
             let first = self.params.len() + 1;
             self.params.extend(std::iter::repeat_n(value.clone(), count));
             self.kinds.extend(std::iter::repeat_n(*kind, count));
-            self.seen.push((this, false, first));
-            first
+            self.lists.push((this, false, first..first + count));
+            first..first + count
         });
-        for index in first..first + count {
+        for index in numbers {
             self.sql.push_str(", ");
             self.dialect.placeholder(&mut self.sql, index, *kind, false);
         }
     }
 
-    /// Looks for something in a list that is one parameter, once for each list.
-    fn in_array(&mut self, tree: &Tree, kind: Kind, list: &[Tree]) {
+    /// Looks for something in a list that is one parameter, or a few.
+    fn in_arrays(&mut self, of: &Tree, tree: &Tree, kind: Kind, list: &[Tree]) {
         let this = std::sync::Arc::as_ptr(tree);
-        let earlier = self.seen.iter().find(|(node, ..)| *node == this);
-        let earlier = earlier.map(|&(_, _, index)| index).filter(|_| self.dialect.numbered());
-        let index = earlier.unwrap_or_else(|| {
+        let earlier = self.list(this, true);
+        let numbers = earlier.filter(|_| self.dialect.numbered()).unwrap_or_else(|| {
             let values = list.iter().filter_map(param_value).cloned().collect();
-            self.params.push(Value::Array(values));
-            self.kinds.push(kind);
-            self.seen.push((this, false, self.params.len()));
-            self.params.len()
+            let first = self.params.len() + 1;
+            let arrays = self.dialect.split_array(kind, values).into_iter().map(Value::Array);
+            self.params.extend(arrays);
+            let numbers = first..self.params.len() + 1;
+            self.kinds.extend(numbers.clone().map(|_| kind));
+            self.lists.push((this, true, numbers.clone()));
+            numbers
         });
-        let Value::Array(values) = &self.params[index - 1] else {
-            unreachable!("only a list has the number of a list")
-        };
-        self.dialect.in_array(&mut self.sql, index, kind, values);
+        let several = numbers.len() > 1;
+        self.sql.push_str(if several { "(" } else { "" });
+        self.separated(" OR ", numbers, |r, index| {
+            // Only another parameter leaves the type of the list open.
+            r.atom(of, matches!(**of, Node::Param(..)));
+            let Value::Array(values) = &r.params[index - 1] else {
+                unreachable!("only a list has the number of a list")
+            };
+            r.dialect.in_array(&mut r.sql, index, kind, values);
+        });
+        self.sql.push_str(if several { ")" } else { "" });
     }
 
     fn nested(&mut self, query: &Subquery) {
+        self.problem = self.problem.or(self.no_query);
+        let body = &query.body;
+        let emulated = self.dialect.null_order() == NullOrder::Emulated;
+        if emulated
+            && body.distinct
+            && body.sliced()
+            && body.order.iter().any(|sort| sort.nulls_first.is_some())
+        {
+            // The column that this needs in the result would be one too many.
+            self.problem = Some(
+                "a query inside another can't have `distinct`, `take` and `nulls_first` or \
+                 `nulls_last` together on this database",
+            );
+        }
         self.sql.push('(');
         self.unordered(&query.body, &query.columns, false);
         self.sql.push(')');
@@ -1257,6 +1401,25 @@ impl Renderer {
         }
         self.sql.push_str(rest);
     }
+}
+
+/// Leaves out what sorts by something that was sorted by before. It says nothing, and some
+/// databases refuse it.
+fn without_repeats(order: &[Sort]) -> Vec<&Sort> {
+    let same = |a: &Tree, b: &Tree| match (&**a, &**b) {
+        (Node::Column(a, name), Node::Column(b, other)) => {
+            let path = |source: &Source| source.path.map(std::ptr::from_ref);
+            a.id == b.id && path(a) == path(b) && name == other
+        }
+        _ => std::sync::Arc::ptr_eq(a, b),
+    };
+    let mut kept: Vec<&Sort> = Vec::with_capacity(order.len());
+    for sort in order {
+        if !kept.iter().any(|earlier| same(&earlier.by, &sort.by)) {
+            kept.push(sort);
+        }
+    }
+    kept
 }
 
 fn largest(n: u64) -> i64 {
@@ -1428,6 +1591,30 @@ mod tests {
             sql(Renderer::new(&Plain).select(&body, &[id()])),
             "SELECT t1.\"id\" FROM \"jobs\" t1 \
              ORDER BY CASE WHEN t1.\"id\" IS NULL THEN 1 ELSE 0 END, t1.\"id\" DESC"
+        );
+        // What was sorted by before says nothing. With `DISTINCT`, what sorts is in the result.
+        body.order.push(Sort { by: id(), descending: false, nulls_first: None });
+        body.distinct = true;
+        assert_eq!(
+            sql(Renderer::new(&Plain).select(&body, &[id()])),
+            "SELECT DISTINCT t1.\"id\", CASE WHEN t1.\"id\" IS NULL THEN 1 ELSE 0 END \
+             FROM \"jobs\" t1 ORDER BY CASE WHEN t1.\"id\" IS NULL THEN 1 ELSE 0 END, t1.\"id\" DESC"
+        );
+        body.distinct = false;
+        // A condition looks the same wherever the groups are meant.
+        let key = small();
+        let truth = Node::Function(Function::IsTrue, Kind::Bool, vec![key.clone()]);
+        let mut groups = Body::new(from);
+        groups.group = vec![key.clone()];
+        groups.having = vec![key];
+        let value =
+            "CASE WHEN t1.\"id\" < t1.\"id\" THEN 1 WHEN NOT (t1.\"id\" < t1.\"id\") THEN 0 END";
+        assert_eq!(
+            sql(Renderer::new(&Plain).select(&groups, &[truth.into()])),
+            format!(
+                "SELECT CASE WHEN (({value}) = 1) THEN 1 ELSE 0 END FROM \"jobs\" t1 \
+                 GROUP BY {value} HAVING ({value}) = 1"
+            )
         );
         body.filters = vec![small()];
         assert_eq!(

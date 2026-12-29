@@ -63,6 +63,14 @@ pub enum Function {
     Max,
 }
 
+impl Function {
+    /// Whether it makes one value of many rows.
+    pub(crate) fn is_aggregate(self) -> bool {
+        use Function::*;
+        matches!(self, CountDistinct | CountWhere | Sum | Average | Min | Max)
+    }
+}
+
 type Mapped<O, U> = Expr<<<O as Operand>::Type as SqlType>::Map<U>, <O as Operand>::Backend>;
 type Same<O> = Expr<<O as Operand>::Type, <O as Operand>::Backend>;
 
