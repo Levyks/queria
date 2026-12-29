@@ -18,6 +18,7 @@ queria-mysql = { version = "0.2.4", path = "crates/queria-mysql" }
 queria-mysql-dialect = { version = "0.2.4", path = "crates/queria-mysql-dialect" }
 queria-postgres = { version = "0.2.4", path = "crates/queria-postgres" }
 queria-sqlite = { version = "0.2.4", path = "crates/queria-sqlite" }
+queria-sqlserver = { version = "0.2.4", path = "crates/queria-sqlserver" }
 queria-trixdb = { version = "0.2.4", path = "crates/queria-trixdb" }
 # Cargo takes any later 0.2 by itself, so a release of TrixDB needs none here. Raise it only for
 # something that Queria uses.

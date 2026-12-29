@@ -1,0 +1,46 @@
+[package]
+name = "queria-sqlserver"
+description = "LINQ-style typed queries on SQL Server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["query", "sql", "linq", "mssql", "async"]
+categories = ["database"]
+include = ["src/**", "LICENSE"]
+
+[features]
+default = ["jiff", "uuid", "decimal", "json", "tls"]
+jiff = ["queria/jiff"]
+chrono = ["queria/chrono"]
+uuid = ["queria/uuid"]
+decimal = ["queria/decimal"]
+# `Json<T>` and `serde_json::Value` for columns of JSON.
+json = ["queria/json", "dep:serde_json"]
+# Encrypted connections.
+tls = ["tiberius/rustls", "tiberius/tds80"]
+
+[dependencies]
+queria = { workspace = true, features = ["async"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+deadpool = { version = "0.13", default-features = false, features = ["managed"] }
+futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
+percent-encoding = "2"
+serde_json = { version = "1", optional = true }
+socket2 = { version = "0.6", features = ["all"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
+
+[dev-dependencies]
+jiff = { version = "1", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync"] }
+uuid = "1"
+
+[lints]
+workspace = true

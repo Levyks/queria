@@ -1,0 +1,15 @@
+== search
+SELECT TOP (@P1) t1.[id], t1.[title], t1.[author_id], t1.[year], t1.[copies] FROM [books] t1 WHERE (t1.[year] >= @P2 OR t1.[year] IS NULL) AND t1.[title] LIKE @P3 AND NOT (EXISTS (SELECT 1 FROM [loans] t2 WHERE t2.[book_id] = t1.[id] AND t2.[state] = @P4)) ORDER BY t1.[title]
+-- Int(20), Int(1900), Text("%Sea%"), Text("out")
+== shelf
+SELECT t1.[title], t2.[name], (SELECT COUNT_BIG(*) FROM [loans] t3 WHERE t3.[book_id] = t1.[id] AND t3.[state] = @P1) FROM [books] t1 LEFT JOIN [authors] t2 ON t2.[id] = t1.[author_id] WHERE t2.[country] = @P2
+-- Text("out"), Text("Brazil")
+== busy
+SELECT t1.[reader], COUNT_BIG(*), MIN(t1.[due]) FROM [loans] t1 WHERE t1.[state] = @P1 GROUP BY t1.[reader] HAVING COUNT_BIG(*) >= @P2
+-- Text("out"), Int(2)
+== arrivals
+INSERT INTO [books] ([title], [author_id], [copies]) SELECT c0, c1, c2 FROM OPENJSON(@P1) WITH (c0 NVARCHAR(MAX) '$[0]', c1 BIGINT '$[1]', c2 BIGINT '$[2]')
+-- Array([Array([Text("Emma"), Int(3), Int(2)]), Array([Text("Persuasion"), Int(3), Int(2)])])
+== renew
+UPDATE t1 SET [due] = DATEADD(DAY, @P1, t1.[due]), [renewals] = t1.[renewals] + @P2 FROM [loans] AS t1 WHERE t1.[reader] = @P3 AND t1.[state] = @P4
+-- Int(14), Int(1), Text("Ana"), Text("out")
