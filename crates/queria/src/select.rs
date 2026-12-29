@@ -83,10 +83,11 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
     type Out = T;
     type Decoder = One<T>;
     fn columns(self, columns: &mut Vec<Tree>) -> One<T> {
-        // A comparison with NULL is NULL. A filter treats that as false, and so does this.
-        let condition = matches!(
-            *self.tree,
-            Node::Compare(..)
+        // A comparison with NULL is NULL. A filter treats that as false, and so does this, unless
+        // `nullable` asks to know.
+        let condition = !T::NULLABLE
+            && match &*self.tree {
+                Node::Compare(..)
                 | Node::All(_)
                 | Node::Any(_)
                 | Node::Not(_)
@@ -94,11 +95,11 @@ impl<T: SqlType, B: Backend> Select<B> for Expr<T, B> {
                 | Node::InQuery(..)
                 | Node::Function(
                     Function::Contains | Function::StartsWith | Function::EndsWith,
-                    ..
-                )
-        ) || (matches!(*self.tree, Node::Template(..))
-            && T::KIND == Kind::Bool
-            && !T::NULLABLE);
+                    ..,
+                ) => true,
+                Node::Template(..) => T::KIND == Kind::Bool,
+                _ => false,
+            };
         columns.push(if condition {
             Tree::new(Node::Function(Function::IsTrue, Kind::Bool, vec![self.tree]))
         } else {

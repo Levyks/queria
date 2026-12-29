@@ -189,6 +189,12 @@ fn nulls(db: Db) {
     assert_eq!(id(meters().filter(|m| !m.asset_no.is_distinct_from(&nobody))), ["m3"]);
     assert_eq!(id(meters().filter(|m| m.asset_no.is_null())), ["m3"]);
     assert_eq!(id(meters().filter(|m| m.asset_no.coalesce("none") == "none")), ["m3"]);
+    // A comparison with NULL is read as `false`, unless the type has room for more.
+    let equal = meters()
+        .order_by(|m| m.id)
+        .select(|m| (m.asset_no == "A1", (m.asset_no == "A1").nullable()));
+    let read = equal.to_vec(&db).unwrap();
+    assert_eq!(read, [(true, Some(true)), (false, Some(false)), (false, None)]);
     // NULLs come last by default, in either direction.
     let order = |q: Query<Meters>| q.select(|m| m.id).to_vec(&db).unwrap();
     assert_eq!(order(meters().order_by(|m| m.asset_no.asc().nulls_first())), ["m3", "m1", "m2"]);
