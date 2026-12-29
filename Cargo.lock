@@ -1387,6 +1387,8 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "oracle-thin"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "681cf65c2e451e40aa9917e52f722fd88a0415ca30094077d188abd8564ee90d"
 dependencies = [
  "aes 0.8.4",
  "cbc",
