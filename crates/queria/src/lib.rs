@@ -44,8 +44,8 @@ pub use migrate::Migration;
 pub use query::{Changed, JoinWith, Locked, Query, Selected};
 pub use raw::{Bind, FromRow, RawRow, Sql, sql};
 pub use render::{
-    Backend, Conflict, ConflictTarget, Dialect, LimitedWrites, Merge, NullOrder, Returned,
-    Returning, Slices, quote,
+    Backend, Conflict, ConflictTarget, Dialect, LimitedWrites, Merge, NullOrder, NullsClash,
+    Returned, Returning, Slices, quote,
 };
 pub use select::{Cells, Convert, Decode, Select};
 pub use table::{Cols, ColumnInfo, Row, Table, TableInfo};

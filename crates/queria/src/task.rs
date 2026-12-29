@@ -149,6 +149,12 @@ pub trait Task: Send {
         Ok(())
     }
 
+    /// Forgets everything that was read, so that `next` begins with the first statement again.
+    /// Returns whether it can do that.
+    fn start_over(&mut self) -> bool {
+        false
+    }
+
     /// Adds what the operation knows to an error from the database.
     fn failed(&self, error: Error) -> Error {
         error

@@ -347,9 +347,11 @@ fn statements(
     // The same statement for every row.
     let same = one_by_one && !computed;
 
-    let mut rows = rows.into_iter();
+    let nulls = |row: &Vec<Cell>| dialect.nulls_of_key(conflict?.key, columns, row);
+    let mut rows = rows.into_iter().peekable();
     let mut statements = VecDeque::new();
-    while rows.len() > 0 {
+    while let Some(next_row) = rows.peek() {
+        let kind = nulls(next_row);
         let now = if one_by_one { 1 } else { next(rows.len()) };
         let render = Renderer::new(dialect);
         let first = render.insert(table, columns, rows.by_ref().take(now), conflict, returning);
@@ -360,11 +362,12 @@ fn statements(
                     Cell::Computed(_) => unreachable!("it was checked above"),
                 };
                 let values = |row: Vec<Cell>| row.into_iter().map(value).collect();
-                statement.repeat = rows.by_ref().map(values).collect();
+                let alike = std::iter::from_fn(|| rows.next_if(|row| nulls(row) == kind));
+                statement.repeat = alike.map(values).collect();
             }
             statement
         }));
-        if same {
+        if matches!(statements.back(), Some(Err(_))) {
             break;
         }
     }

@@ -135,6 +135,11 @@ pub const fn single_key(table: &'static TableInfo) -> &'static str {
     }
 }
 
+/// Whether two expressions are equal, for the functions of an adapter.
+pub fn equal<B>(a: Tree, b: Tree) -> Cond<B> {
+    Expr::of(Node::Compare(" = ", a, b))
+}
+
 /// Builds the expression `sql_fn!` describes.
 pub fn template<T: SqlType, B>(text: &'static str, args: Vec<Tree>) -> Expr<T, B> {
     Expr::of(Node::Template(text, args, T::KIND == Kind::Bool))

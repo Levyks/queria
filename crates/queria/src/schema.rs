@@ -9,7 +9,8 @@ use crate::value::Kind;
 /// The tables and views of a database.
 #[derive(Clone, Debug, Default)]
 pub struct Schema {
-    /// By lower-case name. Outside the current schema the name is `schema.table`.
+    /// By lower-case name, or where names can differ in case alone, by their exact name. Outside
+    /// the current schema the name is `schema.table`.
     pub tables: BTreeMap<String, Table>,
 }
 
@@ -57,6 +58,13 @@ pub struct Link {
 }
 
 impl Schema {
+    /// The table with this name, or if there is none, the one that only differs in case.
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        let lower = || self.tables.get(&name.to_lowercase());
+        let similar = || self.tables.values().find(|t| t.name.eq_ignore_ascii_case(name));
+        self.tables.get(name).or_else(lower).or_else(similar)
+    }
+
     /// Compares structs with this schema and reports every difference at once.
     pub fn check(&self, expected: &[&TableInfo]) -> Result<()> {
         self.check_names(expected, str::eq_ignore_ascii_case)
@@ -67,7 +75,8 @@ impl Schema {
         let mut problems = Vec::new();
         for table in expected {
             let found = self.tables.get(&table.name.to_lowercase());
-            match found.filter(|found| same(&found.name, table.name)) {
+            let found = found.filter(|found| same(&found.name, table.name));
+            match found.or_else(|| self.tables.values().find(|t| same(&t.name, table.name))) {
                 Some(found) => found.check(table, same, &mut problems),
                 None => problems.push(format!("table `{}` doesn't exist", table.name)),
             }

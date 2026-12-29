@@ -9,7 +9,7 @@ use crate::expr::{Cond, Expr, IntoCond, Operand, OrderBy};
 use crate::node::{Node, Source, Tree};
 use crate::query::{Query, Selected, exists};
 use crate::render::Backend;
-use crate::select::{Cells, Decode, Select};
+use crate::select::{Cells, Select};
 use crate::table::{Cols, Table};
 use crate::task::{self, Atomic, Reader, Statement, Task};
 use crate::value::{Number, SqlType, Value};
@@ -240,8 +240,8 @@ impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
         F: FnOnce(Vec<(P, Vec<C>)>) -> Result<T>,
     {
         Load {
-            parents: Some(self.parents),
-            parent_decoder: None,
+            parents: self.parents,
+            step: Step::Start,
             children: self.children,
             rows: Vec::new(),
             by_key: HashMap::new(),
@@ -253,9 +253,17 @@ impl<P: Send + 'static, C: Send + 'static, B: Backend> WithMany<P, C, B> {
     }
 }
 
+/// What the statement that was sent last is about.
+#[derive(PartialEq)]
+enum Step {
+    Start,
+    Parents,
+    Children,
+}
+
 struct Load<P, C, B, F> {
-    parents: Option<Selected<P, B>>,
-    parent_decoder: Option<Arc<dyn Decode<Out = P>>>,
+    parents: Selected<P, B>,
+    step: Step,
     children: ManySelected<C, B>,
     rows: Vec<(P, Vec<C>)>,
     by_key: HashMap<Value, usize>,
@@ -280,12 +288,11 @@ where
     }
 
     fn next(&mut self) -> Result<Option<Statement>> {
-        if let Some(parents) = self.parents.take() {
-            let statement = parents.to_sql()?;
-            self.parent_decoder = Some(parents.decoder);
-            return Ok(Some(statement));
+        if self.step == Step::Start {
+            self.step = Step::Parents;
+            return self.parents.to_sql().map(Some);
         }
-        self.parent_decoder = None;
+        self.step = Step::Children;
         let left = self.keys.len() - self.sent;
         let together = B::DIALECT.lists_are_arrays(left, self.children.kind());
         let now = if together { left } else { left.min(KEYS) };
@@ -299,8 +306,8 @@ where
 
     fn row(&mut self, cells: &mut Cells<'_>) -> Result<bool> {
         let unsupported = |message: &str| Err(Error::Unsupported(message.to_owned()));
-        if let Some(decoder) = &self.parent_decoder {
-            let row = decoder.decode(cells)?;
+        if self.step == Step::Parents {
+            let row = self.parents.decoder.decode(cells)?;
             let key = cells.raw();
             if !matches!(key, Value::Null) {
                 if self.by_key.insert(key.clone(), self.rows.len()).is_some() {
@@ -319,6 +326,15 @@ where
             self.rows[index].1.push(child);
         }
         Ok(true)
+    }
+
+    fn start_over(&mut self) -> bool {
+        self.step = Step::Start;
+        self.rows.clear();
+        self.by_key.clear();
+        self.keys.clear();
+        self.sent = 0;
+        true
     }
 
     fn finish(self) -> Result<T> {

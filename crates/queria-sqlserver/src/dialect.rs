@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use queria::function::Function;
 use queria::transaction::BoxFuture;
 use queria::{
-    Backend, ConflictTarget, Dialect, Kind, LimitedWrites, Merge, NullOrder, Returned, Returning,
-    Slices, Value,
+    Backend, ConflictTarget, Dialect, Kind, LimitedWrites, Merge, NullOrder, NullsClash, Returned,
+    Returning, Slices, Value,
 };
 
 use crate::convert::{Places, in_json, widest};
@@ -138,8 +138,8 @@ impl Dialect for SqlServer {
         false
     }
 
-    fn nulls_clash(&self) -> bool {
-        true
+    fn nulls_clash(&self) -> NullsClash {
+        NullsClash::Always
     }
 
     fn array_rows(&self, sql: &mut String, index: usize, kinds: &[Kind]) {

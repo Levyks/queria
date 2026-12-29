@@ -140,9 +140,14 @@ pub trait Dialect: Sync {
         false
     }
 
-    /// Whether an aggregate and a key of `GROUP BY` can have a query in them.
+    /// Whether a key of `GROUP BY` can have a query in it.
     fn groups_queries(&self) -> bool {
         true
+    }
+
+    /// Whether an aggregate can.
+    fn aggregates_queries(&self) -> bool {
+        self.groups_queries()
     }
 
     /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments. `kind` is
@@ -251,14 +256,36 @@ pub trait Dialect: Sync {
         None
     }
 
-    /// Whether a unique key has room for only one NULL. A `MERGE` finds that row then.
-    fn nulls_clash(&self) -> bool {
-        false
+    /// When a unique key has no room for another row with NULLs. A `MERGE` finds the row that is
+    /// there then.
+    fn nulls_clash(&self) -> NullsClash {
+        NullsClash::Never
     }
 
     /// Writes what happens when an inserted row already exists. Not used with `merge`.
     fn conflict(&self, sql: &mut String, conflict: &Conflict<'_>) {
         let _ = (sql, conflict);
+    }
+}
+
+impl dyn Dialect {
+    /// Which columns of a key are NULL in a new row, where a `MERGE` has to be written for that.
+    /// `None` if it doesn't, or if only the database will know.
+    pub(crate) fn nulls_of_key(
+        &self,
+        key: &[&'static str],
+        columns: &[&'static str],
+        row: &[Cell],
+    ) -> Option<Vec<bool>> {
+        if self.merge().is_none() || self.nulls_clash() != NullsClash::BesideValues {
+            return None;
+        }
+        let cell = |name: &&str| Some(&row[columns.iter().position(|c| c == name)?]);
+        let is_null = |name| match cell(name)? {
+            Cell::Value(value, _) => Some(matches!(value, Value::Null)),
+            Cell::Computed(_) => None,
+        };
+        key.iter().map(is_null).collect()
     }
 }
 
@@ -289,6 +316,16 @@ pub struct Merge {
     /// After the table's name.
     pub hint: &'static str,
     pub end: &'static str,
+}
+
+/// Whether two rows with NULL in the same column of a unique key are too many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullsClash {
+    Never,
+    /// NULL is a value like others.
+    Always,
+    /// Only if another column of the key has a value, and it is the same in both.
+    BesideValues,
 }
 
 /// The operator of [`Dialect::searches_with_like`].
@@ -650,13 +687,26 @@ impl Renderer {
     ) -> Result<Statement> {
         let around = self.dialect.leaves_out().filter(|_| conflict.is_some_and(|c| c.any));
         if let (Some(conflict), Some(merge), None) = (conflict, self.dialect.merge(), around) {
-            let known = conflict.key.iter().all(|key| columns.contains(key));
-            // Without its key, which the database makes then, a row can't exist yet.
-            if known && !conflict.key.is_empty() {
-                if returning.is_some() {
-                    self.problem = Some("this database can't return rows from `or_ignore`");
+            let missing = conflict.key.iter().find(|key| !columns.contains(key));
+            let missing = missing.and_then(|key| table.columns.iter().find(|c| c.name == *key));
+            match missing {
+                None if conflict.key.is_empty() => {}
+                // Nobody has the key that the database will make, so the row can't exist yet.
+                Some(key) if key.generated => {}
+                Some(key) => {
+                    let name = key.name;
+                    let message = format!(
+                        "`{name}` tells whether the row exists, so it has to be set here, also if \
+                         the database has a default for it"
+                    );
+                    return Err(Error::Unsupported(message));
                 }
-                return self.merge(table, columns, rows, conflict, merge);
+                None => {
+                    if returning.is_some() {
+                        self.problem = Some("this database can't return rows from `or_ignore`");
+                    }
+                    return self.merge(table, columns, rows, conflict, merge);
+                }
             }
         }
         let conflict = conflict.filter(|_| self.dialect.merge().is_none() && around.is_none());
@@ -741,7 +791,10 @@ impl Renderer {
                 }
                 // Each is written once, so there is no need to remember it.
                 Cell::Value(value, kind) => r.param(value, kind, false),
-                Cell::Computed(tree) => r.node(&tree, false),
+                Cell::Computed(tree) => {
+                    r.not_empty(&tree);
+                    r.node(&tree, false);
+                }
             });
             r.sql.push(')');
         });
@@ -756,6 +809,9 @@ impl Renderer {
         conflict: &Conflict<'_>,
         merge: Merge,
     ) -> Result<Statement> {
+        let rows: Vec<_> = rows.into_iter().collect();
+        let first = rows.first().filter(|_| rows.len() == 1);
+        let nulls = first.and_then(|row| self.dialect.nulls_of_key(conflict.key, columns, row));
         self.sql.push_str("MERGE INTO ");
         self.table_name(table);
         self.sql.push_str(merge.hint);
@@ -765,7 +821,10 @@ impl Renderer {
             r.separated(", ", row.into_iter().zip(columns), |r, (cell, column)| {
                 match cell {
                     Cell::Value(value, kind) => r.param(value, kind, true),
-                    Cell::Computed(tree) => r.node(&tree, true),
+                    Cell::Computed(tree) => {
+                        r.not_empty(&tree);
+                        r.node(&tree, true);
+                    }
                 }
                 r.sql.push_str(" AS ");
                 r.name(column);
@@ -777,21 +836,24 @@ impl Renderer {
             r.sql.push_str("n.");
             r.name(column);
         };
-        let nullable = |name| table.columns.iter().any(|c| c.name == name && c.nullable);
-        self.separated(" AND ", conflict.key, |r, column| {
-            let clash = r.dialect.nulls_clash() && nullable(*column);
-            r.sql.push_str(if clash { "(t1." } else { "t1." });
-            r.name(column);
-            r.sql.push_str(" = ");
-            new(r, column);
-            if clash {
-                r.sql.push_str(" OR t1.");
-                r.name(column);
-                r.sql.push_str(" IS NULL AND ");
-                new(r, column);
-                r.sql.push_str(" IS NULL)");
+        match nulls {
+            // Exactly the kind of row that this one is, so that an index of the key can be used.
+            Some(nulls) if nulls.iter().all(|null| *null) => self.sql.push_str("1 = 0"),
+            Some(nulls) => {
+                self.separated(" AND ", conflict.key.iter().zip(&nulls), |r, (column, null)| {
+                    r.sql.push_str("t1.");
+                    r.name(column);
+                    r.sql.push_str(if *null { " IS NULL" } else { " = " });
+                    if !null {
+                        new(r, column);
+                    }
+                });
             }
-        });
+            None => {
+                let nullable = |name| table.columns.iter().any(|c| c.name == name && c.nullable);
+                self.same_key(conflict.key, nullable);
+            }
+        }
         self.sql.push(')');
         if !conflict.update.is_empty() {
             self.sql.push_str(" WHEN MATCHED THEN UPDATE SET ");
@@ -808,6 +870,42 @@ impl Renderer {
         self.sql.push(')');
         self.sql.push_str(merge.end);
         self.finish()
+    }
+
+    /// Writes the condition that an existing row, `t1`, has the key of the new one, `n`.
+    fn same_key(&mut self, key: &[&'static str], nullable: impl Fn(&'static str) -> bool) {
+        let new = |r: &mut Self, column: &str| {
+            r.sql.push_str("n.");
+            r.name(column);
+        };
+        let clash = match self.dialect.nulls_clash() {
+            NullsClash::Never => false,
+            NullsClash::Always => true,
+            NullsClash::BesideValues => key.len() > 1,
+        };
+        self.separated(" AND ", key, |r, column| {
+            let clash = clash && nullable(column);
+            r.sql.push_str(if clash { "(t1." } else { "t1." });
+            r.name(column);
+            r.sql.push_str(" = ");
+            new(r, column);
+            if clash {
+                r.sql.push_str(" OR t1.");
+                r.name(column);
+                r.sql.push_str(" IS NULL AND ");
+                new(r, column);
+                r.sql.push_str(" IS NULL)");
+            }
+        });
+        let beside_values = self.dialect.nulls_clash() == NullsClash::BesideValues;
+        if clash && beside_values && key.iter().copied().all(nullable) {
+            self.sql.push_str(" AND (");
+            self.separated(" OR ", key, |r, column| {
+                new(r, column);
+                r.sql.push_str(" IS NOT NULL");
+            });
+            self.sql.push(')');
+        }
     }
 
     /// Writes what `INSERTED` or `DELETED` has of each row, where the database wants that
@@ -1254,14 +1352,14 @@ impl Renderer {
     /// same everywhere, so a condition is written as a value here and after `HAVING`.
     fn group_key(&mut self, tree: &Tree, typed: bool) {
         let grouped = std::mem::take(&mut self.grouped);
-        self.without_query(|r| r.node(tree, typed));
+        self.perhaps_without_query(self.dialect.groups_queries(), |r| r.node(tree, typed));
         self.grouped = grouped;
     }
 
     /// Writes an aggregate or a key.
-    fn without_query(&mut self, write: impl FnOnce(&mut Self)) {
+    fn perhaps_without_query(&mut self, has_queries: bool, write: impl FnOnce(&mut Self)) {
         let outer = self.no_query;
-        if !self.dialect.groups_queries() {
+        if !has_queries {
             self.no_query = Some(
                 "here an aggregate or what `group_by` groups by can't have a query in it; \
                  run the inner query first, or filter by it",
@@ -1314,7 +1412,7 @@ impl Renderer {
 
     /// Refuses an empty text where a database would take it for NULL.
     fn not_empty(&mut self, tree: &Tree) {
-        if !self.dialect.keeps_empty_text() && param_value(tree).is_some_and(is_empty) {
+        if !self.dialect.keeps_empty_text() && can_be_empty(tree) {
             self.problem = Some(EMPTY);
         }
     }
@@ -1394,7 +1492,8 @@ impl Renderer {
             Node::Function(function, kind, args) => {
                 let text = self.dialect.function(*function, *kind);
                 if function.is_aggregate() {
-                    self.without_query(|r| r.template(text, args));
+                    let has_queries = self.dialect.aggregates_queries();
+                    self.perhaps_without_query(has_queries, |r| r.template(text, args));
                 } else {
                     self.template(text, args);
                 }
@@ -1565,6 +1664,21 @@ pub(crate) fn is_empty(value: &Value) -> bool {
     match value {
         Value::Text(text) => text.is_empty(),
         Value::Bytes(bytes) => bytes.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether an empty text that was written in the query is what an expression can give.
+fn can_be_empty(tree: &Tree) -> bool {
+    use Function::{Coalesce, Lower, Trim, TrimEnd, TrimStart, Upper};
+    match &**tree {
+        Node::Param(value, _) => is_empty(value),
+        Node::Case(branches, otherwise) => {
+            branches.iter().map(|(_, then)| then).chain(otherwise).any(can_be_empty)
+        }
+        Node::Function(Coalesce | Lower | Trim | TrimEnd | TrimStart | Upper, _, args) => {
+            args.iter().any(can_be_empty)
+        }
         _ => false,
     }
 }
@@ -1879,7 +1993,17 @@ mod tests {
         );
         let keep = Conflict { update: &[], any: true, ..conflict };
         assert!(!insert(&["id", "on"], &keep).contains("UPDATE"));
-        assert_eq!(insert(&["on"], &keep), "INSERT INTO \"jobs\" (\"on\") VALUES (?)");
+        let plain = |table| {
+            let row = vec![Cell::Value(Value::Int(1), Kind::Int)];
+            Renderer::new(&Plain).insert(table, &["on"], [row], Some(&keep), None)
+        };
+        // The key could be the one of a row that exists, unless the database counts it.
+        assert!(plain(&JOBS).unwrap_err().to_string().contains("`id` tells whether"));
+        static COUNTED: TableInfo = TableInfo {
+            name: "counted",
+            columns: &[ColumnInfo { generated: true, ..JOBS.columns[0] }],
+        };
+        assert_eq!(plain(&COUNTED).unwrap().sql, "INSERT INTO \"counted\" (\"on\") VALUES (?)");
         let from = Source::new(&JOBS);
         let id = [Tree::new(Node::Column(from, "id"))];
         let returning = Some((from, &id[..]));

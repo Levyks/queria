@@ -294,8 +294,11 @@ impl<C: Connection> WriteTx<C> {
         let result = f(self.share(self.depth + 1)).await;
         let mut guard = self.shared.connection.lock().await;
         let connection = guard.as_mut().ok_or_else(ended)?;
-        self.close_savepoint(connection, result.is_ok()).await?;
-        result
+        let closed = self.close_savepoint(connection, result.is_ok()).await;
+        // The reason of the closure comes first. Nothing of the transaction can be saved then.
+        let value = result?;
+        closed?;
+        Ok(value)
     }
 
     async fn open_savepoint(&self, connection: &mut C) -> Result<()> {
@@ -362,8 +365,10 @@ impl<C: Connection> WriteTx<C> {
         }
         self.open_savepoint(connection).await?;
         let result = self.drive(connection, task).await;
-        self.close_savepoint(connection, result.is_ok()).await?;
-        result
+        let closed = self.close_savepoint(connection, result.is_ok()).await;
+        let output = result?;
+        closed?;
+        Ok(output)
     }
 
     async fn drive<K: Task>(&self, connection: &mut C, task: K) -> Result<K::Output> {
