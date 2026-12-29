@@ -5,11 +5,20 @@ let db = Db::connect("oracle://me:secret@localhost:1521/FREEPDB1?pool_max=50")?;
 let books = books().filter(|b| b.copies > 0).to_vec(&db).await?;
 ```
 
-It connects when first used, and needs no Oracle client: the driver, [`oracle-thin`](https://github.com/Levyks/oracle-thin), is written in Rust.
+It connects when first used, and needs no Oracle client.
 
-**This adapter is experimental.** Its driver is new too. Both are tested on versions 19, 21 and 23. Test it with your own data before you depend on it.
+**This adapter is experimental**, and tested on versions 19, 21 and 23. Test it with your own data before you depend on it. It needs version 12.1 or newer, for the SQL that Queria writes.
 
-It needs version 12.1 or newer, for the SQL that Queria writes. The driver by itself also works with 11g.
+## The driver
+
+We wrote our own, [`oracle-thin`](https://github.com/Levyks/oracle-thin), because none of the others did what Queria needs. It is a crate by itself, which you can also use without Queria. Compared with the other two drivers in pure Rust, Oracle's `oracledb` and `oracle-rs`:
+
+- **It is async**, on tokio. Oracle's own blocks a thread for each call.
+- **It is faster** in most of what we measured, and about equal in the rest. With a millisecond to the server and back, it reads 100,000 rows in 57 ms, and Oracle's in 336 ms. [All measurements](https://levyks.github.io/oracle-thin/performance/)
+- **It is more reliable and correct** in our tests, which ran the same cases through it and Oracle's. That one ends the program, waits forever or returns wrong data in [some of them](https://levyks.github.io/oracle-thin/guides/which-driver/#bugs-in-oracles-driver).
+- **It works with Oracle 11g**, which the others don't. Queria itself still needs 12.1.
+
+**It is also young.** Its first version is from December 2026, and it has had little use outside our tests, which run on real servers of versions 11g, 19c, 21c and 23ai. If something goes wrong, [tell us](https://github.com/Levyks/oracle-thin/issues).
 
 ## Names
 
