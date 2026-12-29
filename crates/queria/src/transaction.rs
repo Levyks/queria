@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use crate::blocking::{ATTEMPTS, is_conflict, pause};
@@ -94,6 +94,7 @@ pub async fn begin<P: Pool>(pool: &P, begin: Begin) -> Result<WriteTx<P::Connect
         spoiled: AtomicBool::new(false),
         running: AtomicBool::new(false),
         savepoints: AtomicU32::new(0),
+        lost: OnceLock::new(),
     });
     Ok(WriteTx { shared, depth: 0, lent: false })
 }
@@ -227,6 +228,8 @@ struct Shared<C> {
     /// How many `nested` are running. If one is cancelled, it stays counted, and what it
     /// did must not be saved.
     savepoints: AtomicU32,
+    /// Why a part couldn't be undone. The database may have ended the transaction.
+    lost: OnceLock<String>,
 }
 
 /// Something to do after the commit, and how many `nested` it was given in.
@@ -321,17 +324,23 @@ impl<C: Connection> WriteTx<C> {
             let failed = self.shared.spoiled.swap(false, Ordering::Relaxed);
             if !keep || failed {
                 self.actions().retain(|action| action.depth < depth);
-                connection.savepoint(Savepoint::Undo, depth).await?;
+                self.end_part(connection, Savepoint::Undo, depth).await?;
             }
             if keep && failed {
                 result = Err(spoiled());
             }
             // What is left belongs to the part around it now.
             self.actions().iter_mut().for_each(|a| a.depth = a.depth.min(self.depth));
-            connection.savepoint(Savepoint::Release, depth).await?;
+            self.end_part(connection, Savepoint::Release, depth).await?;
         }
         self.shared.savepoints.fetch_sub(1, Ordering::Relaxed);
         result
+    }
+
+    async fn end_part(&self, connection: &mut C, step: Savepoint, depth: u32) -> Result<()> {
+        connection.savepoint(step, depth).await.inspect_err(|e| {
+            let _ = self.shared.lost.set(e.to_string());
+        })
     }
 
     /// Whether the transaction can still be saved. Only for who has the connection, as
@@ -342,6 +351,10 @@ impl<C: Connection> WriteTx<C> {
         }
         if self.shared.running.load(Ordering::Relaxed) {
             return Err(cancelled());
+        }
+        if let Some(why) = self.shared.lost.get() {
+            let message = format!("a part of this transaction couldn't be undone: {why}");
+            return Err(Error::Unsupported(message));
         }
         if self.shared.spoiled.load(Ordering::Relaxed) {
             return Err(spoiled());

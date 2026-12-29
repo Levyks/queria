@@ -584,21 +584,42 @@ async fn upserts_with_nulls() {
     }
     assert_eq!(places().filter(|p| p.runs == 7).count(db).await.unwrap(), 1);
     assert_eq!(places().filter(|p| p.c == 5).select(|p| p.runs).one(db).await.unwrap(), 8);
+    server.end().await;
+}
 
-    // Still one row, and not the whole table.
-    sql("INSERT INTO places (a, b, runs) SELECT LEVEL + 10, 'y', 0 FROM dual CONNECT BY LEVEL <= 50000")
-        .execute(db)
-        .await
-        .unwrap();
-    sql("BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, 'PLACES', no_invalidate => FALSE); END;")
-        .execute(db)
-        .await
-        .unwrap();
-    for a in 100..120 {
-        upsert!(Place { a, b: "y", runs: 1 }).on(|p| (p.a, p.b)).run(db).await.unwrap();
+/// Each finds its row by the key, and doesn't read the whole table. It has its rows before the
+/// first upsert, as Oracle keeps a plan for a while that it made for an empty table.
+#[tokio::test]
+async fn upserts_with_nulls_use_the_key() {
+    #[table("spots")]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Spot {
+        #[key]
+        #[generated]
+        id: i64,
+        a: Option<i64>,
+        b: Option<String>,
+        runs: i64,
     }
-    let reads = reads(&server, "MERGE INTO \"PLACES\"%\"RUNS\") VALUES%").await;
-    assert!(reads < 100, "{reads}");
+    let server = Server::new().await;
+    let db = &server.db;
+    for text in [
+        "CREATE TABLE spots (id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, a NUMBER(9),
+         b VARCHAR2(9), runs NUMBER(9) NOT NULL, UNIQUE (a, b))",
+        "INSERT INTO spots (a, b, runs)
+         SELECT LEVEL, DECODE(MOD(LEVEL, 2), 0, 'y'), 0 FROM dual CONNECT BY LEVEL <= 50000",
+        "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, 'SPOTS'); END;",
+    ] {
+        sql(text).execute(db).await.unwrap();
+    }
+    for a in 100..140 {
+        let b = (a % 2 == 0).then_some("y");
+        upsert!(Spot { a, b, runs: 1 }).on(|s| (s.a, s.b)).run(db).await.unwrap();
+    }
+    assert_eq!(spots().filter(|s| s.runs.eq(1)).count(db).await.unwrap(), 40);
+    assert_eq!(spots().count(db).await.unwrap(), 50_000);
+    let reads = reads(&server, "MERGE INTO \"SPOTS\"").await;
+    assert!(reads < 50, "{reads}");
     server.end().await;
 }
 
@@ -692,7 +713,8 @@ async fn tables_made_inside_nested() {
             sql("INSERT INTO things (id) VALUES (2)").execute(&tx).await.map(drop)
         })
         .await;
-    assert!(result.is_err());
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("couldn't be undone: ") && text.contains("ORA-01086"), "{text}");
     assert_eq!(things().filter(|t| t.id.eq(2)).count(db).await.unwrap(), 0);
     server.end().await;
 }

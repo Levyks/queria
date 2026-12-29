@@ -244,15 +244,19 @@ async fn errors_that_end_the_transaction() {
         assert_eq!(notes().filter(|n| n.id == 4).count(db).await.unwrap(), 0, "{bad}");
         notes().everything().delete(db).await.unwrap();
     }
-    // The error says what happened and why.
-    let nested = db
+    // The first error is the reason, and the next one says what became of the transaction.
+    let next = db
         .write(async |tx| {
             let part = sql("SELECT CAST('x' AS INT)");
-            tx.nested(async |tx| part.one::<i64>(&tx).await).await
+            let part = tx.nested(async |tx| part.one::<i64>(&tx).await).await;
+            let reason = part.unwrap_err().to_string();
+            assert!(reason.contains("Conversion failed"), "{reason}");
+            insert!(Note { id: 5, body: "" }).run(&tx).await
         })
         .await;
-    let text = nested.unwrap_err().to_string();
-    assert!(text.contains("undid the whole transaction") && text.contains("Conversion failed"));
+    let text = next.unwrap_err().to_string();
+    assert!(text.contains("undid the whole transaction"), "{text}");
+    assert!(text.contains("Conversion failed"), "{text}");
     server.end().await;
 }
 
