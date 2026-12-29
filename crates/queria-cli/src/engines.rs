@@ -290,8 +290,9 @@ mod remote {
             // The second is for the images of Oracle itself.
             let environment =
                 vec!["ORACLE_PASSWORD=queria".to_owned(), "ORACLE_PWD=queria".to_owned()];
-            // The free editions, since version 23 and before.
-            let paths = &["/FREEPDB1", "/XEPDB1"];
+            // The free editions: since version 23, before that, and of 11g, which has no databases
+            // inside another.
+            let paths = &["/FREEPDB1", "/XEPDB1", "/XE"];
             Ok(Access { environment, user: "system:queria".to_owned(), paths })
         }
         /// A user, which in Oracle has tables of its own.

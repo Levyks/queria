@@ -1,0 +1,2 @@
+[types]
+"changes.settings" = "serde_json::Value"

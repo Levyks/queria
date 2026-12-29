@@ -109,11 +109,16 @@ impl Task for ReadSchema {
 
     fn next(&mut self) -> Result<Option<Statement>> {
         self.step += 1;
+        // Without it, 11g needs ten seconds to plan some of these the first time.
+        let hint = match self.form {
+            Form::Current => "",
+            Form::Before12 => "/*+ RULE */ ",
+        };
         let sql = match self.step {
             1 => "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual".to_owned(),
             // A materialized view is a table too.
             2 => format!(
-                "SELECT o.owner, o.name, o.is_view, c.comments
+                "SELECT {hint}o.owner, o.name, o.is_view, c.comments
                  FROM (
                      SELECT a.owner, a.table_name AS name,
                             CASE WHEN (a.owner, a.table_name) IN
@@ -142,7 +147,7 @@ impl Task for ReadSchema {
                     Form::Before12 => ("'NO'", "NULL", ""),
                 };
                 format!(
-                    "SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_length,
+                    "SELECT {hint}c.owner, c.table_name, c.column_name, c.data_type, c.data_length,
                             c.char_length, c.data_precision, c.data_scale, c.nullable,
                             CASE WHEN c.default_length > 0 THEN 1 ELSE 0 END,
                             CASE WHEN c.virtual_column = 'YES' OR {identity} = 'YES'
@@ -158,7 +163,7 @@ impl Task for ReadSchema {
                 )
             }
             4 => format!(
-                "SELECT k.owner, k.table_name, k.constraint_name, k.constraint_type,
+                "SELECT {hint}k.owner, k.table_name, k.constraint_name, k.constraint_type,
                         c.column_name, c.position, r.owner, r.table_name, r.column_name
                  FROM all_constraints k
                  JOIN all_cons_columns c ON c.owner = k.owner
@@ -169,9 +174,9 @@ impl Task for ReadSchema {
                  ORDER BY k.owner, k.table_name, k.constraint_name, c.position",
                 self.ours("k")
             ),
-            // What triggers write into new rows, as there are no identity columns.
-            5 if self.form == Form::Before12 => format!(
-                "SELECT DISTINCT c.table_owner, c.table_name, c.column_name
+            // What triggers write into new rows. That is how keys were made before 12.1.
+            5 => format!(
+                "SELECT {hint}DISTINCT c.table_owner, c.table_name, c.column_name
                  FROM all_triggers t
                  JOIN all_trigger_cols c ON c.trigger_owner = t.owner
                      AND c.trigger_name = t.trigger_name AND c.table_owner = t.table_owner

@@ -224,19 +224,17 @@ impl Dialect for Form {
         let mut values = arrays.iter().flat_map(|(_, values)| *values);
         let has_null = values.any(|value| matches!(value, Value::Null));
         let mixed = lists.iter().any(|(_, ty, _)| *ty != lists[0].1);
+        sql.push_str(" IN (SELECT v FROM (");
         for (i, (index, ty, value)) in lists.iter().enumerate() {
-            sql.push_str(if i == 0 { " IN (" } else { " UNION ALL " });
             let value = match *ty {
                 "ODCIDATELIST" if mixed => "CAST(COLUMN_VALUE AS TIMESTAMP)",
                 _ => value,
             };
-            let _ = write!(sql, "SELECT {value} FROM TABLE(:{index})");
-            if !has_null {
-                // Then it can join a table to what `NOT IN` leaves out.
-                let _ = write!(sql, " WHERE {value} IS NOT NULL");
-            }
+            let before = if i == 0 { "" } else { " UNION ALL " };
+            let _ = write!(sql, "{before}SELECT {value} AS v FROM TABLE(:{index})");
         }
-        sql.push(')');
+        // Then a table can be joined to what `NOT IN` leaves out.
+        sql.push_str(if has_null { "))" } else { ") WHERE v IS NOT NULL)" });
         true
     }
 

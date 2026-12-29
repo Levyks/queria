@@ -96,7 +96,9 @@ fn sqlserver_makes_the_same_file_in_docker() {
 #[cfg(feature = "oracle")]
 fn oracle_makes_the_file() {
     let url = std::env::var("QUERIA_ORACLE_URL").expect("QUERIA_ORACLE_URL");
-    passes(&queria_in("oracle", &["check", "--server", &url]));
+    let old = oracle_version(&url).starts_with("11.");
+    let project = if old { "oracle_11g" } else { "oracle" };
+    passes(&queria_in(project, &["check", "--server", &url]));
     let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join("oracle_mistake");
     let write = |path: &str, text: &str| {
         let path = project.join(path);
@@ -111,6 +113,16 @@ fn oracle_makes_the_file() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("`V1__a.sql`, line 2: ORA-00902"), "{error}");
     assert!(!error.contains("can't drop"), "{error}");
+}
+
+#[cfg(feature = "oracle")]
+fn oracle_version(url: &str) -> String {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let db = queria_oracle::Db::connect(url).unwrap();
+        let version = "SELECT version FROM product_component_version WHERE ROWNUM = 1";
+        queria_oracle::sql(version).one(&db).await.unwrap()
+    })
 }
 
 /// Set `QUERIA_ORACLE_IMAGE` to try another version.
