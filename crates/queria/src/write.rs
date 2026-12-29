@@ -5,7 +5,9 @@ use crate::error::{Error, Result};
 use crate::expr::{Assign, Col};
 use crate::node::{Cell, Node, Source, Tree};
 use crate::query::Query;
-use crate::render::{Backend, Conflict, ConflictTarget, Dialect, Renderer, Returning};
+use crate::render::{
+    Backend, Conflict, ConflictTarget, Dialect, Renderer, Returning, any_computed,
+};
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
 use crate::task::{self, Atomic, Collect, Done, ExactlyOne, Optional, Statement, Task, Writer};
@@ -310,13 +312,21 @@ fn statements(
     conflict: Option<&Conflict<'_>>,
     returning: Option<(Source, &[Tree])>,
 ) -> VecDeque<Result<Statement>> {
-    let most = (dialect.max_params() / columns.len().max(1)).max(1);
+    let computed = any_computed(&rows);
+    let most = match dialect.max_params() / columns.len().max(1) {
+        _ if dialect.rows_are_arrays() && !computed => usize::MAX,
+        most => most.max(1),
+    };
     let overwrites = conflict.is_some_and(|c| !c.update.is_empty());
+    // Several rows with one key in a list are only right one after the other.
+    let alone = conflict.is_some_and(|c| match dialect.leaves_out() {
+        Some(_) if c.any => true,
+        _ => dialect.merge().is_some(),
+    });
     let next = |left: usize| dialect.rows_per_insert(left.min(most), overwrites).clamp(1, left);
-    let computed = |cell: &Cell| matches!(cell, Cell::Computed(_));
-    let one_by_one = rows.len() > 1 && (columns.is_empty() || next(rows.len()) == 1);
+    let one_by_one = rows.len() > 1 && (columns.is_empty() || alone || next(rows.len()) == 1);
     // The same statement for every row.
-    let same = one_by_one && !rows.iter().flatten().any(computed);
+    let same = one_by_one && !computed;
 
     let mut rows = rows.into_iter();
     let mut statements = VecDeque::new();

@@ -66,7 +66,7 @@ impl Dialect for Postgres {
         true
     }
 
-    fn lists_are_arrays(&self) -> bool {
+    fn lists_are_arrays(&self, _: usize) -> bool {
         true
     }
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use queria::migrate::{Applied, needed, sorted};
+use queria::migrate::{Applied, Runner, apply, sorted};
 use queria::schema::{Column, Link, Schema, Table};
 use queria::{
     Atomic, Cells, Error, Kind, Migration, Reader as _, Result, Statement, TableInfo, Task,
@@ -39,7 +39,7 @@ impl Db {
         let mut connection = queria::transaction::Pool::connection(self).await?;
         // Afterwards it is reset, which gives up the lock and undoes any `SET`.
         connection.altered();
-        connection.migrate(&migrations).await
+        apply(&mut Migrating::new(&mut connection).await?, &migrations).await
     }
 
     /// The tables and views this database has, except those of extensions.
@@ -54,94 +54,98 @@ impl Db {
     }
 }
 
-/// Whether a file asks not to run in a transaction.
-fn alone(sql: &str) -> bool {
-    sql.lines().next().is_some_and(|line| {
-        line.trim().strip_prefix("--").is_some_and(|text| text.trim() == "no-transaction")
-    })
+/// A connection that has the lock.
+struct Migrating<'c> {
+    connection: &'c mut Connection,
+    /// With its schema, because a file may change the search path.
+    table: String,
+    found: bool,
 }
 
-impl Connection {
-    async fn migrate(&mut self, migrations: &[(i64, &Migration<'_>)]) -> Result<usize> {
+impl<'c> Migrating<'c> {
+    async fn new(connection: &'c mut Connection) -> Result<Self> {
         // Asked again and again, because a statement that waits for the lock would be waited for
         // by `CREATE INDEX CONCURRENTLY`, and neither would end.
         let lock = format!("SELECT pg_try_advisory_lock({LOCK})");
-        while !self.query(&lock).await?.remove(0).get::<_, bool>(0) {
+        while !connection.query(&lock).await?.remove(0).get::<_, bool>(0) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // With the schema, because a file may change the search path.
         let found = "SELECT quote_ident(current_schema()) || '.queria_migrations' AS name,
                             to_regclass(quote_ident(current_schema()) || '.queria_migrations')
                                 IS NOT NULL AS found";
-        let row = self.query(found).await?.remove(0);
+        let row = connection.query(found).await?.remove(0);
         let (table, found): (Option<String>, bool) = (row.get(0), row.get(1));
         let table = table.ok_or_else(|| {
             Error::Migration("the schema that new tables would go to doesn't exist".to_owned())
         })?;
-        let mut applied = Vec::new();
-        if found {
-            let sql =
-                format!("SELECT version, name, checksum, finished FROM {table} ORDER BY version");
-            applied.extend(self.query(&sql).await?.into_iter().map(|row| Applied {
-                version: row.get(0),
-                name: row.get(1),
-                checksum: row.get(2),
-                finished: row.get(3),
-            }));
+        Ok(Migrating { connection, table, found })
+    }
+
+    async fn command(&mut self, sql: &str) -> Result<()> {
+        self.connection.command(sql).await.map_err(error)
+    }
+
+    fn row(&self, version: i64, file: &Migration<'_>, finished: bool) -> String {
+        let (name, checksum) = (file.file().replace('\'', "''"), file.checksum());
+        let table = &self.table;
+        format!("INSERT INTO {table} VALUES ({version}, '{name}', '{checksum}', {finished})")
+    }
+}
+
+impl Runner for Migrating<'_> {
+    async fn history(&mut self) -> Result<Option<Vec<Applied>>> {
+        if !self.found {
+            return Ok(None);
         }
-        let mut missing = Vec::new();
-        for (version, migration) in migrations {
-            if needed(*version, migration, &applied)? {
-                missing.push((*version, *migration));
-            }
-        }
-        if !found && !missing.is_empty() {
-            let create = format!(
-                "CREATE TABLE {table} (
-                    version bigint PRIMARY KEY,
-                    name text NOT NULL,
-                    checksum text NOT NULL,
-                    finished boolean NOT NULL
-                )"
-            );
-            self.command(&create).await.map_err(error)?;
-        }
-        for (version, migration) in &missing {
-            let row = |finished: bool| {
-                let name = migration.file().replace('\'', "''");
-                let checksum = migration.checksum();
-                format!(
-                    "INSERT INTO {table} VALUES ({version}, '{name}', '{checksum}', {finished})"
-                )
-            };
-            let failed = |e| Error::Migration(explain(migration, e));
-            // Some editors start a file with this mark, which isn't SQL.
-            let text = migration.sql.trim_start_matches('\u{feff}');
-            if alone(text) {
-                self.command(&row(false)).await.map_err(error)?;
-                self.command(text).await.map_err(failed)?;
-                self.reset_settings().await.map_err(error)?;
-                let done = format!("UPDATE {table} SET finished = TRUE WHERE version = {version}");
-                self.command(&done).await.map_err(error)?;
-            } else {
-                self.command("BEGIN").await.map_err(error)?;
-                self.command(text).await.map_err(failed)?;
-                // The file may have changed the role. Constraints that wait for the end are
-                // checked here.
-                let own = "SET SESSION AUTHORIZATION DEFAULT; RESET ROLE";
-                let end = self.command(&format!("{own}; {}; COMMIT", row(true))).await;
-                end.map_err(|e| {
-                    Error::Migration(format!("`{}`, at its end: {}", migration.file(), error(e)))
-                })?;
-            }
-            self.reset_settings().await.map_err(error)?;
-        }
-        Ok(missing.len())
+        let table = &self.table;
+        let sql = format!("SELECT version, name, checksum, finished FROM {table} ORDER BY version");
+        let applied = self.connection.query(&sql).await?.into_iter().map(|row| Applied {
+            version: row.get(0),
+            name: row.get(1),
+            checksum: row.get(2),
+            finished: row.get(3),
+        });
+        Ok(Some(applied.collect()))
+    }
+
+    async fn create_history(&mut self) -> Result<()> {
+        let create = format!(
+            "CREATE TABLE {} (
+                version bigint PRIMARY KEY,
+                name text NOT NULL,
+                checksum text NOT NULL,
+                finished boolean NOT NULL
+            )",
+            self.table
+        );
+        self.command(&create).await
+    }
+
+    async fn together(&mut self, version: i64, file: &Migration<'_>, sql: &str) -> Result<()> {
+        self.command("BEGIN").await?;
+        self.connection.command(sql).await.map_err(|e| explain(file, e))?;
+        // The file may have changed the role. Constraints that wait for the end are checked
+        // here.
+        let own = "SET SESSION AUTHORIZATION DEFAULT; RESET ROLE";
+        let end = format!("{own}; {}; COMMIT", self.row(version, file, true));
+        self.connection.command(&end).await.map_err(|e| {
+            Error::Migration(format!("`{}`, at its end: {}", file.file(), error(e)))
+        })?;
+        self.connection.reset_settings().await.map_err(error)
+    }
+
+    async fn alone(&mut self, version: i64, file: &Migration<'_>, sql: &str) -> Result<()> {
+        self.command(&self.row(version, file, false)).await?;
+        self.connection.command(sql).await.map_err(|e| explain(file, e))?;
+        self.connection.reset_settings().await.map_err(error)?;
+        let table = &self.table;
+        let done = format!("UPDATE {table} SET finished = TRUE WHERE version = {version}");
+        self.command(&done).await
     }
 }
 
 /// Where a migration went wrong. The server counts characters, and people count lines.
-fn explain(migration: &Migration<'_>, e: tokio_postgres::Error) -> String {
+fn explain(migration: &Migration<'_>, e: tokio_postgres::Error) -> Error {
     use tokio_postgres::error::ErrorPosition;
 
     let position = e.as_db_error().and_then(|e| e.position()).cloned();
@@ -152,7 +156,7 @@ fn explain(migration: &Migration<'_>, e: tokio_postgres::Error) -> String {
         }
         _ => String::new(),
     };
-    format!("`{}`{line}: {}", migration.file(), error(e))
+    Error::Migration(format!("`{}`{line}: {}", migration.file(), error(e)))
 }
 
 /// Reads a [`Schema`] from the system catalogs.

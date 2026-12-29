@@ -190,11 +190,7 @@ impl blocking::Connection for Connection {
     }
 
     fn savepoint(&mut self, step: Savepoint, number: u32) -> Result<()> {
-        self.command(&match step {
-            Savepoint::Open => format!("SAVEPOINT queria_{number}"),
-            Savepoint::Undo => format!("ROLLBACK TO queria_{number}"),
-            Savepoint::Release => format!("RELEASE queria_{number}"),
-        })
+        self.command(&step.sql(number))
     }
 
     fn run<K: Task>(&mut self, mut task: K) -> Result<K::Output> {
@@ -245,7 +241,7 @@ fn execute(
     statement: &Statement,
     task: &mut impl Task,
 ) -> Result<Done> {
-    let Statement { sql, params, repeat } = statement;
+    let Statement { sql, params, repeat, .. } = statement;
     if params.is_empty() && !statement.is_about_rows() && !task.wants_names() {
         // This may be several statements.
         let before = connection.total_changes();

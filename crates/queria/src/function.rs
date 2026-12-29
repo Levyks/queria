@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::expr::{Comparable, Cond, Expr, IntoExpr, Operand};
 use crate::node::{Node, Tree};
-use crate::render::Backend as _;
+use crate::render::{Backend as _, Dialect};
 use crate::value::{Kind, Number, SqlType, Temporal, Value};
 
 /// The functions every database has under some name. Each adapter supplies the SQL, which
@@ -87,18 +87,13 @@ fn rounded<O: Operand>(function: Function, operand: &O, places: Option<Tree>) ->
 /// A pattern for `LIKE`, when the text is known now. That lets the database use an index
 /// for a prefix.
 #[doc(hidden)]
-pub fn pattern(text: &Tree, before: &str, after: &str) -> Option<Tree> {
+pub fn pattern(dialect: &dyn Dialect, text: &Tree, before: &str, after: &str) -> Option<Tree> {
     let Node::Param(Value::Text(text), _) = &**text else {
         return None;
     };
     let mut pattern = String::with_capacity(text.len() + 2);
     pattern.push_str(before);
-    for c in text.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
+    text.chars().for_each(|c| dialect.escape_like(&mut pattern, c));
     pattern.push_str(after);
     Some(Arc::new(Node::Param(Value::Text(pattern), Kind::Text)))
 }
@@ -110,8 +105,10 @@ fn search<O: Operand>(
     before: &str,
     after: &str,
 ) -> Cond<O::Backend> {
-    let like = O::Backend::DIALECT.searches_with_like();
-    match pattern(&text, before, after).filter(|_| like) {
+    let dialect = O::Backend::DIALECT;
+    let like = dialect.searches_with_like()
+        && (function != Function::EndsWith || dialect.like_minds_spaces());
+    match pattern(dialect, &text, before, after).filter(|_| like) {
         Some(pattern) => Expr::of(Node::Compare(" LIKE ", operand.to_tree(), pattern)),
         None => call2(function, operand, text),
     }

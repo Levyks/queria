@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-pub use crate::blocking::Begin;
 use crate::blocking::{ATTEMPTS, is_conflict, pause};
+pub use crate::blocking::{Begin, Savepoint};
 use crate::error::{Error, Result};
 use crate::task::{Atomic, Task};
 
@@ -33,8 +33,12 @@ pub trait Connection: Sized + Send + 'static {
 
     fn begin(&mut self, begin: Begin) -> impl Future<Output = Result<()>> + Send;
 
-    /// Runs a command about savepoints. It may wait with sending it until the next statement.
-    fn savepoint(&mut self, command: &str) -> impl Future<Output = Result<()>> + Send;
+    /// It may wait with sending the command until the next statement.
+    fn savepoint(
+        &mut self,
+        step: Savepoint,
+        number: u32,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     fn run<K: Task>(&mut self, task: K) -> impl Future<Output = Result<K::Output>> + Send;
 
@@ -297,7 +301,7 @@ impl<C: Connection> WriteTx<C> {
     async fn open_savepoint(&self, connection: &mut C) -> Result<()> {
         self.usable()?;
         let depth = self.shared.savepoints.fetch_add(1, Ordering::Relaxed) + 1;
-        connection.savepoint(&format!("SAVEPOINT queria_{depth}")).await
+        connection.savepoint(Savepoint::Open, depth).await
     }
 
     /// Ends the savepoint that this handle opened.
@@ -314,14 +318,14 @@ impl<C: Connection> WriteTx<C> {
             let failed = self.shared.spoiled.swap(false, Ordering::Relaxed);
             if !keep || failed {
                 self.actions().retain(|action| action.depth < depth);
-                connection.savepoint(&format!("ROLLBACK TO SAVEPOINT queria_{depth}")).await?;
+                connection.savepoint(Savepoint::Undo, depth).await?;
             }
             if keep && failed {
                 result = Err(spoiled());
             }
             // What is left belongs to the part around it now.
             self.actions().iter_mut().for_each(|a| a.depth = a.depth.min(self.depth));
-            connection.savepoint(&format!("RELEASE SAVEPOINT queria_{depth}")).await?;
+            connection.savepoint(Savepoint::Release, depth).await?;
         }
         self.shared.savepoints.fetch_sub(1, Ordering::Relaxed);
         result

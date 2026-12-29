@@ -246,6 +246,51 @@ impl Node {
         }
     }
 
+    /// What it is, where the tree tells.
+    pub fn kind(&self) -> Option<Kind> {
+        use Function::*;
+        match self {
+            Node::Column(source, name) => {
+                source.table.columns.iter().find(|c| c.name == *name).map(|c| c.kind)
+            }
+            Node::Param(_, kind) => Some(*kind),
+            Node::Bool(_) => Some(Kind::Bool),
+            Node::Math(_, a, b) => a.kind().or_else(|| b.kind()),
+            Node::CountRows => Some(Kind::Int),
+            Node::Function(function, kind, _) => match function {
+                ToText => Some(Kind::Text),
+                ToFloat | Divide | Average => Some(Kind::Float),
+                CharCount | ToInteger | Year | Month | Day | Hour | Minute | Second
+                | SecondsSince | CountDistinct | CountWhere => Some(Kind::Int),
+                Contains | StartsWith | EndsWith | IsDistinctFrom | IsTrue => Some(Kind::Bool),
+                _ => Some(*kind),
+            },
+            Node::Case(branches, _) => branches.first().and_then(|(_, then)| then.kind()),
+            node if node.is_condition() => Some(Kind::Bool),
+            _ => None,
+        }
+    }
+
+    /// Whether it follows a link or has a query in it, and so needs more than one row.
+    pub fn has_query(&self) -> bool {
+        match self {
+            Node::Column(source, _) => source.path.is_some(),
+            Node::Param(..) | Node::Bool(_) | Node::CountRows => false,
+            Node::InQuery(..) | Node::Exists(_) | Node::Scalar(_) => true,
+            Node::Compare(_, a, b) | Node::Math(_, a, b) => a.has_query() || b.has_query(),
+            Node::All(list)
+            | Node::Any(list)
+            | Node::Function(_, _, list)
+            | Node::Template(_, list, _) => list.iter().any(|n| n.has_query()),
+            Node::Not(a) | Node::IsNull(a) | Node::IsNotNull(a) => a.has_query(),
+            Node::InList(a, list) => a.has_query() || list.iter().any(|n| n.has_query()),
+            Node::Case(branches, otherwise) => {
+                branches.iter().any(|(when, then)| when.has_query() || then.has_query())
+                    || otherwise.as_ref().is_some_and(|n| n.has_query())
+            }
+        }
+    }
+
     pub fn each_source(&self, f: &mut dyn FnMut(Source)) {
         match self {
             Node::Column(source, _) => f(*source),

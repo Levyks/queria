@@ -290,8 +290,9 @@ where
             return Ok(Some(statement));
         }
         self.parent_decoder = None;
-        let most = if B::DIALECT.lists_are_arrays() { self.keys.len() } else { KEYS };
-        let keys = &self.keys[self.sent..self.keys.len().min(self.sent + most)];
+        let left = self.keys.len() - self.sent;
+        let now = if B::DIALECT.lists_are_arrays(left) { left } else { left.min(KEYS) };
+        let keys = &self.keys[self.sent..self.sent + now];
         if keys.is_empty() {
             return Ok(None);
         }

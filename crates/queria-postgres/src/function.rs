@@ -22,7 +22,7 @@ where
     /// meaning.
     fn contains_ignore_case<R: Comparable<String, Postgres>>(&self, text: R) -> Cond {
         let text = text.into_side();
-        match pattern(&text, "%", "%") {
+        match pattern(&Postgres, &text, "%", "%") {
             Some(pattern) => operator(self.to_tree(), " ILIKE ", pattern),
             None => template("STRPOS(LOWER({0}), LOWER({1})) > 0", vec![self.to_tree(), text]),
         }
@@ -31,7 +31,7 @@ where
     /// Whether the text starts with another, ignoring case.
     fn starts_with_ignore_case<R: Comparable<String, Postgres>>(&self, text: R) -> Cond {
         let text = text.into_side();
-        match pattern(&text, "", "%") {
+        match pattern(&Postgres, &text, "", "%") {
             Some(pattern) => operator(self.to_tree(), " ILIKE ", pattern),
             None => template("STARTS_WITH(LOWER({0}), LOWER({1}))", vec![self.to_tree(), text]),
         }

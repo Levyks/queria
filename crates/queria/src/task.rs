@@ -4,20 +4,35 @@
 use crate::error::{Error, Result};
 use crate::render::{Backend, Renderer};
 use crate::select::{Cells, Decode};
-use crate::value::Value;
+use crate::value::{Kind, Value};
 
 /// One statement to send.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
     pub sql: String,
     pub params: Vec<Value>,
+    /// What each parameter is, which a NULL doesn't tell. Empty where nobody knows.
+    pub kinds: Vec<Kind>,
     /// More parameter lists to run the same statement with.
     pub repeat: Vec<Vec<Value>>,
+    /// The rows it returns, for a database with [`Returned::Output`](crate::Returned::Output).
+    pub output: Option<Output>,
+}
+
+/// The list after `OUTPUT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    /// The table that is written.
+    pub table: &'static str,
+    /// Where the list ends in the SQL. `INTO` would stand there.
+    pub end: usize,
+    /// What each item is, as far as anyone knows.
+    pub kinds: Vec<Option<Kind>>,
 }
 
 impl Statement {
     pub fn new(sql: String, params: Vec<Value>) -> Self {
-        Statement { sql, params, repeat: Vec::new() }
+        Statement { sql, params, kinds: Vec::new(), repeat: Vec::new(), output: None }
     }
 
     /// Whether it reads or changes rows. Others, such as `CREATE` and `SET`, can't always

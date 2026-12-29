@@ -2,7 +2,7 @@ use std::future::Future;
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Params, Pool};
-use queria::transaction::{self, Begin, BoxFuture};
+use queria::transaction::{self, Begin, BoxFuture, Savepoint};
 use queria::{
     Backend, Cells, Dialect, Done, Error, Reader, Result, Statement, Task, Value, Writer,
 };
@@ -200,8 +200,8 @@ impl transaction::Connection for Connection {
         }
     }
 
-    async fn savepoint(&mut self, command: &str) -> Result<()> {
-        self.command(command).await
+    async fn savepoint(&mut self, step: Savepoint, number: u32) -> Result<()> {
+        self.command(&step.sql(number)).await
     }
 
     async fn run<K: Task>(&mut self, task: K) -> Result<K::Output> {
@@ -261,7 +261,7 @@ async fn drive<K: Task>(connection: &mut Connection, mut task: K) -> Result<K::O
         connection.altered |= !statement.is_about_rows();
         // The server sees `repeat` as one prepared statement sent several times.
         let as_text = statement.params.is_empty() && !statement.is_about_rows();
-        let Statement { sql, params, repeat } = statement;
+        let Statement { sql, params, repeat, .. } = statement;
         let mut done = execute(&mut connection.conn, &sql, params, as_text, &mut task).await?;
         for params in repeat {
             let next = execute(&mut connection.conn, &sql, params, false, &mut task).await?;

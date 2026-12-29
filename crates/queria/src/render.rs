@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::function::Function;
 use crate::node::{Body, Cell, Link, Node, Path, Sort, Source, Subquery, Tree};
 use crate::table::TableInfo;
-use crate::task::Statement;
+use crate::task::{Output, Statement};
 use crate::value::{Kind, Value};
 
 /// A database: what running a query returns, and how SQL is written for it.
@@ -68,16 +68,48 @@ pub trait Dialect: Sync {
         65_535
     }
 
-    /// Whether `LIKE` has `\` for escaping and compares text as `=` does. Otherwise the
+    /// Whether `LIKE` has a way to escape by itself and compares text as `=` does. Otherwise the
     /// functions for searching text are used, also when the text is known.
     fn searches_with_like(&self) -> bool {
         true
     }
 
-    /// Whether a list of values can be sent as one array, for `= ANY(...)`. Then lists of
-    /// every length share one statement.
-    fn lists_are_arrays(&self) -> bool {
+    /// Whether `LIKE` minds spaces at the end of the text it looks at. Otherwise the function
+    /// for the end of a text is used.
+    fn like_minds_spaces(&self) -> bool {
+        true
+    }
+
+    /// Writes a character of a text into a pattern for `LIKE`, where it means itself.
+    fn escape_like(&self, pattern: &mut String, c: char) {
+        if matches!(c, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+
+    /// Whether a list of this many values is sent as one array. Then lists of every length
+    /// share one statement.
+    fn lists_are_arrays(&self, _length: usize) -> bool {
         false
+    }
+
+    /// Writes what follows a value to look for it in an array, the parameter at `index`.
+    fn in_array(&self, sql: &mut String, index: usize, kind: Kind, _values: &[Value]) {
+        sql.push_str(" = ANY(");
+        self.placeholder(sql, index, kind, false);
+        sql.push(')');
+    }
+
+    /// Whether the rows of an insert are sent as one array of arrays.
+    fn rows_are_arrays(&self) -> bool {
+        false
+    }
+
+    /// Writes the query that makes rows of such an array, the parameter at `index`. Each
+    /// column has one of the `kinds`.
+    fn array_rows(&self, sql: &mut String, index: usize, kinds: &[Kind]) {
+        let _ = (sql, index, kinds);
     }
 
     /// The SQL of a common function, with `{0}`, `{1}`, ... for the arguments. `kind` is
@@ -112,6 +144,12 @@ pub trait Dialect: Sync {
         true
     }
 
+    /// What locks the rows of a table when it stands after its alias, for a database without
+    /// `FOR UPDATE`.
+    fn lock_hint(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Whether `FOR UPDATE` can lock a table on the right of a `LEFT JOIN`.
     fn locks_outer_joins(&self) -> bool {
         true
@@ -132,6 +170,11 @@ pub trait Dialect: Sync {
         true
     }
 
+    /// How a write says what it returns.
+    fn returned(&self) -> Returned {
+        Returned::Returning
+    }
+
     /// Whether `RETURNING` knows the alias of the table, or only its name.
     fn returning_knows_alias(&self) -> bool {
         true
@@ -145,6 +188,17 @@ pub trait Dialect: Sync {
     /// Whether overwriting needs to know which unique columns to look at.
     fn needs_conflict_target(&self) -> bool {
         false
+    }
+
+    /// What stands before and after an insert of one row that is left out if it exists, for a
+    /// database that finds that out by the error.
+    fn leaves_out(&self) -> Option<[&'static str; 2]> {
+        None
+    }
+
+    /// Counts rows.
+    fn count_rows(&self) -> &'static str {
+        "COUNT(*)"
     }
 
     /// How rows that may exist are written, for a database that has `MERGE` for it.
@@ -162,9 +216,18 @@ pub trait Dialect: Sync {
 pub enum Slices {
     /// `LIMIT 10 OFFSET 20`
     Limit,
-    /// `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY`, which some databases only take after an
-    /// `ORDER BY`.
+    /// `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY`. A database that `needs_order` only takes it
+    /// after an `ORDER BY`, and has `TOP (10)` for the first rows.
     Fetch { needs_order: bool },
+}
+
+/// How a write says what it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returned {
+    /// `RETURNING` at the end.
+    Returning,
+    /// `OUTPUT INSERTED.id` before the rows or the condition. It can't have queries.
+    Output,
 }
 
 /// The parts of a `MERGE` that databases write in their own way.
@@ -193,6 +256,8 @@ pub enum LimitedWrites {
     ByKey,
     /// The statement changes the rows whose keys are in a subquery.
     BySubquery,
+    /// The statement changes the rows of a query in its `FROM`. This needs `writes_from`.
+    InQuery,
 }
 
 /// What to do about rows that already exist.
@@ -209,16 +274,25 @@ pub struct Conflict<'a> {
 struct Placed {
     source: Source,
     alias: u32,
-    /// Its columns are written with the table's name instead of the alias.
-    by_name: bool,
+    called: Called,
     /// The table and its links are already written, so links can be used as joins.
     ready: bool,
 }
 
-/// What goes in front of a column.
+/// What goes in front of a table's own columns.
+#[derive(Clone, Copy)]
+enum Called {
+    Alias,
+    /// The table's name.
+    Name,
+    /// `INSERTED` or `DELETED`.
+    Word(&'static str),
+}
+
 enum Qualifier {
     Alias(u32),
     Name(&'static str),
+    Word(&'static str),
 }
 
 #[derive(Default)]
@@ -231,10 +305,14 @@ pub struct Renderer {
     dialect: &'static dyn Dialect,
     sql: String,
     params: Vec<Value>,
+    kinds: Vec<Kind>,
+    output: Option<Output>,
     scopes: Vec<Scope>,
     aliases: u32,
     /// Parameters already written, for databases that can repeat a number.
     seen: Vec<(*const Node, bool, usize)>,
+    /// What follows each table of the query being written.
+    hint: &'static str,
     problem: Option<&'static str>,
 }
 
@@ -244,9 +322,12 @@ impl Renderer {
             dialect,
             sql: String::with_capacity(256),
             params: Vec::new(),
+            kinds: Vec::new(),
+            output: None,
             scopes: Vec::new(),
             aliases: 0,
             seen: Vec::new(),
+            hint: "",
             problem: None,
         }
     }
@@ -254,7 +335,11 @@ impl Renderer {
     fn finish(self) -> Result<Statement> {
         match self.problem {
             Some(problem) => Err(Error::Unsupported(problem.to_owned())),
-            None => Ok(Statement::new(self.sql, self.params)),
+            None => Ok(Statement {
+                kinds: self.kinds,
+                output: self.output,
+                ..Statement::new(self.sql, self.params)
+            }),
         }
     }
 
@@ -290,7 +375,8 @@ impl Renderer {
 
     pub fn count(mut self, body: &Body, columns: &[Tree]) -> Result<Statement> {
         if body.sliced() || body.distinct || body.total || !body.group.is_empty() {
-            self.sql.push_str("SELECT COUNT(*) FROM (");
+            let count = self.dialect.count_rows();
+            let _ = write!(self.sql, "SELECT {count} FROM (");
             self.unordered(body, columns, true);
             self.sql.push_str(") counted");
         } else {
@@ -323,6 +409,7 @@ impl Renderer {
             r.sql.push_str(" = ");
             r.node(value, false);
         });
+        self.output("INSERTED", returning);
         self.sql.push_str(&table);
         if picked {
             self.sql.push_str(" FROM picked");
@@ -336,6 +423,7 @@ impl Renderer {
         let picked = self.pick(body);
         self.sql.push_str("DELETE ");
         let table = self.write_target(body, "FROM ")?;
+        self.output("DELETED", returning);
         self.sql.push_str(&table);
         if picked {
             self.sql.push_str(" USING picked");
@@ -385,7 +473,13 @@ impl Renderer {
         }
         let alias = self.alias();
         let start = self.sql.len();
-        self.table_name(body.from.table);
+        if body.sliced() && self.dialect.limited_writes() == LimitedWrites::InQuery {
+            self.sql.push('(');
+            self.rows_to_change(body);
+            self.sql.push(')');
+        } else {
+            self.table_name(body.from.table);
+        }
         // Some databases insist on `AS` here, and one refuses it.
         let _ = write!(self.sql, "{}t{alias}", self.dialect.write_alias());
         let table = self.sql.split_off(start);
@@ -398,12 +492,31 @@ impl Renderer {
             String::new()
         };
         // Never ready: these statements have no joins, so links become subqueries.
-        let placed = Placed { source: body.from, alias, by_name: false, ready: false };
+        let placed = Placed { source: body.from, alias, called: Called::Alias, ready: false };
         self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
         Ok(later)
     }
 
+    /// The rows that a limited write changes. Links are subqueries here, because only the rows
+    /// of a query on one table can be changed.
+    fn rows_to_change(&mut self, body: &Body) {
+        let alias = self.alias();
+        let placed = Placed { source: body.from, alias, called: Called::Alias, ready: false };
+        self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
+        self.sql.push_str("SELECT ");
+        self.top(body);
+        let _ = write!(self.sql, "t{alias}.* FROM ");
+        self.table(body.from.table, alias);
+        self.conditions(" WHERE ", &body.filters);
+        self.order(&body.order);
+        self.slice(body);
+        self.scopes.pop();
+    }
+
     fn write_tail(&mut self, body: &Body, picked: bool) {
+        if body.sliced() && self.dialect.limited_writes() == LimitedWrites::InQuery {
+            return;
+        }
         if picked {
             self.sql.push_str(" WHERE ");
             for (i, key) in body.from.table.key().enumerate() {
@@ -440,48 +553,84 @@ impl Renderer {
         conflict: Option<&Conflict<'_>>,
         returning: Option<(Source, &[Tree])>,
     ) -> Result<Statement> {
-        if let (Some(conflict), Some(merge)) = (conflict, self.dialect.merge()) {
+        let around = self.dialect.leaves_out().filter(|_| conflict.is_some_and(|c| c.any));
+        if let (Some(conflict), Some(merge), None) = (conflict, self.dialect.merge(), around) {
             let known = conflict.key.iter().all(|key| columns.contains(key));
             // Without its key, which the database makes then, a row can't exist yet.
             if known && !conflict.key.is_empty() {
                 return self.merge(table, columns, rows, conflict, merge);
             }
         }
-        let conflict = conflict.filter(|_| self.dialect.merge().is_none());
+        let conflict = conflict.filter(|_| self.dialect.merge().is_none() && around.is_none());
+        self.sql.push_str(around.map_or("", |[before, _]| before));
         self.sql.push_str("INSERT INTO ");
         self.table_name(table);
         if returning.is_some() {
             let alias = self.alias();
-            let _ = write!(self.sql, " AS t{alias}");
+            if self.dialect.returned() == Returned::Returning {
+                let _ = write!(self.sql, " AS t{alias}");
+            }
+        }
+        if !columns.is_empty() {
+            self.sql.push_str(" (");
+            self.separated(", ", columns, |r, c| r.name(c));
+            self.sql.push(')');
+        }
+        if let Some((source, columns)) = returning {
+            let placed = Placed { source, alias: 1, called: Called::Alias, ready: false };
+            self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
+            self.output("INSERTED", columns);
         }
         if columns.is_empty() {
             // One row, which has nothing to write.
             rows.into_iter().for_each(drop);
             self.sql.push_str(self.dialect.default_row());
         } else {
-            self.sql.push_str(" (");
-            self.separated(", ", columns, |r, c| r.name(c));
-            self.sql.push_str(") VALUES ");
-            self.separated(", ", rows, |r, row| {
-                r.sql.push('(');
-                r.separated(", ", row, |r, cell| match cell {
-                    // Each is written once, so there is no need to remember it.
-                    Cell::Value(value, kind) => r.param(value, kind, false),
-                    Cell::Computed(tree) => r.node(&tree, false),
-                });
-                r.sql.push(')');
-            });
+            self.rows(rows.into_iter().collect());
         }
         if let Some(conflict) = conflict {
             self.sql.push(' ');
             self.dialect.conflict(&mut self.sql, conflict);
         }
-        if let Some((source, columns)) = returning {
-            let placed = Placed { source, alias: 1, by_name: false, ready: false };
-            self.scopes.push(Scope { tables: vec![placed], links: Vec::new() });
+        if let Some((_, columns)) = returning {
             self.returning(columns);
         }
+        self.sql.push_str(around.map_or("", |[_, after]| after));
         self.finish()
+    }
+
+    fn rows(&mut self, rows: Vec<Vec<Cell>>) {
+        if rows.len() > 1 && self.dialect.rows_are_arrays() && !any_computed(&rows) {
+            let mut kinds = Vec::new();
+            let rows = rows.into_iter().map(|row| {
+                // They are the same in every row.
+                kinds.clear();
+                let values = row.into_iter().map(|cell| match cell {
+                    Cell::Value(value, kind) => {
+                        kinds.push(kind);
+                        value
+                    }
+                    Cell::Computed(_) => unreachable!("it was checked above"),
+                });
+                Value::Array(values.collect())
+            });
+            let rows = Value::Array(rows.collect());
+            self.params.push(rows);
+            self.kinds.push(Kind::Json);
+            self.sql.push(' ');
+            self.dialect.array_rows(&mut self.sql, self.params.len(), &kinds);
+            return;
+        }
+        self.sql.push_str(" VALUES ");
+        self.separated(", ", rows, |r, row| {
+            r.sql.push('(');
+            r.separated(", ", row, |r, cell| match cell {
+                // Each is written once, so there is no need to remember it.
+                Cell::Value(value, kind) => r.param(value, kind, false),
+                Cell::Computed(tree) => r.node(&tree, false),
+            });
+            r.sql.push(')');
+        });
     }
 
     /// Inserts rows, or changes or keeps the ones that exist.
@@ -538,10 +687,30 @@ impl Renderer {
         self.finish()
     }
 
+    /// Writes what `INSERTED` or `DELETED` has of each row, where the database wants that
+    /// instead of `RETURNING`.
+    fn output(&mut self, rows: &'static str, columns: &[Tree]) {
+        if columns.is_empty() || self.dialect.returned() != Returned::Output {
+            return;
+        }
+        self.scope().tables[0].called = Called::Word(rows);
+        self.sql.push_str(" OUTPUT ");
+        self.separated(", ", columns, |r, column| r.node(column, true));
+        self.scope().tables[0].called = Called::Alias;
+        let kinds = columns.iter().map(|column| column.kind()).collect();
+        let table = self.scope().tables[0].source.table.name;
+        self.output = Some(Output { table, end: self.sql.len(), kinds });
+        if columns.iter().any(|column| column.has_query()) {
+            self.problem = Some(
+                "here `returning` only has the columns of the row itself, and no links or queries",
+            );
+        }
+    }
+
     fn returning(&mut self, columns: &[Tree]) {
-        if !columns.is_empty() {
+        if !columns.is_empty() && self.dialect.returned() == Returned::Returning {
             if !self.dialect.returning_knows_alias() {
-                self.scope().tables.iter_mut().for_each(|t| t.by_name = true);
+                self.scope().tables.iter_mut().for_each(|t| t.called = Called::Name);
             }
             self.sql.push_str(" RETURNING ");
             self.separated(", ", columns, |r, column| r.node(column, true));
@@ -562,7 +731,7 @@ impl Renderer {
 
     fn table(&mut self, table: &TableInfo, alias: u32) {
         self.table_name(table);
-        let _ = write!(self.sql, " t{alias}");
+        let _ = write!(self.sql, " t{alias}{}", self.hint);
     }
 
     /// Writes a query whose order says nothing, unless it decides which rows there are. Some
@@ -583,7 +752,8 @@ impl Renderer {
             if self.scopes.iter().any(|s| s.tables.iter().any(|t| t.source.id == source.id)) {
                 self.problem = Some("a query contains a clone of itself; build the inner one anew");
             }
-            scope.tables.push(Placed { source, alias: self.alias(), by_name: false, ready: false });
+            let alias = self.alias();
+            scope.tables.push(Placed { source, alias, called: Called::Alias, ready: false });
         }
         // Links are written as joins in FROM, so they must be known before it.
         let mut note = |source: Source| {
@@ -602,6 +772,7 @@ impl Renderer {
         self.scopes.push(scope);
 
         self.sql.push_str(if body.distinct { "SELECT DISTINCT " } else { "SELECT " });
+        self.top(body);
         if columns.is_empty() {
             self.sql.push('1');
         }
@@ -617,15 +788,21 @@ impl Renderer {
 
         self.scope().tables.iter_mut().for_each(|t| t.ready = false);
         self.sql.push_str(" FROM ");
+        let hint = self.dialect.lock_hint().filter(|_| body.locked);
+        self.hint = hint.unwrap_or_default();
         self.place(0);
         for (i, join) in body.joins.iter().enumerate() {
             self.sql.push_str(if join.left { " LEFT JOIN " } else { " JOIN " });
             let alias = self.scope().tables[i + 1].alias;
             self.table(join.source.table, alias);
             self.sql.push_str(" ON ");
+            // The rows of a query in the condition aren't locked.
+            self.hint = "";
             self.condition(&join.on);
+            self.hint = hint.unwrap_or_default();
             self.links(i + 1);
         }
+        self.hint = "";
 
         self.conditions(" WHERE ", &body.filters);
         if !body.group.is_empty() {
@@ -635,7 +812,7 @@ impl Renderer {
         self.conditions(" HAVING ", &body.having);
         self.order(&body.order);
         self.slice(body);
-        if body.locked && self.dialect.locks_rows() {
+        if body.locked && self.dialect.locks_rows() && hint.is_none() {
             self.sql.push_str(" FOR UPDATE");
             let links = !self.scope().links.is_empty();
             let outer = links || body.joins.iter().any(|j| j.left);
@@ -728,14 +905,29 @@ impl Renderer {
         });
     }
 
+    /// Whether a query has `TOP`. It can't skip rows, and `FETCH` can't take none of them.
+    fn has_top(&self, body: &Body) -> bool {
+        self.dialect.slices() == Slices::Fetch { needs_order: true }
+            && (body.limit == Some(0) || body.limit.is_some() && body.offset == 0)
+    }
+
+    fn top(&mut self, body: &Body) {
+        if let Some(limit) = body.limit.filter(|_| self.has_top(body)) {
+            self.sql.push_str("TOP (");
+            self.param(Value::Int(largest(limit)), Kind::Int, false);
+            self.sql.push_str(") ");
+        }
+    }
+
     fn slice(&mut self, body: &Body) {
-        let largest = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         if let Slices::Fetch { needs_order } = self.dialect.slices() {
-            if !body.sliced() {
+            if !body.sliced() || self.has_top(body) {
                 return;
             }
             if needs_order && body.order.is_empty() {
-                self.sql.push_str(" ORDER BY (SELECT NULL)");
+                // What is sorted must be in the result when that has no row twice.
+                let any = if body.distinct { "1" } else { "(SELECT NULL)" };
+                let _ = write!(self.sql, " ORDER BY {any}");
             }
             self.sql.push_str(" OFFSET ");
             self.param(Value::Int(largest(body.offset)), Kind::Int, false);
@@ -769,6 +961,7 @@ impl Renderer {
 
     fn param(&mut self, value: Value, kind: Kind, typed: bool) {
         self.params.push(value);
+        self.kinds.push(kind);
         self.dialect.placeholder(&mut self.sql, self.params.len(), kind, typed);
     }
 
@@ -794,8 +987,11 @@ impl Renderer {
         let found = self.scopes.iter().rev().find_map(|scope| {
             let table = scope.tables.iter().find(|t| t.source.id == source.id)?;
             Some(match source.path {
-                None if table.by_name => Some(Qualifier::Name(table.source.table.name)),
-                None => Some(Qualifier::Alias(table.alias)),
+                None => Some(match table.called {
+                    Called::Alias => Qualifier::Alias(table.alias),
+                    Called::Name => Qualifier::Name(table.source.table.name),
+                    Called::Word(word) => Qualifier::Word(word),
+                }),
                 Some(path) if table.ready => scope
                     .links
                     .iter()
@@ -814,6 +1010,7 @@ impl Renderer {
                     Qualifier::Name(table) => {
                         self.name(table.rsplit('.').next().unwrap_or(table));
                     }
+                    Qualifier::Word(word) => self.sql.push_str(word),
                 }
                 self.sql.push('.');
                 self.name(name);
@@ -932,16 +1129,12 @@ impl Renderer {
                 self.sql.push_str(" IS NOT NULL");
             }
             Node::InList(a, list) => {
-                if self.dialect.lists_are_arrays()
+                if self.dialect.lists_are_arrays(list.len())
                     && let Some(kind) = array_of(list)
                 {
                     // Only another parameter leaves the type of the list open.
                     self.atom(a, matches!(**a, Node::Param(..)));
-                    self.sql.push_str(" = ANY(");
-                    self.shared(tree, kind, false, || {
-                        Value::Array(list.iter().filter_map(param_value).cloned().collect())
-                    });
-                    self.sql.push(')');
+                    self.in_array(tree, kind, list);
                     return;
                 }
                 self.atom(a, false);
@@ -951,13 +1144,8 @@ impl Renderer {
                 // share few statements and the database can reuse their plans. Long ones
                 // aren't, as they could then have more values than the database takes.
                 let padded = list.len().next_power_of_two();
-                if let Some(last) = list.last()
-                    && padded <= self.dialect.max_params() / 4
-                {
-                    for _ in list.len()..padded {
-                        self.sql.push_str(", ");
-                        self.node(last, false);
-                    }
+                if padded <= self.dialect.max_params() / 4 {
+                    self.pad(tree, list, padded - list.len());
                 }
                 self.sql.push(')');
             }
@@ -989,8 +1177,52 @@ impl Renderer {
                 }
                 self.sql.push_str(" END");
             }
-            Node::CountRows => self.sql.push_str("COUNT(*)"),
+            Node::CountRows => self.sql.push_str(self.dialect.count_rows()),
         }
+    }
+
+    /// Repeats the last value of a list.
+    fn pad(&mut self, tree: &Tree, list: &[Tree], count: usize) {
+        let Some(last) = list.last().filter(|_| count > 0) else { return };
+        let Node::Param(value, kind) = &**last else {
+            return (0..count).for_each(|_| {
+                self.sql.push_str(", ");
+                self.node(last, false);
+            });
+        };
+        // With a number that is there already, the statement would have fewer parameters than
+        // that of a longer list. The same list has the same ones wherever it is written.
+        let this = std::sync::Arc::as_ptr(tree);
+        let earlier = self.seen.iter().find(|(node, ..)| *node == this).map(|&(_, _, i)| i);
+        let first = earlier.filter(|_| self.dialect.numbered()).unwrap_or_else(|| {
+            let first = self.params.len() + 1;
+            self.params.extend(std::iter::repeat_n(value.clone(), count));
+            self.kinds.extend(std::iter::repeat_n(*kind, count));
+            self.seen.push((this, false, first));
+            first
+        });
+        for index in first..first + count {
+            self.sql.push_str(", ");
+            self.dialect.placeholder(&mut self.sql, index, *kind, false);
+        }
+    }
+
+    /// Looks for something in a list that is one parameter, once for each list.
+    fn in_array(&mut self, tree: &Tree, kind: Kind, list: &[Tree]) {
+        let this = std::sync::Arc::as_ptr(tree);
+        let earlier = self.seen.iter().find(|(node, ..)| *node == this);
+        let earlier = earlier.map(|&(_, _, index)| index).filter(|_| self.dialect.numbered());
+        let index = earlier.unwrap_or_else(|| {
+            let values = list.iter().filter_map(param_value).cloned().collect();
+            self.params.push(Value::Array(values));
+            self.kinds.push(kind);
+            self.seen.push((this, false, self.params.len()));
+            self.params.len()
+        });
+        let Value::Array(values) = &self.params[index - 1] else {
+            unreachable!("only a list has the number of a list")
+        };
+        self.dialect.in_array(&mut self.sql, index, kind, values);
     }
 
     fn nested(&mut self, query: &Subquery) {
@@ -1025,6 +1257,14 @@ impl Renderer {
         }
         self.sql.push_str(rest);
     }
+}
+
+fn largest(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn any_computed(rows: &[Vec<Cell>]) -> bool {
+    rows.iter().flatten().any(|cell| matches!(cell, Cell::Computed(_)))
 }
 
 fn param_value(tree: &Tree) -> Option<&Value> {
@@ -1164,7 +1404,7 @@ mod tests {
             Tree::new(Node::Any(vec![small(), Tree::new(Node::Bool(false))])),
             Tree::new(Node::Compare(" = ", on(), small())),
         ];
-        body.limit = Some(5);
+        (body.limit, body.offset) = (Some(5), 3);
         let chosen = [on(), Tree::new(Node::Function(Function::IsTrue, Kind::Bool, vec![on()]))];
         let sql = |statement: Result<Statement>| statement.unwrap().sql;
         assert_eq!(
@@ -1175,6 +1415,13 @@ mod tests {
              WHEN NOT (t1.\"id\" < t1.\"id\") THEN 0 END) \
              ORDER BY (SELECT NULL) OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
         );
+        (body.filters, body.offset) = (vec![], 0);
+        let slice = |body: &Body| sql(Renderer::new(&Plain).select(body, &[id()]));
+        assert_eq!(slice(&body), "SELECT TOP (?) t1.\"id\" FROM \"jobs\" t1");
+        (body.offset, body.distinct) = (2, true);
+        assert!(slice(&body).ends_with(" t1 ORDER BY 1 OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"));
+        body.limit = Some(0);
+        assert_eq!(slice(&body), "SELECT DISTINCT TOP (?) t1.\"id\" FROM \"jobs\" t1");
         let mut body = Body::new(from);
         body.order = vec![Sort { by: id(), descending: true, nulls_first: Some(false) }];
         assert_eq!(

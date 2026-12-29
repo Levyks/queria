@@ -20,7 +20,7 @@ where
     /// meaning.
     fn contains_ignore_case<R: Comparable<String, Sqlite>>(&self, text: R) -> Cond {
         let text = text.into_side();
-        match pattern(&text, "%", "%") {
+        match pattern(&Sqlite, &text, "%", "%") {
             Some(pattern) => template("{0} LIKE {1} ESCAPE '\\'", vec![self.to_tree(), pattern]),
             None => template("INSTR(LOWER({0}), LOWER({1})) > 0", vec![self.to_tree(), text]),
         }
@@ -29,7 +29,7 @@ where
     /// Whether the text starts with another, ignoring case.
     fn starts_with_ignore_case<R: Comparable<String, Sqlite>>(&self, text: R) -> Cond {
         let text = text.into_side();
-        match pattern(&text, "", "%") {
+        match pattern(&Sqlite, &text, "", "%") {
             Some(pattern) => template("{0} LIKE {1} ESCAPE '\\'", vec![self.to_tree(), pattern]),
             None => template("INSTR(LOWER({0}), LOWER({1})) = 1", vec![self.to_tree(), text]),
         }

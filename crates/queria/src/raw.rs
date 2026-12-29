@@ -9,7 +9,7 @@ use crate::select::{Cells, Convert};
 use crate::task::{
     Atomic, Change, Collect, Each, ExactlyOne, First, Optional, Reader, Statement, Task, Writer,
 };
-use crate::value::{SqlType, Value};
+use crate::value::{Kind, SqlType, Value};
 
 /// Handwritten SQL and its parameters.
 #[derive(Clone)]
@@ -27,6 +27,7 @@ pub fn sql<B>(text: impl Into<String>) -> Sql<B> {
 impl<B: Backend> Sql<B> {
     /// Adds the value of the next placeholder. Values are sent apart from the text.
     pub fn bind<T, V: Bind<T>>(mut self, value: V) -> Self {
+        self.statement.kinds.push(V::BOUND);
         self.statement.params.push(value.bind());
         self
     }
@@ -80,29 +81,36 @@ impl<B: Backend> Sql<B> {
 /// A value for [`Sql::bind`]. `T` is its type without references.
 pub trait Bind<T> {
     #[doc(hidden)]
+    const BOUND: Kind;
+    #[doc(hidden)]
     fn bind(self) -> Value;
 }
 impl<T: SqlType> Bind<T> for T {
+    const BOUND: Kind = T::KIND;
     fn bind(self) -> Value {
         self.to_value()
     }
 }
 impl<T: SqlType> Bind<T> for &T {
+    const BOUND: Kind = T::KIND;
     fn bind(self) -> Value {
         self.to_value()
     }
 }
 impl<T: SqlType<Base = T>> Bind<Option<T>> for Option<&T> {
+    const BOUND: Kind = T::KIND;
     fn bind(self) -> Value {
         self.map_or(Value::Null, T::to_value)
     }
 }
 impl Bind<Option<String>> for Option<&str> {
+    const BOUND: Kind = Kind::Text;
     fn bind(self) -> Value {
         self.map_or(Value::Null, |text| Value::Text(text.to_owned()))
     }
 }
 impl Bind<String> for &str {
+    const BOUND: Kind = Kind::Text;
     fn bind(self) -> Value {
         Value::Text(self.to_owned())
     }

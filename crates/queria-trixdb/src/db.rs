@@ -233,7 +233,7 @@ impl Writer<TrixDb> for &WriteTx<'_> {}
 fn drive<K: Task>(connection: &mut Connection, mut task: K) -> Result<K::Output> {
     while let Some(statement) = task.next()? {
         connection.altered |= !statement.is_about_rows();
-        let Statement { sql, params, repeat } = statement;
+        let Statement { sql, params, repeat, .. } = statement;
         let session = connection.session();
         let params = engine_values(params)?;
         let failed = |e| task.failed(error(e));

@@ -29,6 +29,18 @@ pub enum Savepoint {
     Release,
 }
 
+impl Savepoint {
+    /// The command as standard SQL has it.
+    pub fn sql(self, number: u32) -> String {
+        let command = match self {
+            Savepoint::Open => "SAVEPOINT",
+            Savepoint::Undo => "ROLLBACK TO SAVEPOINT",
+            Savepoint::Release => "RELEASE SAVEPOINT",
+        };
+        format!("{command} queria_{number}")
+    }
+}
+
 /// How many times a transaction runs at most.
 pub(crate) const ATTEMPTS: u32 = 10;
 

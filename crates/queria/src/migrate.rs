@@ -88,6 +88,69 @@ pub fn needed(version: i64, migration: &Migration<'_>, applied: &[Applied]) -> R
     }
 }
 
+/// Whether a file asks not to run in a transaction, with `-- no-transaction` in its first
+/// line.
+pub fn runs_alone(sql: &str) -> bool {
+    sql.lines().next().is_some_and(|line| {
+        line.trim().strip_prefix("--").is_some_and(|text| text.trim() == "no-transaction")
+    })
+}
+
+/// A connection that applies migrations, to a database where even `CREATE TABLE` can be
+/// undone. It holds a lock that keeps other programs from doing the same.
+#[cfg(feature = "async")]
+pub trait Runner: Send {
+    /// What the database had, by version, or `None` if it has no table for that yet.
+    fn history(&mut self) -> impl Future<Output = Result<Option<Vec<Applied>>>> + Send;
+
+    fn create_history(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Runs a file and notes it in the history, both or neither.
+    fn together(
+        &mut self,
+        version: i64,
+        file: &Migration<'_>,
+        sql: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Runs a file without a transaction. The history has it as unfinished until it is done.
+    fn alone(
+        &mut self,
+        version: i64,
+        file: &Migration<'_>,
+        sql: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Applies the migrations a database doesn't have yet, and returns how many.
+#[cfg(feature = "async")]
+pub async fn apply<R: Runner>(
+    runner: &mut R,
+    migrations: &[(i64, &Migration<'_>)],
+) -> Result<usize> {
+    let history = runner.history().await?;
+    let applied = history.as_deref().unwrap_or_default();
+    let mut missing = Vec::new();
+    for &(version, file) in migrations {
+        if needed(version, file, applied)? {
+            missing.push((version, file));
+        }
+    }
+    if history.is_none() && !missing.is_empty() {
+        runner.create_history().await?;
+    }
+    for (version, file) in &missing {
+        // Some editors start a file with this mark, which isn't SQL.
+        let sql = file.sql.trim_start_matches('\u{feff}');
+        if runs_alone(sql) {
+            runner.alone(*version, file, sql).await?;
+        } else {
+            runner.together(*version, file, sql).await?;
+        }
+    }
+    Ok(missing.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

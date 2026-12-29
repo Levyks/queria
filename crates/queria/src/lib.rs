@@ -44,12 +44,12 @@ pub use migrate::Migration;
 pub use query::{Changed, JoinWith, Locked, Query, Selected};
 pub use raw::{Bind, FromRow, RawRow, Sql, sql};
 pub use render::{
-    Backend, Conflict, ConflictTarget, Dialect, LimitedWrites, Merge, NullOrder, Returning, Slices,
-    quote,
+    Backend, Conflict, ConflictTarget, Dialect, LimitedWrites, Merge, NullOrder, Returned,
+    Returning, Slices, quote,
 };
 pub use select::{Cells, Convert, Decode, Select};
 pub use table::{Cols, ColumnInfo, Row, Table, TableInfo};
-pub use task::{Atomic, Done, Reader, Statement, Task, Writer};
+pub use task::{Atomic, Done, Output, Reader, Statement, Task, Writer};
 pub use value::{Element, Kind, Mismatch, Number, SqlType, Temporal, Value};
 #[cfg(feature = "json")]
 pub use value::{Json, JsonType};

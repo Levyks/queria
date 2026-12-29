@@ -5,7 +5,7 @@ use std::task::Poll;
 use deadpool::managed::{Object, PoolError};
 use futures_util::StreamExt as _;
 use futures_util::future::{join, maybe_done};
-use queria::transaction::{self, Begin, BoxFuture};
+use queria::transaction::{self, Begin, BoxFuture, Savepoint};
 use queria::{
     Cells, DatabaseError, Done, Error, ErrorKind, Reader, Result, Statement, Task, Value, Writer,
 };
@@ -272,8 +272,8 @@ impl transaction::Connection for Connection {
         Ok(())
     }
 
-    async fn savepoint(&mut self, command: &str) -> Result<()> {
-        self.wait(command);
+    async fn savepoint(&mut self, step: Savepoint, number: u32) -> Result<()> {
+        self.wait(&step.sql(number));
         Ok(())
     }
 
