@@ -328,8 +328,11 @@ async fn returning_long_values() {
     let server = Server::new().await;
     // One connection, whose temporary LOBs would add up.
     let db = &server.single();
-    sql("CREATE TABLE docs (id NUMBER(9) PRIMARY KEY, tag VARCHAR2(20), body CLOB, image BLOB,
-         small RAW(100), meta JSON)")
+    let meta = server.json("meta").await;
+    sql(format!(
+        "CREATE TABLE docs (id NUMBER(9) PRIMARY KEY, tag VARCHAR2(20), body CLOB, image BLOB,
+         small RAW(100), {meta})"
+    ))
     .execute(db)
     .await
     .unwrap();
@@ -416,7 +419,8 @@ async fn newer_types() {
     }
     let server = Server::new().await;
     let db = &server.db;
-    sql("CREATE TABLE docs (id NUMBER(9) PRIMARY KEY, meta JSON NOT NULL, free JSON)")
+    let (meta, free) = (server.json("meta").await, server.json("free").await);
+    sql(format!("CREATE TABLE docs (id NUMBER(9) PRIMARY KEY, {meta} NOT NULL, {free})"))
         .execute(db)
         .await
         .unwrap();

@@ -735,7 +735,9 @@ async fn numbers_in_json() {
     }
     let server = Server::new().await;
     let db = &server.db;
-    sql("CREATE TABLE docs (id NUMBER(9) PRIMARY KEY, meta JSON)").execute(db).await.unwrap();
+    let meta = server.json("meta").await;
+    let table = format!("CREATE TABLE docs (id NUMBER(9) PRIMARY KEY, {meta})");
+    sql(table).execute(db).await.unwrap();
     let list = [f64::MAX, f64::MIN, 1e-100, 1e300, 0.1, 1e-7, 123_456_789.125];
     for (id, number) in (0..).zip(list) {
         let meta = serde_json::json!({ "n": number });

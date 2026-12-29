@@ -28,6 +28,18 @@ impl Server {
         Db::connect(&format!("{}?pool_max=1", self.url)).unwrap()
     }
 
+    /// Declares a column of JSON, which is a type of its own since version 21.
+    pub async fn json(&self, column: &str) -> String {
+        let sql = "SELECT version FROM product_component_version FETCH FIRST 1 ROWS ONLY";
+        let version: String = queria_oracle::sql(sql).one(&self.db).await.unwrap();
+        let version: u32 = version.split('.').next().unwrap().parse().unwrap();
+        if version >= 21 {
+            format!("{column} JSON")
+        } else {
+            format!("{column} CLOB CHECK ({column} IS JSON)")
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.own.name
     }
