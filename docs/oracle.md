@@ -13,7 +13,7 @@ A name without upper-case letters is what Oracle makes of it when it stands with
 
 ## Empty text is NULL
 
-Oracle doesn't tell them apart, so Queria doesn't pretend that it does. Storing `""` or comparing with it is an error that says so, and so are empty bytes. Use `None` and `is_null()`.
+Oracle doesn't tell them apart, so Queria doesn't pretend that it does. Storing `""` or comparing with it is an error that says so, also inside a `case` or `coalesce`, and so are empty bytes. Use `None` and `is_null()`.
 
 What an expression leaves of a text can still be empty, as in `b.title.trim()`. It is read as `""`, or as `None` if it can be NULL.
 
@@ -39,6 +39,7 @@ What an expression leaves of a text can still be empty, as in `b.title.trim()`. 
 - Digits after the millionth of a second are cut off.
 - Text from a `CHAR` comes with the spaces that fill it, and only equals a text that has them too.
 - A `CLOB` can't be compared with `==`, sorted or grouped. `contains` and `is_null` work.
+- In a `CLOB` and an `NVARCHAR2`, `char_count` counts a character such as 😀 as two, and `substring` can cut it in half.
 - Before October 1582, Oracle counts days in the older calendar. Such dates are kept as they are, but `add_days` and `seconds_since` give other results than Rust.
 
 ## What it adds
@@ -50,11 +51,13 @@ What an expression leaves of a text can still be empty, as in `b.title.trim()`. 
 ## What works differently
 
 - An upsert and `or_ignore` look at the primary key. For an upsert, you can name other unique columns: `.on(|j| (j.code, j.region))`. A clash with any other unique column is an error, and with `db.serializable()` it counts as a conflict, as Oracle doesn't tell the difference. `or_ignore` can't be combined with `returning`.
+- If columns of `.on(…)` are NULL, an upsert does what a unique key does: with a value in another column, NULL is equal to NULL, and with all of them NULL, there is always room for a new row.
 - Joining a NULL to a text with `concat` leaves the text as it is.
 - `for_update` can't be combined with `take` in a query with a `join`. Put the rows to lock in a query of their own.
 - `CREATE TABLE` and the like save the transaction so far.
 - A call that fails undoes only itself, so a transaction can go on.
 - Inside `db.write`, the two statements of `with_many` can see different moments. In `db.read`, and used directly, they see the same one.
+- Oracle can't read a table that was made or changed a moment ago in a transaction like that of `db.read`. If this program did it, Queria chooses another kind for a few seconds, which doesn't notice when somebody else empties a table with `TRUNCATE`. If another program did, the error is an `ErrorKind::Conflict`.
 - A cancelled call ends its transaction, and nothing of it is saved. The server stops working on it, except while it waits for a lock.
 
 ## Your own SQL
@@ -65,7 +68,9 @@ Parameters are `:1`, `:2` and so on, or names. A block needs no `/` at its end:
 sql("BEGIN library.lend(:1, :2); END;").bind(book).bind(reader).execute(&db).await?;
 ```
 
-After a block or `CALL`, the connection gets its settings and packages back before anyone else uses it. Rows in a temporary table with `ON COMMIT PRESERVE ROWS` stay, and so do variables that a function set while a `SELECT` or `UPDATE` called it.
+After a block or `CALL`, the connection gets its `NLS` settings, schema, client identifier and packages back before anyone else uses it. If a context or the roles changed, which only the database can undo, the connection is closed.
+
+Some things stay: other settings that a procedure changed with `ALTER SESSION`, locks of `DBMS_LOCK`, rows in a temporary table with `ON COMMIT PRESERVE ROWS`, and what a function changed while a `SELECT` or `UPDATE` called it.
 
 ## Migrations
 
