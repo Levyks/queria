@@ -136,7 +136,8 @@ impl Task for ReadSchema {
                 let view = cells.read("is_view")?;
                 let comment: Option<String> = cells.read("comments")?;
                 let comment = comment.unwrap_or_default();
-                let key = name.to_lowercase();
+                // `USERS` and `"Users"` are two tables.
+                let key = name.clone();
                 let table = Table { name, view, comment, ..Table::default() };
                 self.schema.tables.insert(key, table);
             }
@@ -164,9 +165,9 @@ impl Task for ReadSchema {
                 if identity == "YES" {
                     whole_first(&mut kinds);
                 } else if ty.is_plain_number() {
-                    self.plain.insert((table.to_lowercase(), name.clone()));
+                    self.plain.insert((table.clone(), name.clone()));
                 }
-                let Some(table) = self.schema.tables.get_mut(&table.to_lowercase()) else {
+                let Some(table) = self.schema.tables.get_mut(&table) else {
                     return Ok(true);
                 };
                 table.columns.push(Column {
@@ -195,18 +196,16 @@ impl Task for ReadSchema {
                 let other: Option<String> = cells.read("table_name")?;
                 let to: Option<String> = cells.read("column_name")?;
                 let other = owner.zip(other).map(|(owner, table)| self.name(&owner, &table));
-                let Some(table) = self.schema.tables.get_mut(&name.to_lowercase()) else {
+                let Some(table) = self.schema.tables.get_mut(&name) else {
                     return Ok(true);
                 };
                 if primary {
                     table.key.push(unfolded(&column));
                 } else if position > 1 {
                     // A key of several columns, whose first one came just before.
-                    let table = name.to_lowercase();
-                    self.keys.pop_if(|key| key.table == table && key.constraint == constraint);
+                    self.keys.pop_if(|key| key.table == name && key.constraint == constraint);
                 } else if let (Some(other), Some(to)) = (other, to) {
-                    let table = name.to_lowercase();
-                    self.keys.push(ForeignKey { table, constraint, column, other, to });
+                    self.keys.push(ForeignKey { table: name, constraint, column, other, to });
                 }
             }
         }
@@ -218,7 +217,7 @@ impl Task for ReadSchema {
         // same, so this goes on as long as it finds something.
         loop {
             let is_whole = |table: &str, column: &str| {
-                let table = self.schema.tables.get(&table.to_lowercase());
+                let table = self.schema.tables.get(table);
                 let column = table.and_then(|t| t.columns.iter().find(|c| c.name == column));
                 column.is_some_and(|c| c.kinds.first() == Some(&Kind::Int))
             };

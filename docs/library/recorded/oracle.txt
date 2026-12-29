@@ -12,5 +12,5 @@ INSERT INTO "BOOKS" ("TITLE", "AUTHOR_ID", "COPIES") VALUES (:1, :2, :3)
 -- Text("Emma"), Int(3), Int(2)
 -- and once more with other values
 == renew
-UPDATE "LOANS" t1 SET "DUE" = t1."DUE" + CAST(:1 AS NUMBER), "RENEWALS" = t1."RENEWALS" + :2 WHERE t1."READER" = :3 AND t1."STATE" = :4
+UPDATE "LOANS" t1 SET "DUE" = t1."DUE" + :1, "RENEWALS" = t1."RENEWALS" + :2 WHERE t1."READER" = :3 AND t1."STATE" = :4
 -- Int(14), Int(1), Text("Ana"), Text("out")

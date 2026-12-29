@@ -120,11 +120,9 @@ fn date(micros: i64) -> Result<Wire> {
     Ok(if date.nanosecond == 0 { Wire::Date(date) } else { Wire::Timestamp(date) })
 }
 
-/// Gives the values of a parameter one type, where the rows of a batch have different ones.
-pub fn unify(rows: &mut [Vec<Wire>]) {
-    if rows.len() < 2 {
-        return;
-    }
+/// Gives the values of each parameter one type, where the rows of a batch have different ones or
+/// all are NULL. `kinds` has the types in Rust, as far as they are known.
+pub fn unify(rows: &mut [Vec<Wire>], kinds: &[Kind]) {
     for index in 0..rows[0].len() {
         let has = |test: fn(&Wire) -> bool| rows.iter().any(|row| test(&row[index]));
         if has(|v| matches!(v, Wire::Timestamp(_))) {
@@ -139,7 +137,24 @@ pub fn unify(rows: &mut [Vec<Wire>]) {
                     row[index] = Wire::Float(number.to_f64());
                 }
             }
+        } else if !has(|v| !v.is_null())
+            && let Some(ty) = kinds.get(index).copied().and_then(type_of_null)
+        {
+            rows[0][index] = Wire::NullOf(ty);
         }
+    }
+}
+
+/// A NULL is a text otherwise, which can't stand beside other types everywhere.
+fn type_of_null(kind: Kind) -> Option<OracleType> {
+    match kind {
+        Kind::Bool | Kind::Int | Kind::Decimal | Kind::Float => Some(OracleType::Number),
+        Kind::Date => Some(OracleType::Date),
+        // Beside a `DATE`, Oracle would take the fraction away from a value of this kind.
+        Kind::DateTime | Kind::Timestamp => Some(OracleType::Timestamp),
+        Kind::Time => Some(OracleType::IntervalDs),
+        Kind::Bytes | Kind::Uuid => Some(OracleType::Raw),
+        _ => None,
     }
 }
 
@@ -219,8 +234,6 @@ pub fn convert(value: Value, kind: Kind, nullable: bool) -> Value {
 pub fn error(e: oracle_rs::Error) -> Error {
     let kind = match &e {
         oracle_rs::Error::Oracle(e) => kind(e.code, &e.message),
-        // In a transaction, running it again helps.
-        oracle_rs::Error::Outdated => ErrorKind::Conflict,
         _ => ErrorKind::Other,
     };
     Error::Database(DatabaseError { kind, message: e.to_string(), source: Some(Box::new(e)) })
@@ -266,9 +279,9 @@ fn kind(code: u32, message: &str) -> ErrorKind {
             let mut name = || names.next().map(unfolded);
             ErrorKind::NotNull(Constraint { table: name(), name: name() })
         }
-        // A deadlock, a serializable transaction that lost or that saw a table change, and a
-        // package that was compiled again.
-        60 | 8176 | 8177 | 4061 | 4068 => ErrorKind::Conflict,
+        // A deadlock, a transaction of one moment that lost or whose tables changed, and a package
+        // that was compiled again.
+        60 | 1466 | 8176 | 8177 | 4061 | 4068 => ErrorKind::Conflict,
         _ => ErrorKind::Other,
     }
 }
@@ -326,12 +339,15 @@ mod tests {
     fn one_type_for_each_parameter() {
         let row = |value| vec![to_oracle(value).unwrap()];
         let mut rows = [row(Value::DateTime(0)), row(Value::DateTime(1)), row(Value::Null)];
-        unify(&mut rows);
+        unify(&mut rows, &[Kind::DateTime]);
         assert!(matches!(rows[0][0], Wire::Timestamp(_)));
         assert!(rows[2][0].is_null());
         let mut rows = [row(Value::Float(0.1)), row(Value::Float(f64::INFINITY))];
-        unify(&mut rows);
+        unify(&mut rows, &[Kind::Float]);
         assert!(matches!(rows[0][0], Wire::Float(v) if v == 0.1));
+        let mut rows = [row(Value::Null), row(Value::Null)];
+        unify(&mut rows, &[Kind::Float]);
+        assert!(matches!(rows[0][0], Wire::NullOf(OracleType::Number)));
     }
 
     #[test]

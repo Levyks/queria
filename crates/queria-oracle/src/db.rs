@@ -230,6 +230,10 @@ impl Drop for Connection {
         // Whether something would be left undone.
         let dirty = self.special || server.connection.in_transaction();
         if self.effect == Effect::Unknown {
+            // This may be the client of somebody who made tables.
+            if let Some(pool) = Object::pool(&server) {
+                pool.manager().expect_change();
+            }
             connect::stop(server);
         } else if dirty || self.effect > Effect::Nothing || server.connection.is_closed() {
             connect::clean_later(server, self.effect);
@@ -267,9 +271,18 @@ impl transaction::Connection for Connection {
     }
 
     async fn run<K: Task>(&mut self, mut task: K) -> Result<K::Output> {
+        let mut fresh = self.reads == Some(0);
         while let Some(statement) = task.next()? {
-            let done = self.send(statement, &mut task).await?;
-            task.done(done)?;
+            match self.send(statement, &mut task).await {
+                Ok(done) => task.done(done)?,
+                // A table of a later statement is too new for the moment that the transaction
+                // sees. Nobody has seen anything else of it.
+                Err(e) if fresh && is_conflict(&e) && task.start_over() => {
+                    fresh = false;
+                    self.see_now().await?;
+                }
+                Err(e) => return Err(e),
+            }
         }
         task.finish()
     }
@@ -299,17 +312,35 @@ impl transaction::Connection for Connection {
     fn release(self) {}
 }
 
+fn is_conflict(e: &Error) -> bool {
+    e.kind() == Some(&ErrorKind::Conflict)
+}
+
 impl Connection {
+    /// Starts a transaction that only reads again, in a way that sees tables that were made or
+    /// changed during the last seconds.
+    async fn see_now(&mut self) -> Result<()> {
+        self.server().connection.rollback().await.map_err(error)?;
+        self.command(SERIALIZABLE).await
+    }
+
+    /// Tells the pool that tables may have changed.
+    fn expect_change(&self) {
+        if let Some(pool) = self.pool() {
+            pool.manager().expect_change();
+        }
+    }
+
     async fn send(&mut self, statement: Statement, task: &mut impl Task) -> Result<Done> {
         let reads = statement.starts_with("SELECT") || statement.starts_with("WITH");
         if self.reads.is_some() && !reads {
             let message = "a transaction of `db.read` can only run a `SELECT`; use `db.write`";
             return Err(Error::Unsupported(message.to_owned()));
         }
-        if !statement.is_about_rows()
-            && let Some(pool) = self.pool()
-        {
-            pool.manager().expect_change();
+        let may_change_tables = !statement.is_about_rows();
+        if may_change_tables {
+            // In case nobody waits for its end.
+            self.expect_change();
         }
         let changes = effect(&statement);
         if changes > self.effect {
@@ -321,11 +352,12 @@ impl Connection {
         }
         let mut rows = Vec::with_capacity(1 + statement.repeat.len());
         for params in std::iter::once(&statement.params).chain(&statement.repeat) {
-            let mut row = params.iter().cloned().map(to_oracle).collect::<Result<Vec<_>>>()?;
-            row.extend(statement.into.iter().copied().map(output));
-            rows.push(row);
+            rows.push(params.iter().cloned().map(to_oracle).collect::<Result<Vec<_>>>()?);
         }
-        unify(&mut rows);
+        unify(&mut rows, &statement.kinds);
+        for row in &mut rows {
+            row.extend(statement.into.iter().copied().map(output));
+        }
         let serializable = self.special && self.reads.is_none();
         let failed = |task: &mut _, e: oracle_rs::Error| {
             let exists = e.code() == Some(EXISTS);
@@ -341,26 +373,17 @@ impl Connection {
             }
             Task::failed(task, error)
         };
-        let mut result = match self.execute(&statement, &mut rows).await {
-            Err(oracle_rs::Error::Outdated) if !self.open => {
-                // Nothing was read yet, and another connection has no wrong idea of the columns.
-                let server = self.server.take().expect("it is there until dropped");
-                let pool = Object::pool(&server);
-                connect::stop(server);
-                let pool = pool.ok_or_else(closed)?;
-                *self = transaction::Pool::connection(&Db { pool, serializable: false }).await?;
-                self.execute(&statement, &mut rows).await
-            }
+        let mut result = self.execute(&statement, &mut rows).await;
+        if matches!(&result, Err(e) if e.code() == Some(TOO_NEW)) && self.reads == Some(0) {
             // Another program made or changed a table during the last seconds. Nothing was read
             // yet that is of another moment.
-            Err(e) if e.code() == Some(1466) && self.reads == Some(0) => {
-                self.server().connection.rollback().await.map_err(error)?;
-                self.command(SERIALIZABLE).await?;
-                self.execute(&statement, &mut rows).await
-            }
-            result => result,
+            self.see_now().await?;
+            result = self.execute(&statement, &mut rows).await;
         }
-        .map_err(|e| failed(task, e))?;
+        if may_change_tables {
+            self.expect_change();
+        }
+        let mut result = result.map_err(|e| failed(task, e))?;
         self.reads = self.reads.map(|reads| reads + 1);
         if !self.open && !reads && self.server().connection.in_transaction() {
             // Not together with the statement, which takes no notice of a cancelled call while it
@@ -420,7 +443,9 @@ impl Connection {
         if grows {
             for place in server.places.of(&statement.sql) {
                 for value in rows.iter_mut().filter_map(|row| row.get_mut(place)) {
-                    *value = longer_output(value).unwrap_or(Wire::Null);
+                    if let Some(longer) = longer_output(value) {
+                        *value = longer;
+                    }
                 }
             }
         }
@@ -461,6 +486,8 @@ fn needs_lob(e: &oracle_rs::Error) -> bool {
     matches!(e.code(), Some(1460 | 1461 | 22_835 | 24_816 | 40_441))
 }
 
+/// The code when a table changed after the moment that a transaction sees, as far as Oracle knows.
+const TOO_NEW: u32 = 1466;
 /// The code when a unique key exists already.
 const EXISTS: u32 = 1;
 /// The code when a place has another type than what should fill it.

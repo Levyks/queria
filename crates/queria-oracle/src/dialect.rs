@@ -3,8 +3,8 @@ use std::fmt::Write as _;
 use queria::function::Function;
 use queria::transaction::BoxFuture;
 use queria::{
-    Backend, ConflictTarget, Dialect, Kind, LimitedWrites, Merge, NullOrder, Returned, Returning,
-    Slices, Value, quote,
+    Backend, ConflictTarget, Dialect, Kind, LimitedWrites, Merge, NullOrder, NullsClash, Returned,
+    Returning, Slices, Value, quote,
 };
 
 /// Oracle, over the network.
@@ -27,6 +27,10 @@ pub fn folded(name: &str) -> String {
         None if name.chars().any(char::is_uppercase) => name.to_owned(),
         None => name.to_uppercase(),
     }
+}
+
+fn has_whole_seconds(value: &Value) -> bool {
+    matches!(value, Value::DateTime(micros) | Value::Timestamp(micros) if micros % 1_000_000 == 0)
 }
 
 /// How a list in a JSON text is read: what to select from `v`, and the type of that. `None` for
@@ -133,21 +137,10 @@ impl Dialect for Oracle {
         Slices::Fetch { needs_order: false }
     }
 
-    fn placeholder(&self, sql: &mut String, index: usize, kind: Kind, typed: bool) {
-        let ty = match kind {
-            _ if !typed => None,
-            // A NULL would be a text otherwise, which doesn't go together with these.
-            Kind::Int | Kind::Decimal | Kind::Bool => Some("NUMBER"),
-            Kind::Float => Some("BINARY_DOUBLE"),
-            Kind::Date => Some("DATE"),
-            Kind::DateTime | Kind::Timestamp => Some("TIMESTAMP"),
-            Kind::Time => Some("INTERVAL DAY TO SECOND"),
-            _ => None,
-        };
-        let _ = match ty {
-            Some(ty) => write!(sql, "CAST(:{index} AS {ty})"),
-            None => write!(sql, ":{index}"),
-        };
+    /// Every value is sent with its type, also a NULL. Naming one here would change what a number
+    /// is, and keep an index from being used.
+    fn placeholder(&self, sql: &mut String, index: usize, _: Kind, _: bool) {
+        let _ = write!(sql, ":{index}");
     }
 
     /// The same expression in `SELECT` and `GROUP BY` has to look the same.
@@ -170,8 +163,12 @@ impl Dialect for Oracle {
         length > self.max_list() && in_json(kind).is_some()
     }
 
-    fn in_array(&self, sql: &mut String, index: usize, kind: Kind, _: &[Value]) {
-        let (value, ty) = in_json(kind).expect("it is only asked for these");
+    fn in_array(&self, sql: &mut String, index: usize, kind: Kind, values: &[Value]) {
+        let (mut value, ty) = in_json(kind).expect("it is only asked for these");
+        if ty == "TIMESTAMP" && values.iter().all(has_whole_seconds) {
+            // A `DATE` can only use its index then, and a `TIMESTAMP` can too.
+            value = "CAST(v AS DATE)";
+        }
         let _ = write!(
             sql,
             " IN (SELECT {value} FROM JSON_TABLE(:{index}, '$[*]' ERROR ON ERROR \
@@ -218,6 +215,18 @@ impl Dialect for Oracle {
 
     fn returned(&self) -> Returned {
         Returned::Into
+    }
+
+    fn groups_queries(&self) -> bool {
+        false
+    }
+
+    fn aggregates_queries(&self) -> bool {
+        true
+    }
+
+    fn nulls_clash(&self) -> NullsClash {
+        NullsClash::BesideValues
     }
 
     fn needs_conflict_target(&self) -> bool {

@@ -362,7 +362,7 @@ fn split(script: &str) -> Result<Vec<Part<'_>>, (usize, String)> {
                 let from = word.len() + 1 + mark.len_utf8();
                 at = skip_past(from, &format!("{close}'"), "a text")?;
             } else if !word.is_empty() {
-                if block.is_none() {
+                if block != Some(true) {
                     words.push(word.to_ascii_uppercase());
                     block = has_block(&words);
                 }
@@ -387,15 +387,33 @@ fn split(script: &str) -> Result<Vec<Part<'_>>, (usize, String)> {
 /// Whether a statement that starts with these words has semicolons inside. `None` if more words
 /// have to tell.
 fn has_block(words: &[String]) -> Option<bool> {
+    // Any statement can have a query with functions of its own.
+    if let [.., with, what] = words
+        && with == "WITH"
+        && matches!(&**what, "FUNCTION" | "PROCEDURE")
+    {
+        return Some(true);
+    }
     let mut words = words.iter().map(String::as_str);
     match words.next()? {
         "BEGIN" | "DECLARE" => Some(true),
         "CREATE" => {
-            let what =
-                words.find(|w| !matches!(*w, "OR" | "REPLACE" | "EDITIONABLE" | "NONEDITIONABLE"));
-            Some(matches!(what?, "TRIGGER" | "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TYPE"))
+            let before = [
+                "OR",
+                "REPLACE",
+                "AND",
+                "RESOLVE",
+                "COMPILE",
+                "NOFORCE",
+                "EDITIONABLE",
+                "NONEDITIONABLE",
+            ];
+            let what = words.find(|word| !before.contains(word));
+            Some(matches!(
+                what?,
+                "TRIGGER" | "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TYPE" | "JAVA"
+            ))
         }
-        "WITH" => Some(matches!(words.next()?, "FUNCTION" | "PROCEDURE")),
         _ => Some(false),
     }
 }
@@ -443,6 +461,21 @@ mod tests {
         assert_eq!(
             split("create table type (a number); b"),
             parts(&[(1, "create table type (a number)"), (1, "b"),])
+        );
+        for sql in [
+            "create or replace view v as with function f return number is begin return 1; end;\n\
+             select f() a from dual",
+            "insert /*+ with_plsql */ into a with function f return number is begin return 1; end;\n\
+             select f() from dual",
+            "with procedure p is begin null; end; select 1 from dual",
+            "create or replace and compile java source named \"A\" as\nclass A { int a; int b; }",
+        ] {
+            assert_eq!(split(&format!("{sql}\n/\nb;")).len(), 2, "{sql}");
+        }
+        assert_eq!(split("create table a (b number, function number); c;").len(), 2);
+        assert_eq!(
+            split("create materialized view a with rowid as select 1 from dual; c").len(),
+            2
         );
         assert_eq!(split("select 4 / 2 from dual;"), parts(&[(1, "select 4 / 2 from dual")]));
         assert_eq!(split("<<x>> begin a; end;\n/"), parts(&[(1, "<<x>> begin a; end;")]));

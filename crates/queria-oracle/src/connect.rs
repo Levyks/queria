@@ -1,6 +1,6 @@
 //! Making connections, and keeping them for the next user.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,26 +32,55 @@ pub type Pool = managed::Pool<Manager>;
 /// A connection that stays open between its users.
 pub struct Server {
     pub connection: Connection,
-    /// The schema whose tables need no name in front, once somebody may change it.
-    schema: Option<String>,
+    /// What the session was like before the first block ran.
+    before: Option<Vec<Setting>>,
     pub places: Arc<Places>,
 }
+
+/// Something that lasts as long as the connection.
+#[derive(Debug, PartialEq)]
+struct Setting {
+    kind: String,
+    name: String,
+    value: String,
+}
+
+/// What kind of [`Setting`] each of these is decides how it is restored. The rest can't be:
+/// contexts, which only their own packages may change and which often decide who sees which rows,
+/// and roles.
+const LANGUAGE: &str = "language";
+const SESSION: &str = "session";
+const APPLICATION: &str = "application";
+/// Reads every [`Setting`].
+const LOOK: &str = "
+    SELECT CASE WHEN parameter IN ('NLS_LANGUAGE', 'NLS_TERRITORY') THEN 'language'
+                ELSE 'session' END, parameter, value FROM nls_session_parameters
+    UNION ALL SELECT 'session', 'TIME_ZONE', SESSIONTIMEZONE FROM dual
+    UNION ALL SELECT 'session', 'CURRENT_SCHEMA', SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual
+    UNION ALL SELECT 'session', 'EDITION', SYS_CONTEXT('USERENV', 'CURRENT_EDITION_NAME') FROM dual
+    UNION ALL SELECT 'application', '1', SYS_CONTEXT('USERENV', 'CLIENT_IDENTIFIER') FROM dual
+    UNION ALL SELECT 'application', '2', SYS_CONTEXT('USERENV', 'MODULE') FROM dual
+    UNION ALL SELECT 'application', '3', SYS_CONTEXT('USERENV', 'ACTION') FROM dual
+    UNION ALL SELECT 'application', '4', SYS_CONTEXT('USERENV', 'CLIENT_INFO') FROM dual
+    UNION ALL SELECT 'context', namespace || '.' || attribute, value FROM session_context
+    UNION ALL SELECT 'role', role, NULL FROM session_roles
+    ORDER BY 1, 2";
 
 /// Which parameters of statements have to be LOBs, as what `RETURNING` put there was too long
 /// for anything else before.
 #[derive(Default)]
-pub struct Places(Mutex<HashMap<String, Vec<usize>>>);
+pub struct Places(Mutex<HashMap<String, BTreeSet<usize>>>);
 
 impl Places {
-    pub fn of(&self, sql: &str) -> Vec<usize> {
+    pub fn of(&self, sql: &str) -> BTreeSet<usize> {
         self.lock().get(sql).cloned().unwrap_or_default()
     }
 
     pub fn learn(&self, sql: &str, place: usize) {
-        self.lock().entry(sql.to_owned()).or_default().push(place);
+        self.lock().entry(sql.to_owned()).or_default().insert(place);
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<usize>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, BTreeSet<usize>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -87,7 +116,7 @@ impl Manager {
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Effect {
     Nothing,
-    /// A block or a procedure, which can set variables of packages and change the settings above.
+    /// A block or a procedure, which can set variables of packages and change a [`Setting`].
     Packages,
     /// Something that can't be undone, or that nobody can look up.
     Unknown,
@@ -106,7 +135,7 @@ pub fn effect(statement: &Statement) -> Effect {
     if statement.starts_with("SET")
         || (statement.starts_with("ALTER") && says(&["session"]))
         || (statement.starts_with("CREATE") && says(&["private temporary"]))
-        || (block && says(&["session", "dbms_lock", "temporary", "set role"]))
+        || (block && says(&["alter session", "dbms_lock", "temporary", "trace"]))
     {
         Effect::Unknown
     } else if block {
@@ -221,7 +250,7 @@ impl managed::Manager for Manager {
 
     async fn create(&self) -> Result<Server, oracle_rs::Error> {
         let connection = self.logins.connection(&self.config).await?;
-        Ok(Server { connection, schema: None, places: Arc::clone(&self.places) })
+        Ok(Server { connection, before: None, places: Arc::clone(&self.places) })
     }
 
     async fn recycle(&self, server: &mut Server, metrics: &Metrics) -> RecycleResult<Self::Error> {
@@ -241,13 +270,72 @@ impl managed::Manager for Manager {
 impl Server {
     /// Remembers what a block could change, as Oracle doesn't tell what it was afterwards.
     pub async fn expect_changes(&mut self) -> Result<(), oracle_rs::Error> {
-        if self.schema.is_none() {
-            let sql = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual";
-            let result = self.connection.query(sql, &[]).await?;
-            let schema = result.rows.first().and_then(|row| row[0].as_str());
-            self.schema = Some(schema.unwrap_or_default().to_owned());
+        if self.before.is_none() {
+            self.before = Some(self.look().await?);
         }
         Ok(())
+    }
+
+    async fn look(&self) -> Result<Vec<Setting>, oracle_rs::Error> {
+        let mut result = self.connection.query(LOOK, &[]).await?;
+        let mut settings = Vec::new();
+        loop {
+            settings.extend(result.rows.iter().map(|row| {
+                let text = |i: usize| row[i].as_str().unwrap_or_default().to_owned();
+                Setting { kind: text(0), name: text(1), value: text(2) }
+            }));
+            if !result.has_more_rows {
+                return Ok(settings);
+            }
+            result = self.connection.fetch_more(&result, 1000).await?;
+        }
+    }
+
+    /// Undoes what a block changed. Fails if something is left, which must not reach the next
+    /// user.
+    async fn restore(&self, before: &[Setting]) -> Result<(), oracle_rs::Error> {
+        // This can't be seen, and every package starts over when it is used next.
+        let sql = "BEGIN
+                       EXECUTE IMMEDIATE 'ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED';
+                       DBMS_SESSION.MODIFY_PACKAGE_STATE(DBMS_SESSION.REINITIALIZE);
+                   END;";
+        self.connection.execute(sql, &[]).await?;
+        let now = self.look().await?;
+        if now == before {
+            return Ok(());
+        }
+        let lasts = |s: &&Setting| ![LANGUAGE, SESSION, APPLICATION].contains(&&*s.kind);
+        if !now.iter().filter(lasts).eq(before.iter().filter(lasts)) {
+            return Err(oracle_rs::Error::Closed);
+        }
+        // The language and the territory decide about the others, so they come first.
+        for kind in [LANGUAGE, SESSION] {
+            let changed = before.iter().filter(|s| s.kind == kind && !now.contains(s));
+            let set = |s: &Setting| match &*s.name {
+                "CURRENT_SCHEMA" | "EDITION" => {
+                    format!(" {} = \"{}\"", s.name, s.value.replace('"', "\"\""))
+                }
+                _ => format!(" {} = '{}'", s.name, s.value.replace('\'', "''")),
+            };
+            // All of them, as changing the language changed more.
+            let changes = if now.iter().any(|s| s.kind == LANGUAGE && !before.contains(s)) {
+                before.iter().filter(|s| s.kind == kind && s.name != "EDITION").map(set).collect()
+            } else {
+                changed.map(set).collect::<String>()
+            };
+            if !changes.is_empty() {
+                self.connection.execute(&format!("ALTER SESSION SET{changes}"), &[]).await?;
+            }
+        }
+        let sql = "BEGIN
+                       DBMS_SESSION.SET_IDENTIFIER(:1);
+                       DBMS_APPLICATION_INFO.SET_MODULE(:2, :3);
+                       DBMS_APPLICATION_INFO.SET_CLIENT_INFO(:4);
+                   END;";
+        let values = before.iter().filter(|s| s.kind == APPLICATION);
+        let values: Vec<_> = values.map(|s| s.value.as_str().into()).collect();
+        self.connection.execute(sql, &values).await?;
+        if self.look().await? == before { Ok(()) } else { Err(oracle_rs::Error::Closed) }
     }
 
     /// Makes the connection like a new one: without a call that goes on or a transaction, and if a block ran, with the
@@ -261,18 +349,10 @@ impl Server {
             recovers.map_err(|_| oracle_rs::Error::Timeout)??;
         }
         self.connection.rollback().await?;
-        if effect > Effect::Nothing {
-            let mut sql = "ALTER SESSION SET".to_owned();
-            for (name, value) in SETTINGS {
-                sql.push_str(&format!(" {name} = '{value}'"));
-            }
-            if let Some(schema) = &self.schema {
-                sql.push_str(&format!(" CURRENT_SCHEMA = \"{schema}\""));
-            }
-            self.connection.execute(&sql, &[]).await?;
-            // Every package starts over when it is used next.
-            let sql = "BEGIN DBMS_SESSION.MODIFY_PACKAGE_STATE(DBMS_SESSION.REINITIALIZE); END;";
-            self.connection.execute(sql, &[]).await?;
+        if effect > Effect::Nothing
+            && let Some(before) = &self.before
+        {
+            self.restore(before).await?;
         }
         Ok(())
     }
@@ -344,6 +424,16 @@ mod tests {
     }
 
     #[test]
+    fn places_are_learned_once() {
+        let places = Places::default();
+        for _ in 0..2 {
+            places.learn("a", 3);
+        }
+        assert_eq!(places.of("a").len(), 1);
+        assert!(places.of("b").is_empty());
+    }
+
+    #[test]
     fn effects() {
         let effect = |sql: &str| effect(&Statement::new(sql.to_owned(), Vec::new()));
         for sql in ["SELECT 1 FROM dual", "CREATE TABLE a (b NUMBER)", "LOCK TABLE a IN SHARE MODE"]
@@ -356,7 +446,7 @@ mod tests {
         for sql in [
             "ALTER SESSION SET NLS_SORT = 'GERMAN'",
             "SET ROLE x",
-            "BEGIN dbms_session.set_role('x'); END;",
+            "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET optimizer_mode = RULE'; END;",
             "CREATE PRIVATE TEMPORARY TABLE ora$ptt_a (b NUMBER)",
         ] {
             assert_eq!(effect(sql), Effect::Unknown, "{sql}");

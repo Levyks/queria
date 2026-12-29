@@ -57,8 +57,8 @@ fn writes_show_their_sql() {
     let ignored = insert!(Log { id: 1, job_id: 2, text: "a" }).or_ignore().to_sql().unwrap();
     assert_eq!(
         ignored[0].sql,
-        "MERGE INTO \"LOGS\" t1 USING (SELECT CAST(:1 AS NUMBER) AS \"ID\", \
-         CAST(:2 AS NUMBER) AS \"JOB_ID\", :3 AS \"TEXT\" FROM DUAL) n ON (t1.\"ID\" = n.\"ID\") \
+        "MERGE INTO \"LOGS\" t1 USING (SELECT :1 AS \"ID\", \
+         :2 AS \"JOB_ID\", :3 AS \"TEXT\" FROM DUAL) n ON (t1.\"ID\" = n.\"ID\") \
          WHEN NOT MATCHED THEN INSERT (\"ID\", \"JOB_ID\", \"TEXT\") \
          VALUES (n.\"ID\", n.\"JOB_ID\", n.\"TEXT\")"
     );
@@ -72,9 +72,48 @@ fn writes_show_their_sql() {
     assert_eq!(upsert.len(), 1);
     assert_eq!(
         upsert[0].to_string(),
-        r#"MERGE INTO "JOBS" t1 USING (SELECT :1 AS "CODE", CAST(:2 AS NUMBER) AS "RUNS" FROM DUAL) n ON (t1."CODE" = n."CODE") WHEN MATCHED THEN UPDATE SET "RUNS" = n."RUNS" WHEN NOT MATCHED THEN INSERT ("CODE", "RUNS") VALUES (n."CODE", n."RUNS")
+        r#"MERGE INTO "JOBS" t1 USING (SELECT :1 AS "CODE", :2 AS "RUNS" FROM DUAL) n ON (t1."CODE" = n."CODE") WHEN MATCHED THEN UPDATE SET "RUNS" = n."RUNS" WHEN NOT MATCHED THEN INSERT ("CODE", "RUNS") VALUES (n."CODE", n."RUNS")
 -- Text("a"), Int(1)
 -- and 2 more times with other values"#
+    );
+}
+
+/// Each kind of row is written so that an index of the key can be used.
+#[test]
+#[queries]
+fn upserts_with_nulls_show_their_sql() {
+    #[table("places")]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Place {
+        #[key]
+        #[generated]
+        id: i64,
+        a: Option<i64>,
+        b: Option<i64>,
+        c: Option<i64>,
+    }
+    let list =
+        [(Some(1), Some(1)), (Some(2), Some(1)), (Some(1), None), (None, None), (None, None)];
+    let upsert = upsert!(Place { a: p.0, b: p.1, c: 1 } for p in list).on(|p| (p.a, p.b));
+    let statements = upsert.to_sql().unwrap();
+    let on = |sql: &str| {
+        let on = sql.split(" ON (").nth(1).unwrap();
+        on.split(") WHEN").next().unwrap().to_owned()
+    };
+    let shown: Vec<_> = statements.iter().map(|s| (on(&s.sql), s.repeat.len() + 1)).collect();
+    let expected = [
+        ("t1.\"A\" = n.\"A\" AND t1.\"B\" = n.\"B\"", 2),
+        ("t1.\"A\" = n.\"A\" AND t1.\"B\" IS NULL", 1),
+        ("1 = 0", 2),
+    ];
+    assert_eq!(shown, expected.map(|(on, count)| (on.to_owned(), count)));
+    let computed =
+        upsert!(Place { a: value(1_i64).abs(), b: value(2_i64).abs(), c: 1 }).on(|p| (p.a, p.b));
+    assert_eq!(
+        on(&computed.to_sql().unwrap()[0].sql),
+        "(t1.\"A\" = n.\"A\" OR t1.\"A\" IS NULL AND n.\"A\" IS NULL) AND \
+         (t1.\"B\" = n.\"B\" OR t1.\"B\" IS NULL AND n.\"B\" IS NULL) AND \
+         (n.\"A\" IS NOT NULL OR n.\"B\" IS NOT NULL)"
     );
 }
 
