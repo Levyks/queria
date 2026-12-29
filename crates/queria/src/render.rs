@@ -416,6 +416,9 @@ pub struct Renderer {
     into: Vec<Kind>,
     scopes: Vec<Scope>,
     aliases: u32,
+    /// Trees made while writing. They stay until the end, because `seen` knows a parameter by its
+    /// address.
+    made: Vec<Tree>,
     /// Parameters already written, for databases that can repeat a number.
     seen: Vec<(*const Node, bool, usize)>,
     /// The parameters that belong to a whole list, and whether they are arrays. One list can be
@@ -443,6 +446,7 @@ impl Renderer {
             into: Vec::new(),
             scopes: Vec::new(),
             aliases: 0,
+            made: Vec::new(),
             seen: Vec::new(),
             lists: Vec::new(),
             grouped: Vec::new(),
@@ -1133,6 +1137,7 @@ impl Renderer {
         if let (true, 0, false, Some(limit)) = (any, body.offset, whole, &limit) {
             all.order.clear();
             let limit = Tree::new(Node::Param(limit.clone(), Kind::Int));
+            self.made.push(Tree::clone(&limit));
             all.filters.push(Tree::new(Node::Template("ROWNUM <= {0}", vec![limit], true)));
             return self.query(&all, columns, named);
         }

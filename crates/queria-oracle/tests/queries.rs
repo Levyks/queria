@@ -124,6 +124,13 @@ async fn slices_inside_a_query(db: Db) {
     let least = sorted().select(|i| below(i).select(|b| b.price).distinct().take(1).as_value());
     let least = least.to_vec(db).await.unwrap();
     assert_eq!(least, [Some(number("2.5")), Some(number("0")), None, None]);
+    // Each limit is a parameter of its own.
+    let limits = sorted().filter(|i| {
+        let one = |count: u64| items().filter(move |b| b.parent == i.id).take(count).is_not_empty();
+        one(1) && !one(0) && i.id.is_in(items().take(4).select(|a| a.id))
+    });
+    let limits = limits.select(|i| (i.id, i.below().first(|b| b.parent))).take(9).to_vec(db).await;
+    assert_eq!(limits.unwrap(), [(1, Some(1)), (2, Some(2))]);
     // One of two rows would be a guess.
     let several = sorted().select(|i| below(i).select(|b| b.id).take(2).as_value());
     let error = several.to_vec(db).await.unwrap_err().to_string();
@@ -140,7 +147,7 @@ async fn slices_inside_a_query(db: Db) {
     assert_eq!(ids(beyond(3)).await.unwrap().len(), 4);
     assert!(ids(beyond(4)).await.unwrap().is_empty());
     assert_eq!(items().skip(3).count(db).await.unwrap(), 1);
-    assert_eq!(items().order_by(|i| i.id).skip(1).take(2).exists(db).await.unwrap(), true);
+    assert!(items().order_by(|i| i.id).skip(1).take(2).exists(db).await.unwrap());
     assert_eq!(items().take(u64::MAX).count(db).await.unwrap(), 4);
 
     let second = ids(sorted().filter(|i| below(i).skip(1).is_not_empty())).await;
