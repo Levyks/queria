@@ -9,7 +9,7 @@ use tiberius::error::Error as DriverError;
 use tiberius::{Column, ColumnData, CommandItem, Config, Row};
 
 use crate::SqlServer;
-use crate::call::Call;
+use crate::call::{Call, parts};
 use crate::connect::{self, Manager, Pool, ROLLBACK, Server};
 use crate::convert::{breaks, cell, commit_error, error, wants_into};
 
@@ -335,7 +335,10 @@ impl transaction::Connection for Connection {
 
     async fn run<K: Task>(&mut self, mut task: K) -> Result<K::Output> {
         while let Some(statement) = task.next()? {
-            let done = self.send(&statement, &mut task).await?;
+            let mut done = Done::default();
+            for part in parts(statement) {
+                done.affected += self.send(&part, &mut task).await?.affected;
+            }
             task.done(done)?;
         }
         task.finish()
@@ -444,13 +447,15 @@ impl Connection {
         let savepoint = unsent.map(|saved| saved.name.clone());
         let mut into = self.server().with_triggers.contains(&statement.sql);
         loop {
-            let call = Call::new(statement, savepoint.as_deref(), into).map_err(Failure::Ours)?;
+            let alone = self.transaction == Transaction::None;
+            let call = Call::new(statement, savepoint.as_deref(), into, alone);
+            let call = call.map_err(Failure::Ours)?;
             self.savepoints.last_mut().into_iter().for_each(|saved| saved.sent = true);
             // In a transaction, an error after the rows that were wanted must not go unnoticed,
             // and neither must one of a statement that writes.
             let whole = self.transaction == Transaction::Open || !only_reads(statement);
             self.broken = true;
-            let result = read(self.server(), call, whole, task).await;
+            let result = read(self.server(), call, whole, limit(statement), task).await;
             self.broken = matches!(&result, Err(Failure::Server(e)) if breaks(e));
             match result {
                 Err(Failure::Server(e))
@@ -514,11 +519,12 @@ struct Outcome {
 }
 
 /// Runs a call and hands its rows to the task. With `whole`, it waits for the end even if the
-/// task doesn't want any more rows.
+/// task doesn't want any more rows. It does so too if there can't be more than `limit`.
 async fn read(
     server: &mut Server,
     call: Call<'_>,
     whole: bool,
+    limit: Option<i64>,
     task: &mut impl Task,
 ) -> Result<Outcome, Failure> {
     let counts = call.counts;
@@ -527,6 +533,7 @@ async fn read(
     let mut done = Done::default();
     // What the task made of the rows, once it wants no more.
     let mut stopped = None;
+    let mut rows = 0;
     while let Some(item) = stream.try_next().await? {
         let step = match item {
             // Triggers count before the statement does.
@@ -549,7 +556,10 @@ async fn read(
                     Ok(true)
                 }
             }
-            CommandItem::Row(row) if stopped.is_none() => give(row, &columns, task),
+            CommandItem::Row(row) if stopped.is_none() => {
+                rows += 1;
+                give(row, &columns, task)
+            }
             _ => Ok(true),
         };
         match step {
@@ -557,13 +567,31 @@ async fn read(
             Ok(false) => stopped = Some(Ok(())),
             Err(e) => stopped = Some(Err(e)),
         }
-        if !whole {
+        if !whole && limit.is_none_or(|limit| rows < limit) {
             let result = stopped.unwrap_or(Ok(())).map(|()| done);
             return Ok(Outcome { result, unread: true });
         }
     }
     let result = stopped.unwrap_or(Ok(())).map(|()| done);
     Ok(Outcome { result, unread: false })
+}
+
+/// How many rows a query has at most, where Queria writes that. The end is there then as soon as
+/// the last row.
+fn limit(statement: &Statement) -> Option<i64> {
+    let Statement { sql, params, .. } = statement;
+    let top = ["SELECT TOP (@P1) ", "SELECT DISTINCT TOP (@P1) "];
+    let param = if top.iter().any(|top| sql.starts_with(top)) {
+        params.first()
+    } else if sql.ends_with(&format!(" FETCH NEXT @P{} ROWS ONLY", params.len())) {
+        params.last()
+    } else {
+        None
+    };
+    match param {
+        Some(Value::Int(limit)) => Some(*limit),
+        _ => None,
+    }
 }
 
 /// Hands a row to the task, reading each cell when it is asked for.
@@ -594,8 +622,22 @@ fn is_about_rows(statement: &Statement) -> bool {
 /// Whether SQL that begins like a query may have something else in it that outlasts it. A word
 /// that is there for another reason only costs time.
 fn may_alter(sql: &str) -> bool {
-    let words = ["EXEC", "EXECUTE", "TRAN", "TRANSACTION", "COMMIT", "ROLLBACK", "CONTEXT_INFO"];
-    has_word(sql, &words) || sql.contains("##")
+    const WORDS: &[&str] = &[
+        "USE",
+        "EXEC",
+        "EXECUTE",
+        "OPEN",
+        "CURSOR",
+        "TRAN",
+        "TRANSACTION",
+        "COMMIT",
+        "ROLLBACK",
+        "REVERT",
+        "SETUSER",
+        "CONTEXT_INFO",
+        "DBCC",
+    ];
+    has_word(sql, WORDS) || sql.contains("##")
 }
 
 /// Whether nothing is lost if the rest of its rows isn't waited for, as far as the text tells.
@@ -605,8 +647,24 @@ fn only_reads(statement: &Statement) -> bool {
 
 /// Whether SQL has one of these words, besides as a name in brackets.
 fn has_word(sql: &str, words: &[&str]) -> bool {
-    let mut found = sql.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '[')));
-    found.any(|word| words.iter().any(|wanted| wanted.eq_ignore_ascii_case(word)))
+    let part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$');
+    let mut rest = sql;
+    while let Some(start) = rest.find(part_of_name) {
+        let word = &rest[start..];
+        let (word, after) = word.split_at(word.find(|c| !part_of_name(c)).unwrap_or(word.len()));
+        rest = after;
+        // `SELECT 1USE other` is a number and a word.
+        let number = word.starts_with(|c: char| c.is_ascii_digit() || c == '$');
+        let is = |wanted: &&str| {
+            let start = word.len().checked_sub(wanted.len()).filter(|start| number || *start == 0);
+            let end = start.and_then(|start| word.get(start..));
+            end.is_some_and(|end| end.eq_ignore_ascii_case(wanted))
+        };
+        if !rest.starts_with(']') && words.iter().any(is) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Reader<SqlServer> for &Db {
@@ -637,3 +695,32 @@ impl Reader<SqlServer> for &WriteTx {
     }
 }
 impl Writer<SqlServer> for &WriteTx {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_that_change_the_connection() {
+        for sql in [
+            "SELECT 1 use x",
+            "SELECT 1;EXEC[dbo].[f]",
+            "SELECT 1USE x",
+            "SELECT 1e5USE x",
+            "SELECT $1EXEC f",
+            "SELECT '[' USE x SELECT ']'",
+            "SELECT 1/**/USE/**/x",
+            "SELECT * INTO ##all FROM a",
+            "BEGIN TRY SELECT 1 EXEC f END TRY",
+        ] {
+            assert!(may_alter(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT [use], t1.[transaction] FROM [open] WHERE used = @use AND opened = 1",
+            "BEGIN TRY INSERT INTO [a] ([b]) VALUES (@P1) END TRY BEGIN CATCH THROW; END CATCH",
+            "SELECT 1",
+        ] {
+            assert!(!may_alter(sql), "{sql}");
+        }
+    }
+}

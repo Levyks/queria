@@ -424,6 +424,67 @@ async fn tables_that_change() {
     server.end().await;
 }
 
+/// What a call leaves on its connection, however it is written. T-SQL needs nothing between two
+/// statements, not even a space after some words.
+#[tokio::test]
+async fn hidden_changes_of_the_connection() {
+    let server = server("hidden").await;
+    let db = &single(&server);
+    let name: String = sql("SELECT DB_NAME()").one(db).await.unwrap();
+    sql("CREATE PROCEDURE who AS EXEC sp_set_session_context 'who', 'ann'")
+        .execute(db)
+        .await
+        .unwrap();
+    let keys = "CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'Not-a-secret-1';
+        CREATE CERTIFICATE own WITH SUBJECT = 'a test';
+        CREATE SYMMETRIC KEY hidden WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE own";
+    sql(keys).execute(db).await.unwrap();
+    let state = "SELECT CONCAT(DB_NAME(), ' ', CONVERT(VARCHAR(50), SESSION_CONTEXT(N'who')), ' ',
+        CURSOR_STATUS('global', 'mine'), ' ', (SELECT COUNT(*) FROM sys.openkeys), ' ',
+        @@TRANCOUNT, ' ', CONVERT(VARCHAR(10), CONTEXT_INFO(), 1), ' ', @@OPTIONS, ' ',
+        @@LOCK_TIMEOUT, ' ', @@DATEFIRST, ' ', @@LANGUAGE, ' ', @@TEXTSIZE, ' ',
+        OBJECT_ID('tempdb..#mine'), ' ', deadlock_priority, ' ', row_count, ' ',
+        transaction_isolation_level, ' ', date_format)
+        FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+    let clean: String = sql(state).one(db).await.unwrap();
+    assert_eq!(clean.split(' ').next(), Some(&name[..]));
+    for text in [
+        "SELECT 1; USE [master]",
+        "SELECT 1 USE master",
+        "SELECT 1USE[master]",
+        "SELECT '[' USE master SELECT ']'",
+        "SELECT 1/*]*/USE/**/master",
+        "SELECT 1; EXEC[dbo].[who]",
+        "SELECT 1; EXEC(N'dbo.who')",
+        "SELECT 1; DECLARE mine CURSOR GLOBAL FOR SELECT 1",
+        "SELECT 1; DECLARE mine CURSOR FOR SELECT 1; OPEN mine",
+        "SELECT 1; OPEN SYMMETRIC KEY hidden DECRYPTION BY CERTIFICATE own",
+        "SELECT 1; SET CONTEXT_INFO 0x55",
+        "SELECT 1; SET LANGUAGE Deutsch; SET DATEFIRST 3; SET DATEFORMAT ymd",
+        "SELECT 1; SET LOCK_TIMEOUT 7; SET TEXTSIZE 10; SET DEADLOCK_PRIORITY HIGH",
+        "SELECT 1; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET XACT_ABORT OFF",
+        "SELECT 1; SET IMPLICIT_TRANSACTIONS ON; SET ANSI_NULLS OFF; SET NOCOUNT ON",
+        "SELECT 1; CREATE TABLE #mine (a INT)",
+        "SELECT 1; EXEC sp_getapplock 'mine', 'Exclusive', 'Session'",
+    ] {
+        sql(text).to_vec::<Option<String>>(db).await.unwrap_or_default();
+        assert_eq!(sql(state).one::<String>(db).await.unwrap(), clean, "after {text}");
+    }
+    // The next `first` would find fewer rows, and the next insert another key.
+    sql("CREATE TABLE numbered (id INT IDENTITY)").execute(db).await.unwrap();
+    let hidden = "SELECT 1; SET ROWCOUNT 1; SET IDENTITY_INSERT numbered ON";
+    sql(hidden).to_vec::<i64>(db).await.unwrap();
+    let two: Vec<i64> = sql("SELECT 1 UNION ALL SELECT 2").to_vec(db).await.unwrap();
+    assert_eq!(two.len(), 2);
+    assert!(sql("INSERT INTO numbered (id) VALUES (5)").execute(db).await.is_err());
+    // What only looks like it costs nothing.
+    let id = connection(db).await;
+    let _: Option<String> = sql("SELECT 'USE master' AS [use]").one(db).await.unwrap();
+    assert_eq!(connection(db).await, id);
+    db.clone().close().await.unwrap();
+    server.end().await;
+}
+
 /// Handwritten SQL with several statements.
 #[tokio::test]
 async fn scripts() {

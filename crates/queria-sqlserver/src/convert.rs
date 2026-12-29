@@ -67,13 +67,36 @@ pub fn widest<'v>(kind: Kind, values: impl Iterator<Item = &'v Value>) -> Cow<'s
             text_type(short, ascii).into()
         }
         Kind::Decimal => {
-            let scale = values.filter_map(|value| match value {
-                Value::Decimal(text) => text.split_once('.').map(|(_, places)| places.len()),
-                _ => None,
-            });
-            format!("DECIMAL(38, {})", scale.max().unwrap_or(0).min(38)).into()
+            let places = values.map(Places::of).fold(Places::default(), Places::and);
+            format!("DECIMAL(38, {})", places.after.min(38)).into()
         }
         kind => in_json(kind).into(),
+    }
+}
+
+/// How much room decimal numbers need.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Places {
+    before: usize,
+    pub after: usize,
+}
+
+impl Places {
+    pub fn of(value: &Value) -> Self {
+        let Value::Decimal(text) = value else { return Places::default() };
+        let (whole, places) = text.split_once('.').unwrap_or((text, ""));
+        let before = whole.trim_start_matches(['-', '+', '0']).len();
+        Places { before, after: places.len() }
+    }
+
+    /// The room for these and others.
+    pub fn and(self, other: Self) -> Self {
+        Places { before: self.before.max(other.before), after: self.after.max(other.after) }
+    }
+
+    /// Whether one type can hold all of them.
+    pub fn fit(self) -> bool {
+        self.before + self.after <= 38
     }
 }
 
@@ -219,6 +242,12 @@ pub fn write_json(value: &Value, out: &mut String) -> queria::Result<()> {
         Value::Bool(v) => write!(out, "{v}"),
         Value::Int(v) => write!(out, "{v}"),
         Value::UInt(v) => write!(out, "{}", whole(*v)?),
+        // From text, the server makes 0 of these.
+        Value::Float(v) if v.is_subnormal() => {
+            return Err(unfit(format!(
+                "{v:e} is too small to be sent in a list; it can only be sent by itself"
+            )));
+        }
         Value::Float(v) => write!(out, "{:e}", finite(*v)?),
         Value::Decimal(v) => {
             decimal(v)?;
@@ -524,6 +553,7 @@ mod tests {
         assert!(text(&arrays[0], Kind::Array(&Kind::Int)).contains("no arrays"));
         assert!(text(&arrays[1], Kind::Json).contains("no arrays"));
         assert!(json(Value::Float(f64::NAN)).is_err());
+        assert!(json(Value::Float(5e-324)).is_err());
         assert!(json(Value::UInt(u64::MAX)).is_err());
         assert!(json(Value::Date(2_932_897)).is_err());
         assert!(json(Value::Time(DAY)).is_err());

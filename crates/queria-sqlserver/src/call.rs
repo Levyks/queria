@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use queria::{Kind, Result, Statement, Value};
 use tiberius::{ColumnData, Command};
 
-use crate::convert::{Raw, param, widest, write_json};
-use crate::dialect::UNLESS_IT_EXISTS;
+use crate::convert::{Places, Raw, param, widest, write_json};
+use crate::dialect::{ONLY_ONE_ROW, UNLESS_IT_EXISTS};
 
 /// The parameter that adds up the rows of a statement that runs several times.
 const COUNT: &str = "@count";
@@ -27,8 +27,14 @@ pub struct Call<'a> {
 
 impl<'a> Call<'a> {
     /// A `savepoint` goes with it. With `into`, what the statement returns takes the way around
-    /// a table, as it has to for a table with triggers.
-    pub fn new(statement: &'a Statement, savepoint: Option<&'a str>, into: bool) -> Result<Self> {
+    /// a table, as it has to for a table with triggers. `alone` says that it isn't part of a
+    /// transaction.
+    pub fn new(
+        statement: &'a Statement,
+        savepoint: Option<&'a str>,
+        into: bool,
+        alone: bool,
+    ) -> Result<Self> {
         let Statement { sql, output, .. } = statement;
         let output = output.as_ref().filter(|_| into);
         // `start` and `end` stand outside of a loop.
@@ -36,6 +42,11 @@ impl<'a> Call<'a> {
         if savepoint.is_some() {
             // As a parameter, so that the text is the same for every name.
             start.push_str("SAVE TRANSACTION @savepoint; ");
+        }
+        if alone && sql.ends_with(ONLY_ONE_ROW) {
+            // So that its error undoes what it did.
+            start.push_str("BEGIN TRANSACTION; ");
+            end.push_str(" COMMIT TRANSACTION");
         }
         // The end of `TRY` forgets how many rows there were.
         let inside = sql.strip_suffix(UNLESS_IT_EXISTS[1]);
@@ -51,7 +62,7 @@ impl<'a> Call<'a> {
                 for (i, kind) in output.kinds.iter().enumerate() {
                     let comma = if i > 0 { ", " } else { "" };
                     let _ = write!(start, "{comma}c{i} {}", column_type(*kind));
-                    let _ = write!(end, "{comma}c{i}");
+                    let _ = write!(end, "{comma}{}", read_back(i, *kind));
                 }
                 start.push_str("); ");
                 end.push_str(" FROM @output");
@@ -113,6 +124,48 @@ fn column_type(kind: Option<Kind>) -> &'static str {
         Some(Kind::Bytes) => "VARBINARY(MAX)",
         _ => "SQL_VARIANT",
     }
+}
+
+/// Reads such a column. The driver makes a floating point number of MONEY, and in SQL_VARIANT
+/// nobody can tell.
+fn read_back(column: usize, kind: Option<Kind>) -> String {
+    match kind {
+        None | Some(Kind::Decimal | Kind::Float) => format!(
+            "CASE WHEN SQL_VARIANT_PROPERTY(c{column}, 'BaseType') IN ('money', 'smallmoney') \
+             THEN CAST(CAST(c{column} AS DECIMAL(19, 4)) AS SQL_VARIANT) ELSE c{column} END \
+             AS c{column}"
+        ),
+        _ => format!("c{column}"),
+    }
+}
+
+/// Divides a statement that runs for many lists of parameters, where no type has room for the
+/// decimal numbers of all of them.
+pub fn parts(mut statement: Statement) -> Vec<Statement> {
+    let decimals: Vec<_> =
+        (0..statement.kinds.len()).filter(|i| statement.kinds[*i] == Kind::Decimal).collect();
+    if decimals.is_empty() || statement.repeat.is_empty() {
+        return vec![statement];
+    }
+    let first = std::mem::take(&mut statement.params);
+    let rest = std::mem::take(&mut statement.repeat);
+    let mut parts: Vec<Statement> = Vec::new();
+    let mut places = vec![Places::default(); decimals.len()];
+    for list in std::iter::once(first).chain(rest) {
+        let own = decimals.iter().map(|i| Places::of(&list[*i]));
+        let more: Vec<_> = places.iter().zip(own.clone()).map(|(all, one)| all.and(one)).collect();
+        match parts.last_mut().filter(|_| more.iter().all(|places| places.fit())) {
+            Some(part) => {
+                places = more;
+                part.repeat.push(list);
+            }
+            None => {
+                places = own.collect();
+                parts.push(Statement { params: list, ..statement.clone() });
+            }
+        }
+    }
+    parts
 }
 
 /// Runs a statement for each list of its parameters, one after the other. They go as one
@@ -179,7 +232,7 @@ mod tests {
     fn types_beside_the_sql() {
         let mut one = statement("x", vec![Value::Int(1), Value::Text("a".into()), Value::Null]);
         one.kinds = vec![Kind::Int, Kind::Text, Kind::Bytes];
-        let call = Call::new(&one, Some("a"), false).unwrap();
+        let call = Call::new(&one, Some("a"), false, false).unwrap();
         assert_eq!(call.sql, "SAVE TRANSACTION @savepoint; x");
         assert_eq!(call.types, "@P1 BIGINT, @P2 VARCHAR(8000), @P3 VARBINARY(8000)");
     }
@@ -189,13 +242,29 @@ mod tests {
         let mut one = statement("INSERT a OUTPUT INSERTED.b, INSERTED.c VALUES (1)", vec![]);
         let end = one.sql.find(" VALUES").unwrap();
         one.output = Some(queria::Output { table: "a", end, kinds: vec![Some(Kind::Text), None] });
-        assert_eq!(Call::new(&one, None, false).unwrap().sql, one.sql);
+        assert_eq!(Call::new(&one, None, false, false).unwrap().sql, one.sql);
         assert_eq!(
-            Call::new(&one, None, true).unwrap().sql,
+            Call::new(&one, None, true, false).unwrap().sql,
             "DECLARE @output TABLE (c0 NVARCHAR(MAX), c1 SQL_VARIANT); \
              INSERT a OUTPUT INSERTED.b, INSERTED.c INTO @output VALUES (1); \
-             SELECT c0, c1 FROM @output"
+             SELECT c0, CASE WHEN SQL_VARIANT_PROPERTY(c1, 'BaseType') IN ('money', 'smallmoney') \
+             THEN CAST(CAST(c1 AS DECIMAL(19, 4)) AS SQL_VARIANT) ELSE c1 END AS c1 FROM @output"
         );
+    }
+
+    #[test]
+    fn numbers_that_fit_together() {
+        let numbers = |list: &[&str]| -> Vec<usize> {
+            let mut lists = list.iter().map(|text| vec![Value::Decimal((*text).to_owned())]);
+            let mut many = statement("x", lists.next().unwrap());
+            many.kinds = vec![Kind::Decimal];
+            many.repeat = lists.collect();
+            parts(many).iter().map(|part| part.repeat.len() + 1).collect()
+        };
+        let long = format!("0.{}", "3".repeat(28));
+        assert_eq!(numbers(&["1.5", "12345678901.5", "-7"]), [3]);
+        assert_eq!(numbers(&[&long, "1234567890"]), [2]);
+        assert_eq!(numbers(&[&long, "12345678901.5", "1", &long, &long]), [1, 2, 2]);
     }
 
     #[test]
@@ -203,7 +272,7 @@ mod tests {
         let mut many = statement("x", vec![Value::Text("a".into())]);
         many.kinds = vec![Kind::Text];
         many.repeat = vec![vec![Value::Text("ç".into())], vec![Value::Null]];
-        let call = Call::new(&many, None, false).unwrap();
+        let call = Call::new(&many, None, false, false).unwrap();
         assert!(
             call.sql.contains("DECLARE @error INT, @place INT, @P1 NVARCHAR(4000); "),
             "{}",

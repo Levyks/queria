@@ -48,12 +48,16 @@ Use `NVARCHAR` for what people write. A `VARCHAR` column only has the characters
 
 Queria sends a text of plain ASCII as `VARCHAR`, and any other as `NVARCHAR`. That way an index on a `VARCHAR` column works. In your own SQL, say the type where it matters, as for a hash: `HASHBYTES('SHA2_256', CAST(@P1 AS NVARCHAR(100)))`.
 
+With the usual collation of the server, every emoji equals every other, and also an empty text. If your users write them, give the column `COLLATE Latin1_General_100_CI_AS_SC`, which tells them apart and still ignores case.
+
 `char_count` counts characters. `substring` counts an emoji as two, unless the collation of the column has `_SC` in its name.
 
 ## What works differently
 
 - After a statement fails, nothing of its transaction is saved. `write` then returns an error, even if the closure goes on. Put a part that may fail in `tx.nested(async |tx| …)`. Some errors, such as text that isn't a number, make SQL Server undo the whole transaction, and then `nested` can't help.
 - `returning` has the columns of the row itself, but can't follow a link. It has the row as the statement wrote it, before triggers change it. With an `INSTEAD OF` trigger, it and `id` are an error.
+- An upsert finds a row with NULL in an `.on(…)` column, since a unique key here has room for only one NULL. If it finds several rows, as with a filtered index, it is an error and changes nothing.
+- An aggregate, or what `group_by` groups by, can't have a query in it, such as `t.max(|a| a.books().count())`. Queria says so before it runs.
 - `for_update` locks the rows of every table in the query, and other rows that the server had to look at.
 - Without `READ_COMMITTED_SNAPSHOT`, a query by itself can lose a deadlock against a transaction, which is a conflict error. Only `write` tries again by itself.
 - A cancelled call, for example by a timeout, ends its transaction and closes its connection. The server stops at once.
@@ -67,11 +71,13 @@ Queria sends a text of plain ASCII as `VARCHAR`, and any other as `NVARCHAR`. Th
 - The old `DATETIME` counts in steps of 1/300 of a second, so it often doesn't equal the time you wrote. Prefer `DATETIME2`.
 - `MONEY` is a `Decimal`. Above 900 billion the driver would round it, and that is an error. Prefer `DECIMAL(19, 4)`.
 - `DECIMAL` keeps all 38 digits. A `rust_decimal::Decimal` has room for 28.
+- `VARBINARY` values that differ only in zeros at the end are equal, also for a unique key or an upsert.
+- A `FLOAT` closer to zero than 2.2e-308 can only be sent by itself. In a list, or with several rows, it is an error.
 - JSON is `NVARCHAR(MAX)`. With `CHECK (ISJSON(options) = 1)` on the column, `queria generate` knows that it is JSON.
 
 ## Many rows and long lists
 
-Many rows are one parameter, in JSON, and so is a list of more than 64 values for `is_in`. So neither has a limit, and every length uses the same plan. An insert sends 1000 rows at a time, all in one transaction. The rows of an upsert, or of an insert with `or_ignore`, run one after the other on the server, with one trip for all of them.
+Many rows are one parameter, in JSON, and so is a list of more than 64 values for `is_in`. So neither has a limit, and every length uses the same plan. An insert sends 1000 rows at a time, all in one transaction. The rows of an upsert, or of an insert with `or_ignore`, run one after the other on the server, with one trip for all of them. Only rows with a computed text or decimal number need a trip each.
 
 ## Migrations
 
@@ -91,7 +97,7 @@ For anything else, such as signing in with Windows (the driver's feature `winaut
 
 ## Trips to the server
 
-A read or a write by itself waits for the server once. A transaction waits once to begin, once for each call and once for the commit.
+A read or a write of one statement waits for the server once. A transaction waits once to begin, once for each call and once for the commit. `update_one`, `delete_one`, an upsert of several rows and `with_many` are such transactions by themselves, and wait three times.
 
 ## In Docker
 

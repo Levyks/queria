@@ -7,7 +7,7 @@ use queria::{
     Slices, Value,
 };
 
-use crate::convert::{in_json, widest};
+use crate::convert::{Places, in_json, widest};
 
 /// SQL Server 2019 or later, over the network.
 #[derive(Debug)]
@@ -33,6 +33,11 @@ pub const UNLESS_IT_EXISTS: [&str; 2] = [
     " END TRY BEGIN CATCH IF ERROR_NUMBER() NOT IN (2601, 2627) \
      OR ERROR_PROCEDURE() IS NOT NULL OR XACT_STATE() = -1 THROW; END CATCH",
 ];
+
+/// What follows an upsert, which is about one row. Without a unique key on its columns, or with
+/// NULL in one that a filtered index leaves out, it would overwrite every row it finds.
+pub const ONLY_ONE_ROW: &str = "; IF @@ROWCOUNT > 1 THROW 50000, \
+    'the upsert found several rows; it needs columns with a unique key, which counts NULL too', 1;";
 
 /// The same as [`Dialect::escape_like`] for a text that only the server knows. Without `N` the
 /// pattern keeps the type of the text, so that an index of a `VARCHAR` column can be used.
@@ -96,12 +101,44 @@ impl Dialect for SqlServer {
         length > PARAMETERS
     }
 
+    /// No type has room for both many places and large numbers.
+    fn split_array(&self, kind: Kind, mut values: Vec<Value>) -> Vec<Vec<Value>> {
+        if kind != Kind::Decimal {
+            return vec![values];
+        }
+        values.sort_by_key(|value| Places::of(value).after);
+        let (mut arrays, mut places) = (vec![Vec::new()], Places::default());
+        for value in values {
+            let more = places.and(Places::of(&value));
+            if more.fit() {
+                places = more;
+            } else {
+                arrays.push(Vec::new());
+                places = Places::of(&value);
+            }
+            arrays.last_mut().expect("it has one").push(value);
+        }
+        arrays
+    }
+
     fn in_array(&self, sql: &mut String, index: usize, kind: Kind, values: &[Value]) {
         let ty = widest(kind, values.iter());
         let _ = write!(sql, " IN (SELECT v FROM OPENJSON(@P{index}) WITH (v {ty} '$'))");
     }
 
     fn rows_are_arrays(&self) -> bool {
+        true
+    }
+
+    fn rows_share_types(&self) -> bool {
+        true
+    }
+
+    fn groups_queries(&self) -> bool {
+        false
+    }
+
+    fn nulls_clash(&self) -> bool {
         true
     }
 
@@ -163,7 +200,7 @@ impl Dialect for SqlServer {
 
     /// Without the hint, two at the same time can both find no row and both insert one.
     fn merge(&self) -> Option<Merge> {
-        Some(Merge { hint: " WITH (HOLDLOCK)", end: ";" })
+        Some(Merge { hint: " WITH (HOLDLOCK)", end: ONLY_ONE_ROW })
     }
 
     fn function(&self, function: Function, kind: Kind) -> &'static str {
@@ -197,6 +234,9 @@ impl Dialect for SqlServer {
             ToInteger => "CAST({0} AS BIGINT)",
             ToFloat => "CAST({0} AS FLOAT)",
             Abs => "ABS({0})",
+            // 99.9 becomes 100, which has a digit more than its type may have. Adding this nothing
+            // makes room for it, and takes no places from the longest numbers.
+            Round if kind == Kind::Decimal => "ROUND({0} + CAST(0 AS DECIMAL(1, 1)), {1})",
             Round => "ROUND({0}, {1})",
             Floor => "FLOOR({0})",
             Ceil => "CEILING({0})",

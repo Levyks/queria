@@ -86,11 +86,17 @@ async fn calls_wait_as_little_as_possible() {
     let db = &Db::connect(&server.url.replace(&address, &format!("127.0.0.1:{port}"))).unwrap();
     insert!(Entry { id: 1, name: "a" }).run(db).await.unwrap();
     let one = || entries().filter(|r| r.id == 1);
+    // With one connection, a call also waits for what the one before left to do.
+    let url = server.url.replace(&address, &format!("127.0.0.1:{port}"));
+    let single = &Db::connect(&format!("{url}&pool_max=1")).unwrap();
     let table = || entries();
 
     let mut found = Vec::new();
     let mut note = |name: &'static str, trips: u128| found.push((name, trips));
     note("read", trips(async || one().first(db).await.unwrap()).await);
+    note("first, again and again", trips(async || one().first(single).await.unwrap()).await);
+    let later = async || entries().order_by(|r| r.id).skip(0).first(single).await.unwrap();
+    note("first of a slice", trips(later).await);
     note("update", trips(async || one().update(db, |r| [r.name.set("b")]).await.unwrap()).await);
     // One to begin and one to commit, as neither can go with a statement that has parameters.
     note(
@@ -127,6 +133,8 @@ async fn calls_wait_as_little_as_possible() {
 
     let expected = [
         ("read", 1),
+        ("first, again and again", 1),
+        ("first of a slice", 1),
         ("update", 1),
         ("update_one", 3),
         ("with_many", 3),

@@ -9,7 +9,7 @@ use tiberius::error::Error as DriverError;
 
 use crate::Db;
 use crate::connect::SETUP;
-use crate::convert::error;
+use crate::convert::{breaks, error};
 use crate::db::Connection;
 
 /// Puts SQL files into the program. Paths are relative to the file this is in.
@@ -36,10 +36,51 @@ impl Db {
     /// Changing a file that was applied is an error.
     pub async fn migrate(&self, migrations: &[Migration<'_>]) -> Result<usize> {
         let migrations = sorted(migrations)?;
-        let mut connection = queria::transaction::Pool::connection(self).await?;
-        // Afterwards it is reset, which gives up the lock and undoes any `SET`.
-        connection.altered();
+        let mut connection = self.lock().await?;
         apply(&mut Migrating::new(&mut connection).await?, &migrations).await
+    }
+
+    /// A connection that has the lock for migrations.
+    async fn lock(&self) -> Result<Connection> {
+        /// How often in a row a connection may fail that only waits. While a migration changes a
+        /// setting of the whole database, the server ends all others and lets nobody in.
+        const FAILED: u32 = 50;
+        // Asked again and again, because `ALTER DATABASE` waits for everyone who is waiting here.
+        let lock = "DECLARE @got INT; EXEC @got = sp_getapplock 'queria_migrations', 'Exclusive', \
+                    'Session', 0; SELECT @got";
+        let mut failed = 0;
+        loop {
+            let mut connection = match queria::transaction::Pool::connection(self).await {
+                Ok(connection) => connection,
+                // The first time, something else is wrong, such as the password.
+                Err(Error::Database(_)) if (1..FAILED).contains(&failed) => {
+                    failed += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // Afterwards it is reset, which gives up the lock and undoes any `SET`.
+            connection.altered();
+            loop {
+                match connection.batch(lock).await {
+                    Ok(rows) => {
+                        failed = 0;
+                        let got: Option<i32> = first(&rows)?;
+                        if got.is_some_and(|got| got >= 0) {
+                            return Ok(connection);
+                        }
+                    }
+                    Err(e) if breaks(&e) && failed < FAILED => {
+                        failed += 1;
+                        break;
+                    }
+                    Err(e) => return Err(error(e)),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// The tables and views this database has.
@@ -66,12 +107,6 @@ struct Migrating<'c> {
 
 impl<'c> Migrating<'c> {
     async fn new(connection: &'c mut Connection) -> Result<Self> {
-        // Asked again and again, because `ALTER DATABASE` waits for everyone who is waiting here.
-        let lock = "DECLARE @got INT; EXEC @got = sp_getapplock 'queria_migrations', 'Exclusive', \
-                    'Session', 0; SELECT @got";
-        while number(connection, lock).await?.is_none_or(|got| got < 0) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         let place = "SELECT QUOTENAME(DB_NAME()), QUOTENAME(SCHEMA_NAME()), \
                      OBJECT_ID(QUOTENAME(SCHEMA_NAME()) + '.queria_migrations')";
         let rows = connection.batch(place).await.map_err(error)?;
@@ -109,9 +144,8 @@ impl<'c> Migrating<'c> {
     }
 }
 
-/// The number that a query finds.
-async fn number(connection: &mut Connection, sql: &str) -> Result<Option<i32>> {
-    let rows = connection.batch(sql).await.map_err(error)?;
+/// The number that a query found.
+fn first(rows: &[Row]) -> Result<Option<i32>> {
     rows.first().ok_or(Error::NoRows)?.try_get(0).map_err(error)
 }
 
@@ -159,8 +193,8 @@ impl Runner for Migrating<'_> {
         let at_end = |problem: &dyn Display| {
             Error::Migration(format!("`{}`, at its end: {problem}", file.file()))
         };
-        let open = number(self.connection, "SELECT @@TRANCOUNT").await?;
-        if open != Some(1) {
+        let open = self.connection.batch("SELECT @@TRANCOUNT").await.map_err(error)?;
+        if first(&open)? != Some(1) {
             return Err(at_end(
                 &"it begins or ends a transaction itself, but it already runs in one; to do that, \
                   start the file with the line `-- no-transaction`",
@@ -231,6 +265,7 @@ fn batches<'s>(script: &'s str) -> Vec<Batch<'s>> {
             while let Some(c) = rest.chars().next() {
                 let mut length = c.len_utf8();
                 match inside {
+                    Some(']') if rest.starts_with("]]") => length = 2,
                     // A doubled quote ends one text and starts another.
                     Some(end) if c == end => inside = None,
                     Some(_) => {}
@@ -481,6 +516,8 @@ mod tests {
         let text = "a '\nGO\n' [\nGO\n] /* ' /* \nGO\n*/\nGO\n*/ -- '\nGO\nb";
         assert_eq!(split(text).len(), 2);
         assert_eq!(split(text)[1], ("b", 11, 1));
+        assert_eq!(split("a [x]]'y] b\nGO\nc]").len(), 2);
+        assert_eq!(split("a [x]]\nGO\n] b").len(), 1);
         assert_eq!(split("SELECT 1 AS\nGOOD\nGO x"), [("SELECT 1 AS\nGOOD\nGO x", 1, 1)]);
     }
 }

@@ -98,7 +98,9 @@ fn writes_show_their_sql() {
         upsert[0].to_string(),
         "MERGE INTO [jobs] WITH (HOLDLOCK) t1 USING (SELECT @P1 AS [code], @P2 AS [runs]) n \
          ON (t1.[code] = n.[code]) WHEN MATCHED THEN UPDATE SET [runs] = n.[runs] \
-         WHEN NOT MATCHED THEN INSERT ([code], [runs]) VALUES (n.[code], n.[runs]);\n\
+         WHEN NOT MATCHED THEN INSERT ([code], [runs]) VALUES (n.[code], n.[runs]); \
+         IF @@ROWCOUNT > 1 THROW 50000, 'the upsert found several rows; it needs columns with a \
+         unique key, which counts NULL too', 1;\n\
          -- Text(\"a\"), Int(1)\n-- and 2 more times with other values"
     );
 }

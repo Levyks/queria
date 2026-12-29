@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::Server;
+use common::{Server, uses};
 use jiff::civil::{Date, DateTime, Time};
 use queria_sqlserver::prelude::*;
 use queria_sqlserver::{Error, ErrorKind, Migration, Value};
@@ -637,6 +637,20 @@ async fn text_and_collations(db: Db) {
     assert_eq!(count(words().filter(|w| w.utf.eq_exact("end "))).await, 1);
     assert_eq!(count(words().filter(|w| w.greek == "Ω")).await, 1);
     assert_eq!(count(words().filter(|w| w.greek.is_in(["ω", "b"]))).await, 1);
+    // The collation of the server takes every emoji for nothing. The one that the page names
+    // doesn't, and still ignores the case.
+    let same = |collation: &str| {
+        format!(
+            "SELECT IIF(@P1 = @P2 {collation}, 1, 0), IIF(@P1 = '' {collation}, 1, 0), \
+             IIF(CONCAT('a', @P1) = CONCAT('A', @P1) {collation}, 1, 0)"
+        )
+    };
+    let emoji = async |collation: &str| {
+        let found = sql(same(collation)).bind("😀").bind("🚀");
+        found.one::<(i64, i64, i64)>(db).await.unwrap()
+    };
+    assert_eq!(emoji("COLLATE SQL_Latin1_General_CP1_CI_AS").await, (1, 1, 1));
+    assert_eq!(emoji("COLLATE Latin1_General_100_CI_AS_SC").await, (0, 0, 1));
 }
 
 /// The type of a parameter decides whether the server can use an index.
@@ -662,21 +676,13 @@ async fn indexes_are_used(db: Db) {
              FROM sys.all_columns a CROSS JOIN sys.all_columns b) x";
     sql(create).execute(db).await.unwrap();
     sql("CREATE TYPE none AS TABLE (a INT)").execute(db).await.unwrap();
-    let reads = async || -> i64 {
-        sql("SELECT logical_reads FROM sys.dm_exec_sessions WHERE session_id = @@SPID")
-            .one(db)
-            .await
-            .unwrap()
-    };
     let mut slow = Vec::new();
     let mut check = async |name: &str, query: Selected<i64>, rows: usize| {
-        assert_eq!(query.clone().to_vec(db).await.unwrap().len(), rows, "{name}");
-        let before = reads().await;
-        query.to_vec(db).await.unwrap();
-        let pages = reads().await - before;
-        // The table has about 600 pages.
-        if pages > 100 {
-            slow.push(format!("{name}: {pages}"));
+        let (scans, seeks) = uses(db, "parts").await;
+        assert_eq!(query.to_vec(db).await.unwrap().len(), rows, "{name}");
+        let (more_scans, more_seeks) = uses(db, "parts").await;
+        if more_scans > scans || more_seeks == seeks {
+            slow.push(name.to_owned());
         }
     };
     let ids = |found: Query<Parts>| found.select(|p| p.id);
@@ -685,20 +691,12 @@ async fn indexes_are_used(db: Db) {
     check("nvarchar", ids(parts().filter(|p| p.name == "N500")), 1).await;
     check("exactly", ids(parts().filter(|p| p.code.eq_exact("C500"))), 1).await;
     check("start", ids(parts().filter(|p| p.code.starts_with("C1999"))), 11).await;
-    let two = || parts().filter(|p| p.code.is_in(["C1", "C2"]));
-    check("short list", ids(two()), 2).await;
+    check("short list", ids(parts().filter(|p| p.code.is_in(["C1", "C2"]))), 2).await;
     let many: Vec<_> = (0..70).map(|i| format!("C{i}")).collect();
+    check("long list", ids(parts().filter(|p| p.code.is_in(&many))), 69).await;
     check("null", ids(parts().filter(|p| !p.other.is_distinct_from(None))), 1).await;
     check("null or value", ids(parts().filter(|p| !p.other.is_distinct_from(9))), 1).await;
-    assert!(slow.is_empty(), "{slow:?}");
-    // One seek for each value, and not one scan.
-    let before = reads().await;
-    assert_eq!(
-        parts().filter(|p| p.code.is_in(&many)).select(|p| p.id).to_vec(db).await.unwrap().len(),
-        69
-    );
-    let pages = reads().await - before;
-    assert!(pages < 500, "{pages}");
+    assert!(slow.is_empty(), "these read a whole index: {slow:?}");
 }
 
 async fn config(db: &Db) -> queria_sqlserver::Config {
@@ -1019,6 +1017,38 @@ async fn json(db: Db) {
     assert_eq!(docs().filter(|d| d.body.get_text("yes") == "true").count(db).await.unwrap(), 1);
     let none = docs().filter(|d| d.id == 2).select(|d| (d.body.get("n"), d.body.has_key("n")));
     assert_eq!(none.one(db).await.unwrap(), (None, false));
+
+    // What isn't an object has no members.
+    sql("ALTER TABLE docs ADD plain NVARCHAR(MAX)").execute(db).await.unwrap();
+    #[table("docs", cols = Plains)]
+    #[derive(Clone, Debug, PartialEq)]
+    struct Plain {
+        #[key]
+        id: i64,
+        plain: Option<serde_json::Value>,
+    }
+    let others = [
+        json!(5),
+        json!(null),
+        json!("{\"0\": 1}"),
+        json!(true),
+        json!([7, { "0": 1 }]),
+        json!({ "0": 8 }),
+    ];
+    insert!(Plain { id: 10 + i as i64, plain: o } for (i, o) in others.iter().enumerate())
+        .run(db)
+        .await
+        .unwrap();
+    sql("UPDATE docs SET plain = CHAR(10) + ' ' + plain").execute(db).await.unwrap();
+    let read = plains().filter(|d| d.id >= 10).order_by(|d| d.id);
+    let read = read.select(|d| (d.plain.get("0"), d.plain.get_text("0"), d.plain.has_key("0")));
+    let read = read.to_vec(db).await.unwrap();
+    assert_eq!(read[..5], [const { (None, None, false) }; 5]);
+    assert_eq!(read[5], (Some(json!(8)), Some("8".to_owned()), true));
+    let gone = docs().everything().returning(|d| d.body.get("n")).delete(db).await;
+    assert!(gone.unwrap_err().to_string().contains("no links or queries"));
+    let most = docs().totals().select(|t| t.max(|d| d.body.get_text("n"))).one(db).await;
+    assert!(most.unwrap_err().to_string().contains("can't have a query in it"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1089,15 +1119,35 @@ GO
     }
     assert_eq!(applied, 2);
     assert_eq!(sql("SELECT COUNT(*) FROM v").one::<i64>(db).await.unwrap(), 3);
+    // A setting that ends every other connection, also those that wait for their turn.
+    let versions = Migration {
+        name: "V4__versions.sql",
+        sql: "-- no-transaction
+              WAITFOR DELAY '00:00:01';
+              ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;",
+    };
+    let all = [good, procedure, index, versions];
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            let db = Db::connect(&server.url).unwrap();
+            tokio::spawn(async move { db.migrate(&all).await })
+        })
+        .collect();
+    let mut applied = Vec::new();
+    for run in runs {
+        applied.push(run.await.unwrap().unwrap());
+    }
+    applied.sort_unstable();
+    assert_eq!(applied, [0, 0, 0, 1]);
     let changed = Migration { sql: "SELECT 2;", ..good };
     let error = db.migrate(&[changed]).await.unwrap_err().to_string();
     assert!(error.contains("`V1__a.sql` was changed after it ran"), "{error}");
     let late =
-        Migration { name: "V4__late.sql", sql: "-- no-transaction\nCREATE TABLE a (b INT);" };
-    let error = db.migrate(&[good, procedure, index, late]).await.unwrap_err();
-    assert!(error.to_string().contains("`V4__late.sql`, line 2: "), "{error}");
+        Migration { name: "V5__late.sql", sql: "-- no-transaction\nCREATE TABLE a (b INT);" };
+    let error = db.migrate(&[good, procedure, index, versions, late]).await.unwrap_err();
+    assert!(error.to_string().contains("`V5__late.sql`, line 2: "), "{error}");
     let error = db.migrate(&all).await.unwrap_err().to_string();
-    assert!(error.contains("`V4__late.sql` stopped halfway earlier"), "{error}");
+    assert!(error.contains("`V5__late.sql` stopped halfway earlier"), "{error}");
     server.end().await;
 }
 

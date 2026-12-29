@@ -36,6 +36,17 @@ where
 }
 impl<O: Operand<Backend = SqlServer>> SqlServerText for O where O::Type: SqlType<Base = String> {}
 
+/// The members with a name. `OPENJSON` refuses a document that is only a number or a word, but
+/// not as an item of an array. An array itself has numbers for names.
+#[cfg(feature = "json")]
+macro_rules! members {
+    () => {
+        " FROM OPENJSON('[' + CAST({0} AS NVARCHAR(MAX)) + ']') d \
+         CROSS APPLY OPENJSON(CASE WHEN d.[type] = 5 THEN d.[value] END) m \
+         WHERE m.[key] = {1})"
+    };
+}
+
 /// Columns that hold JSON.
 #[cfg(feature = "json")]
 pub trait JsonFunctions: Operand<Backend = SqlServer>
@@ -48,9 +59,11 @@ where
         key: R,
     ) -> crate::Expr<Option<serde_json::Value>> {
         template(
-            "(SELECT TOP (1) CASE [type] WHEN 0 THEN 'null' \
-             WHEN 1 THEN '\"' + STRING_ESCAPE([value], 'json') + '\"' ELSE [value] END \
-             FROM OPENJSON({0}) WHERE [key] = {1})",
+            concat!(
+                "(SELECT TOP (1) CASE m.[type] WHEN 0 THEN 'null' \
+                 WHEN 1 THEN '\"' + STRING_ESCAPE(m.[value], 'json') + '\"' ELSE m.[value] END",
+                members!()
+            ),
             vec![self.to_tree(), key.into_side()],
         )
     }
@@ -58,17 +71,14 @@ where
     /// A member of an object as text. JSON's `null` becomes NULL.
     fn get_text<R: Comparable<String, SqlServer>>(&self, key: R) -> crate::Expr<Option<String>> {
         template(
-            "(SELECT TOP (1) [value] FROM OPENJSON({0}) WHERE [key] = {1})",
+            concat!("(SELECT TOP (1) m.[value]", members!()),
             vec![self.to_tree(), key.into_side()],
         )
     }
 
     /// Whether an object has a member with this name, even if it is `null`.
     fn has_key<R: Comparable<String, SqlServer>>(&self, key: R) -> Cond {
-        template(
-            "EXISTS (SELECT 1 FROM OPENJSON({0}) WHERE [key] = {1})",
-            vec![self.to_tree(), key.into_side()],
-        )
+        template(concat!("EXISTS (SELECT 1", members!()), vec![self.to_tree(), key.into_side()])
     }
 }
 #[cfg(feature = "json")]
