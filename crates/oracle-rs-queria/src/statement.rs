@@ -1,5 +1,7 @@
 //! What the text of a statement says about how to send it.
 
+use std::collections::HashMap;
+
 /// How the server treats a statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatementKind {
@@ -18,7 +20,7 @@ pub enum StatementKind {
 impl StatementKind {
     /// What the first word of a statement says, after comments and parentheses.
     pub fn of(sql: &str) -> Self {
-        match (Words { rest: sql, last: ' ' }).next() {
+        match (Words { rest: sql, last: ' ', depth: 0 }).next() {
             Some(Token::Word(word)) => kind(word),
             // A label comes before a block.
             Some(Token::Other('<')) => StatementKind::PlSql,
@@ -42,48 +44,50 @@ pub struct Parsed {
 /// `:1` is the first parameter and `:2` the second. Names count in the order they first
 /// appear.
 pub fn parse(sql: &str) -> Parsed {
-    let words = Words { rest: sql, last: ' ' };
+    let mut words = Words { rest: sql, last: ' ', depth: 0 };
     let kind = StatementKind::of(sql);
-    let mut names: Vec<String> = Vec::new();
-    let mut binds: Vec<String> = Vec::new();
+    // Each name, and how many came before it.
+    let mut names: HashMap<String, usize> = HashMap::new();
+    let mut binds: Vec<usize> = Vec::new();
     let mut returning = false;
     let mut sent = None;
-    if kind != StatementKind::Ddl {
-        for token in words {
-            match token {
-                Token::Bind(name) => {
-                    let name = name.to_uppercase();
-                    if !names.contains(&name) {
-                        names.push(name.clone());
-                    } else if kind == StatementKind::PlSql {
-                        // The server asks only once for it.
-                        continue;
-                    }
-                    binds.push(name);
+    while kind != StatementKind::Ddl
+        && let Some(token) = words.next()
+    {
+        match token {
+            Token::Bind(name) => {
+                let count = names.len();
+                let index = *names.entry(name.to_uppercase()).or_insert(count);
+                // The server asks a block only once for each.
+                if index == count || kind != StatementKind::PlSql {
+                    binds.push(index);
                 }
-                Token::Word(word) if kind == StatementKind::Dml => {
-                    if word.eq_ignore_ascii_case("RETURNING") || word.eq_ignore_ascii_case("RETURN")
-                    {
-                        returning = true;
-                    } else if returning && word.eq_ignore_ascii_case("INTO") {
-                        sent.get_or_insert(binds.len());
-                    }
-                }
-                Token::Word(_) | Token::Other(_) => {}
             }
+            // Some functions have such a word too, in their parentheses.
+            Token::Word(word) if kind == StatementKind::Dml && words.depth == 0 => {
+                if word.eq_ignore_ascii_case("RETURNING") || word.eq_ignore_ascii_case("RETURN") {
+                    returning = true;
+                } else if returning && word.eq_ignore_ascii_case("INTO") {
+                    sent.get_or_insert(binds.len());
+                }
+            }
+            Token::Word(_) | Token::Other(_) => {}
         }
     }
-    let numbers: Option<Vec<usize>> = names.iter().map(|name| name.parse().ok()).collect();
-    let numbers = numbers.filter(|numbers| !numbers.contains(&0));
-    let index = |name: &String| match &numbers {
-        Some(_) => name.parse::<usize>().map_or(0, |number| number - 1),
-        None => names.iter().position(|n| n == name).unwrap_or(0),
-    };
-    let params = match &numbers {
-        Some(numbers) => numbers.iter().copied().max().unwrap_or(0),
-        None => names.len(),
-    };
-    let binds: Vec<_> = binds.iter().map(index).collect();
+    let mut params = names.len();
+    // For each name, the parameter it stands for, if all of them are numbers.
+    let mut numbers = vec![0; params];
+    let numbered = names.iter().all(|(name, index)| match name.parse::<usize>() {
+        Ok(number @ 1..) => {
+            numbers[*index] = number - 1;
+            true
+        }
+        _ => false,
+    });
+    if numbered {
+        binds.iter_mut().for_each(|index| *index = numbers[*index]);
+        params = numbers.iter().max().map_or(0, |last| last + 1);
+    }
     Parsed { kind, sent: sent.unwrap_or(binds.len()), binds, params }
 }
 
@@ -109,6 +113,8 @@ struct Words<'a> {
     rest: &'a str,
     /// The character before `rest`.
     last: char,
+    /// How many parentheses are open.
+    depth: usize,
 }
 
 fn is_word(c: char) -> bool {
@@ -175,6 +181,11 @@ impl<'a> Iterator for Words<'a> {
                 }
                 (c, _) => {
                     self.cut(c.len_utf8());
+                    match c {
+                        '(' => self.depth += 1,
+                        ')' => self.depth = self.depth.saturating_sub(1),
+                        _ => {}
+                    }
                     if !(c.is_whitespace() || c == '(') {
                         return Some(Token::Other(c));
                     }
@@ -221,9 +232,22 @@ mod tests {
     }
 
     #[test]
+    fn many_binds() {
+        let start = std::time::Instant::now();
+        let names: Vec<_> = (0..60_000).map(|i| format!(":n{i}")).collect();
+        let parsed = parse(&format!("select {} from dual", names.join(",")));
+        assert_eq!((parsed.params, parsed.binds[59_999]), (60_000, 59_999));
+        assert!(start.elapsed().as_millis() < 1000, "{:?}", start.elapsed());
+    }
+
+    #[test]
     fn returned() {
         let parsed = parse("insert into a (b) values (:1) returning id, b into :2, :3");
         assert_eq!((parsed.sent, parsed.binds.len(), parsed.params), (1, 3, 3));
+        let parsed = parse("update a set b = json_value(:1, '$' returning number) where c = :2");
+        assert_eq!((parsed.sent, parsed.binds.len()), (2, 2));
+        let parsed = parse("insert all when f(:1 returning x) = 1 then into a values (:2) select");
+        assert_eq!((parsed.sent, parsed.binds.len()), (2, 2));
         let parsed = parse("insert into returning_x values (:1, :2)");
         assert_eq!((parsed.sent, parsed.binds.len()), (2, 2));
     }

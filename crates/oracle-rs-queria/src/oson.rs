@@ -1,5 +1,6 @@
 //! Oracle's binary form of JSON, from which text is made. Numbers keep every digit.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 
 use crate::buffer::{Input, text};
@@ -23,9 +24,19 @@ struct Document<'a> {
     id_size: usize,
     /// Places count from the object or list that has them.
     relative: bool,
+    /// How many bytes of the values may still be read. Each belongs to one value, so nothing is
+    /// read twice, unless somebody made a document that grows without end.
+    left: Cell<usize>,
+    /// The longest text that can come out of it, as names are repeated.
+    most: usize,
 }
 
 pub fn to_text(data: &[u8]) -> Result<String> {
+    // All of it is here, so nothing more can arrive.
+    read(data).map_err(|e| if let Error::Incomplete = e { bad("it ends early") } else { e })
+}
+
+fn read(data: &[u8]) -> Result<String> {
     const RELATIVE: u16 = 0x1;
     const ID_U32: u16 = 0x8;
     const SCALAR: u16 = 0x10;
@@ -45,7 +56,15 @@ pub fn to_text(data: &[u8]) -> Result<String> {
     let size = |wide: bool, input: &mut Input| -> Result<usize> {
         Ok(if wide { input.u32()? as usize } else { input.u16()?.into() })
     };
-    let mut document = Document { names: Vec::new(), tree: &[], id_size: 1, relative: false };
+    let mut document = Document {
+        names: Vec::new(),
+        tree: &[],
+        id_size: 1,
+        relative: false,
+        left: Cell::new(data.len()),
+        // A member takes three bytes, and its name has up to 255.
+        most: data.len().saturating_mul(256).min(1 << 30),
+    };
     if !has(SCALAR) {
         document.relative = has(RELATIVE);
         let count = if has(ID_U32) {
@@ -72,7 +91,7 @@ pub fn to_text(data: &[u8]) -> Result<String> {
         size(has(TREE_U32), input)?;
     }
     document.tree = &data[data.len() - input.left()..];
-    let mut out = String::with_capacity(data.len() * 2);
+    let mut out = String::with_capacity(data.len());
     document.value(0, &mut out, 0)?;
     Ok(out)
 }
@@ -86,7 +105,7 @@ fn names(
     wide: bool,
     size: usize,
 ) -> Result<Vec<String>> {
-    input.skip(count * length_size)?;
+    input.skip(count.checked_mul(length_size).ok_or(Error::Incomplete)?)?;
     let starts = (0..count)
         .map(|_| Ok(if wide { input.u32()? as usize } else { usize::from(input.u16()?) }));
     let starts = starts.collect::<Result<Vec<_>>>()?;
@@ -107,7 +126,9 @@ struct At<'a> {
 
 impl<'a> At<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8]> {
-        let bytes = self.tree.get(self.at..self.at + count).ok_or_else(|| bad("it ends early"))?;
+        let end = self.at.checked_add(count);
+        let bytes = end.and_then(|end| self.tree.get(self.at..end));
+        let bytes = bytes.ok_or(Error::Incomplete)?;
         self.at += count;
         Ok(bytes)
     }
@@ -125,6 +146,7 @@ impl<'a> Document<'a> {
         let mut at = At { tree: self.tree, at: start };
         let kind = at.number(1)? as u8;
         if kind & 0x80 != 0 {
+            self.used(1, out)?;
             return self.container(kind, start, at, out, depth);
         }
         let quoted = |bytes: &[u8], out: &mut String| -> Result<()> {
@@ -166,7 +188,11 @@ impl<'a> Document<'a> {
                 if !float.is_finite() {
                     return Err(bad(float));
                 }
-                let _ = write!(out, "{float}");
+                // Hundreds of zeros aren't a number for everybody who reads JSON.
+                let _ = match float.abs() {
+                    0.0 | 1e-5..1e16 => write!(out, "{float}"),
+                    _ => write!(out, "{float:e}"),
+                };
             }
             0x3c | 0x7d => date(at.take(7)?, out)?,
             0x39 => date(at.take(11)?, out)?,
@@ -182,6 +208,13 @@ impl<'a> Document<'a> {
             }
             other => return Err(bad(format!("a value of type {other:#x}"))),
         }
+        self.used(at.at - start, out)
+    }
+
+    /// Counts what was read and written.
+    fn used(&self, bytes: usize, out: &str) -> Result<()> {
+        let left = self.left.get().checked_sub(bytes).filter(|_| out.len() <= self.most);
+        self.left.set(left.ok_or_else(|| bad("its values are used several times"))?);
         Ok(())
     }
 
@@ -235,8 +268,8 @@ impl<'a> Document<'a> {
             }
             let place = At { tree: self.tree, at: places }.number(place_size)?;
             places += place_size;
-            let place = if self.relative { start + place } else { place };
-            self.value(place, out, depth + 1)?;
+            let place = place.checked_add(if self.relative { start } else { 0 });
+            self.value(place.ok_or(Error::Incomplete)?, out, depth + 1)?;
         }
         out.push(if is_object { '}' } else { ']' });
         Ok(())
@@ -268,9 +301,33 @@ mod tests {
     fn not_json() {
         assert!(to_text(b"{}").is_err());
         assert!(to_text(&[0xff, b'J', b'Z', 9, 0, 0]).is_err());
+        let mut deep = vec![0xff, b'J', b'Z', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for level in 1..=200_u16 {
+            let [a, b] = (level * 4).to_be_bytes();
+            deep.extend([0xc0, 1, a, b]);
+        }
+        deep.push(0x30);
+        assert!(to_text(&deep).unwrap_err().to_string().contains("too deep"));
+    }
+
+    #[test]
+    fn hostile() {
+        let start = [0xff, b'J', b'Z', 1, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        for length in 0..start.len() {
+            let error = to_text(&start[..length]).unwrap_err();
+            assert!(matches!(error, Error::Data(_)), "{length}: {error:?}");
+        }
         // A list that contains itself.
-        let endless = [0xff, b'J', b'Z', 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0xc0, 1, 0, 0];
-        assert!(to_text(&endless).unwrap_err().to_string().contains("too deep"));
+        let endless = [&start[..], &[0xc0, 1, 0, 0]].concat();
+        assert!(to_text(&endless).unwrap_err().to_string().contains("several times"));
+        // Each list has the next one twice.
+        let mut doubles = start.to_vec();
+        for level in 1..=100_u16 {
+            let [a, b] = (level * 6).to_be_bytes();
+            doubles.extend([0xc0, 2, a, b, a, b]);
+        }
+        doubles.push(0x30);
+        assert!(to_text(&doubles).unwrap_err().to_string().contains("several times"));
     }
 
     #[test]

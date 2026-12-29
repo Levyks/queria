@@ -1,10 +1,9 @@
 //! A driver for Oracle databases, without any of Oracle's own libraries.
 //!
-//! It is the driver [`oracle-rs`](https://github.com/stiang/oracle-rs) by Stian Grytøyr with
-//! its protocol written anew, for the sake of `queria-oracle`. Version 0.1.7 returned at most
-//! 100 rows of a query, closed the connection after every error without telling its number, and
-//! couldn't stop a statement. The names of what is public stayed where they could, and what
-//! wasn't tested here was left out, such as scrollable cursors, objects and vectors.
+//! It is made from [`oracle-rs`](https://github.com/stiang/oracle-rs) by Stian Grytøyr for
+//! `queria-oracle`, with the part that speaks to the server written anew. The names of what is
+//! public stayed where they could. What Queria has no use for was left out, such as scrollable
+//! cursors, objects and vectors.
 //!
 //! It is tested with Oracle 21 and 23. The protocol it speaks exists since 12.1.
 
@@ -19,6 +18,8 @@ mod handshake;
 mod lob;
 mod number;
 mod oson;
+#[cfg(test)]
+mod recorded;
 mod reply;
 mod request;
 mod statement;

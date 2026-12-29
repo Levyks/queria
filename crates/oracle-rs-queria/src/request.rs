@@ -102,7 +102,6 @@ impl Execute<'_> {
         ] {
             options |= if wanted { option } else { 0 };
         }
-        const IMPLICIT_RESULTS: u32 = 0x8000;
         const MOST_LONG: u32 = 0x7fff_ffff;
 
         out.number(options);
@@ -135,8 +134,7 @@ impl Execute<'_> {
         out.zeros(5);
         out.number(u32::from(self.is_query()));
         out.zeros(1);
-        out.number(if self.define.is_some() { 0 } else { IMPLICIT_RESULTS });
-        out.zeros(3);
+        out.zeros(4);
 
         for column in defines {
             let ty = Declared { ty: column.oracle_type, size: column.size };
@@ -176,7 +174,7 @@ impl Execute<'_> {
             out.u8(message::ROW_DATA);
             for long in [false, true] {
                 for param in sent.iter().filter(|param| is_long(**param) == long) {
-                    write_value(out, &row[*param])?;
+                    write_value(out, &row[*param], self.declared[*param].ty)?;
                 }
             }
         }
@@ -217,14 +215,13 @@ fn declare(
     }
 }
 
-fn write_value(out: &mut Output, value: &Value) -> Result<()> {
+fn write_value(out: &mut Output, value: &Value, ty: OracleType) -> Result<()> {
     match value {
-        Value::Null => out.u8(0),
         // It has two bytes elsewhere.
-        Value::NullOf(OracleType::Boolean) | Value::Out(OracleType::Boolean, _) => {
+        Value::Null | Value::NullOf(_) | Value::Out(..) if ty == OracleType::Boolean => {
             out.raw(&[0xfd, 1]);
         }
-        Value::NullOf(_) | Value::Out(..) => out.u8(0),
+        Value::Null | Value::NullOf(_) | Value::Out(..) => out.u8(0),
         Value::String(text) => out.bytes(text.as_bytes()),
         Value::Bytes(bytes) => out.bytes(bytes),
         Value::Integer(number) => out.bytes(crate::Number::from(*number).as_bytes()),
@@ -232,11 +229,12 @@ fn write_value(out: &mut Output, value: &Value) -> Result<()> {
         Value::Float(number) => out.bytes(&float_bytes(*number)),
         Value::Boolean(true) => out.bytes(&[1, 1]),
         Value::Boolean(false) => out.bytes(&[0]),
-        Value::Date(date) => out.bytes(&date.date_bytes()),
+        Value::Date(date) => {
+            date.check()?;
+            out.bytes(&date.date_bytes());
+        }
         Value::Timestamp(date) => {
-            if date.nanosecond > 999_999_999 {
-                return Err(Error::Data(format!("{date} has too many nanoseconds")));
-            }
+            date.check()?;
             let mut bytes = date.date_bytes().to_vec();
             bytes.extend(date.nanosecond.to_be_bytes());
             if date.zone.is_some() {
@@ -244,7 +242,7 @@ fn write_value(out: &mut Output, value: &Value) -> Result<()> {
             }
             out.bytes(&bytes);
         }
-        Value::Interval(interval) => out.bytes(&interval.to_bytes()),
+        Value::Interval(interval) => out.bytes(&interval.to_bytes()?),
         Value::Lob(lob) => {
             out.size(lob.locator.len());
             out.bytes(&lob.locator);
@@ -254,9 +252,13 @@ fn write_value(out: &mut Output, value: &Value) -> Result<()> {
 }
 
 /// The bytes sort as the numbers do: the sign is the other way round, and negative numbers
-/// have every bit changed.
+/// have every bit changed. Oracle compares them as they are, so what is equal needs one form.
 fn float_bytes(number: f64) -> [u8; 8] {
-    let bits = number.to_bits();
+    let bits = match number {
+        0.0 => 0.0_f64.to_bits(),
+        n if n.is_nan() => 0x7ff8 << 48,
+        n => n.to_bits(),
+    };
     let bits = if bits >> 63 == 0 { bits | 1 << 63 } else { !bits };
     bits.to_be_bytes()
 }
@@ -279,7 +281,9 @@ mod tests {
 
     #[test]
     fn floats() {
-        for number in [0.0, -0.0, 1.5, -1.5, f64::MAX, f64::MIN_POSITIVE, f64::NEG_INFINITY] {
+        assert_eq!(float_bytes(-0.0), float_bytes(0.0));
+        assert_eq!(float_bytes(-f64::NAN), [0xff, 0xf8, 0, 0, 0, 0, 0, 0]);
+        for number in [0.0, 1.5, -1.5, f64::MAX, f64::MIN_POSITIVE, f64::NEG_INFINITY] {
             let back = read_float(&float_bytes(number)).unwrap();
             assert_eq!(back.to_bits(), number.to_bits());
         }

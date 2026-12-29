@@ -42,8 +42,8 @@ pub(crate) fn offset(zone: &str) -> Option<i16> {
         return Some(0);
     }
     let (hours, minutes) = zone.split_once(':')?;
-    let total = hours.trim_start_matches(['+', '-']).parse::<i16>().ok()? * 60;
-    let total = total.checked_add(minutes.parse().ok()?)?;
+    let part = |text: &str, most| text.parse::<i16>().ok().filter(|n| (0..most).contains(n));
+    let total = part(hours.trim_start_matches(['+', '-']), 16)? * 60 + part(minutes, 60)?;
     Some(if hours.starts_with('-') { -total } else { total })
 }
 
@@ -65,7 +65,10 @@ impl DateTime {
         };
         if !(1..=12).contains(&month)
             || !(1..=31).contains(&day)
-            || hour.min(minute).min(second) == 0
+            || !(1..=24).contains(&hour)
+            || !(1..=60).contains(&minute)
+            || !(1..=60).contains(&second)
+            || nanosecond > 999_999_999
         {
             return Err(bad());
         }
@@ -79,6 +82,21 @@ impl DateTime {
             nanosecond,
             zone,
         })
+    }
+
+    /// The server takes any numbers for these fields, and can't make sense of them later.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        const MOST_OFFSET: u16 = 16 * 60;
+        let exists = (-4712..=9999).contains(&self.year)
+            && self.year != 0
+            && (1..=12).contains(&self.month)
+            && (1..=month_length(self.year, self.month)).contains(&self.day)
+            && self.hour < 24
+            && self.minute < 60
+            && self.second < 60
+            && self.nanosecond < 1_000_000_000
+            && !matches!(self.zone, Some(Zone::Offset(n)) if n.unsigned_abs() >= MOST_OFFSET);
+        if exists { Ok(()) } else { Err(Error::Data(format!("there is no time {self}"))) }
     }
 
     /// To what it was some minutes earlier, less than a day.
@@ -143,11 +161,11 @@ impl fmt::Display for DateTime {
     }
 }
 
-/// An `INTERVAL DAY TO SECOND`. Both parts are negative in a negative one.
+/// An `INTERVAL DAY TO SECOND`, which is the sum of both parts. In one that arrives, the
+/// nanoseconds are less than a day, and both parts are negative in a negative one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Interval {
     pub days: i32,
-    /// Less than a day.
     pub nanoseconds: i64,
 }
 
@@ -166,14 +184,20 @@ impl Interval {
         }
     }
 
-    pub(crate) fn to_bytes(self) -> [u8; 11] {
+    pub(crate) fn to_bytes(self) -> Result<[u8; 11], Error> {
+        const DAY: i128 = 86_400 * 1_000_000_000;
+        const MOST_DAYS: i64 = 999_999_999;
+        let all = i128::from(self.days) * DAY + i128::from(self.nanoseconds);
+        let (days, nanoseconds) = ((all / DAY) as i64, (all % DAY) as i64);
+        if days.abs() > MOST_DAYS {
+            return Err(Error::Data(format!("an interval can't have {days} days")));
+        }
         let long = |number: i64| ((number + Self::ZERO) as u32).to_be_bytes();
-        let part = |unit: i64, most: i64| {
-            (self.nanoseconds / 1_000_000_000 / unit % most + Self::PART) as u8
-        };
-        let [a, b, c, d] = long(self.days.into());
-        let [e, f, g, h] = long(self.nanoseconds % 1_000_000_000);
-        [a, b, c, d, part(3600, 24), part(60, 60), part(1, 60), e, f, g, h]
+        let part =
+            |unit: i64, most: i64| (nanoseconds / 1_000_000_000 / unit % most + Self::PART) as u8;
+        let [a, b, c, d] = long(days);
+        let [e, f, g, h] = long(nanoseconds % 1_000_000_000);
+        Ok([a, b, c, d, part(3600, 24), part(60, 60), part(1, 60), e, f, g, h])
     }
 }
 
@@ -200,6 +224,7 @@ mod tests {
         assert_eq!(offset("-00:30"), Some(-30));
         assert_eq!(offset("UTC"), Some(0));
         assert_eq!(offset("Europe/Warsaw"), None);
+        assert_eq!(offset("+999:00"), None);
         let back = |text: [i16; 5], minutes| {
             let [year, month, day, hour, minute] = text;
             let (month, day, hour, minute) = (month as u8, day as u8, hour as u8, minute as u8);
@@ -225,7 +250,7 @@ mod tests {
         ] {
             let interval = Interval { days, nanoseconds };
             assert_eq!(interval.to_string(), text);
-            assert_eq!(Interval::from_bytes(interval.to_bytes()), interval);
+            assert_eq!(Interval::from_bytes(interval.to_bytes().unwrap()), interval);
         }
     }
 

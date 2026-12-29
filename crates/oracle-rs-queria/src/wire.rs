@@ -12,6 +12,8 @@ use crate::buffer::Input;
 use crate::error::{Error, Result};
 
 const HEADER: usize = 8;
+/// Longer packets don't exist.
+const LONGEST: usize = 2_097_152;
 
 pub mod packet {
     pub const CONNECT: u8 = 1;
@@ -112,7 +114,7 @@ impl Wire {
     /// What both sides agreed on.
     pub fn accepted(&mut self, long_lengths: bool, size: usize) {
         self.long_lengths = long_lengths;
-        self.size = size.max(512);
+        self.size = size.clamp(512, LONGEST);
     }
 
     fn header(&self, out: &mut Vec<u8>, kind: u8, length: usize) {
@@ -171,8 +173,8 @@ impl Wire {
         } else {
             u16::from_be_bytes([a, b]).into()
         };
-        if length < HEADER {
-            return Err(Error::Protocol("a packet is shorter than its header".to_owned()));
+        if !(HEADER..=LONGEST).contains(&length) {
+            return Err(Error::Protocol(format!("a packet of {length} bytes")));
         }
         self.fill(length).await?;
         let payload = self.partial.split_off(HEADER);

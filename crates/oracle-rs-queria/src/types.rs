@@ -1,4 +1,5 @@
-//! The table of data types that both sides exchange when connecting.
+//! The table of data types that both sides exchange when connecting. It comes from
+//! python-oracledb, by way of oracle-rs; see the file `NOTICE`.
 
 use crate::buffer::Output;
 

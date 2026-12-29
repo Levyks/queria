@@ -75,8 +75,8 @@ impl Capabilities {
             (26, 0x04),
             (27, 1),
             (34, 12),
-            // Large chunks, and results of PL/SQL blocks.
-            (37, 0x10 | 0x20 | 0x80 | 0x08),
+            // Large chunks. A block that returns the rows of a cursor is an error of its own.
+            (37, 0x20 | 0x80 | 0x08),
             (39, 8),
             (40, 0x04 | 0x40),
             (42, 0x01 | 0x04),

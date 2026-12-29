@@ -14,14 +14,11 @@ pub enum Error {
     },
     /// The connection string or the configuration can't be used.
     Config(String),
-    /// The password was accepted, but the server couldn't prove that it knows it too.
+    /// The server couldn't prove that it knows the password too, or keeps it in a strange way.
     Authentication(String),
     /// The connection is closed, or a call on it was cancelled halfway.
     Closed,
     Timeout,
-    /// The columns of a query with LOBs aren't the ones from the last time it ran, because
-    /// somebody changed a table. The connection is closed, and the query works on another.
-    Outdated,
     Io(io::Error),
     /// The server sent something that this driver doesn't understand. The connection is
     /// closed then.
@@ -31,6 +28,10 @@ pub enum Error {
     /// Used inside the driver: more of a response has to arrive.
     #[doc(hidden)]
     Incomplete,
+    /// Used inside the driver: the columns of a query with LOBs aren't the ones from the last time
+    /// it ran, because somebody changed a table.
+    #[doc(hidden)]
+    Outdated,
 }
 
 /// An error of the database, such as `ORA-00001`.

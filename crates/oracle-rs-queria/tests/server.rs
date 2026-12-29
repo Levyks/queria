@@ -1,43 +1,12 @@
 //! Needs a server in QUERIA_ORACLE_URL, such as `oracle://system:secret@127.0.0.1:1521/FREEPDB1`.
 //! Nothing stays behind.
 
-use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
+
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
+use common::{config, connect, with_table};
 use oracle_rs::*;
-
-fn config() -> Config {
-    let url = std::env::var("QUERIA_ORACLE_URL").expect("QUERIA_ORACLE_URL");
-    let (login, address) = url.trim_start_matches("oracle://").split_once('@').unwrap();
-    let (user, password) = login.split_once(':').unwrap();
-    let config: Config = address.split('?').next().unwrap().parse().unwrap();
-    config.credentials(user, password).session("TIME_ZONE", "+00:00")
-}
-
-async fn connect() -> Connection {
-    Connection::connect_with_config(config()).await.unwrap()
-}
-
-/// Runs a test with a table of its own, which is dropped also after a failure.
-async fn with_table(
-    connection: Connection,
-    columns: &str,
-    test: impl AsyncFnOnce(Connection, String),
-) {
-    static NUMBER: AtomicU32 = AtomicU32::new(0);
-    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-    let name = format!("queria_driver_{}_{number}", std::process::id());
-    let sql = format!("CREATE TABLE {name} ({columns})");
-    connection.execute(&sql, &[]).await.unwrap();
-    let result = AssertUnwindSafe(test(connection, name.clone())).catch_unwind().await;
-    let connection = connect().await;
-    // The server may not have noticed yet that the test's connection is gone.
-    connection.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 30", &[]).await.unwrap();
-    connection.execute(&format!("DROP TABLE {name} PURGE"), &[]).await.unwrap();
-    result.unwrap_or_else(|panic| resume_unwind(panic));
-}
 
 fn number(ty: OracleType) -> Value {
     Value::Out(ty, 22)

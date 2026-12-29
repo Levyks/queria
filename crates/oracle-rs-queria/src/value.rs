@@ -28,7 +28,6 @@ pub enum OracleType {
     TimestampTz = 181,
     IntervalYm = 182,
     IntervalDs = 183,
-    Urowid = 208,
     TimestampLtz = 231,
     /// Since Oracle 23.
     Boolean = 252,
@@ -56,7 +55,6 @@ impl OracleType {
             TimestampTz,
             IntervalYm,
             IntervalDs,
-            Urowid,
             TimestampLtz,
             Boolean,
         ];
@@ -67,6 +65,25 @@ impl OracleType {
     pub(crate) fn is_text(self) -> bool {
         use OracleType::*;
         matches!(self, Varchar | Char | Long | Clob)
+    }
+
+    /// Whether a statement can fill a place of this type.
+    pub(crate) fn can_be_filled(self) -> bool {
+        use OracleType::*;
+        matches!(
+            self,
+            Varchar
+                | Number
+                | Date
+                | Raw
+                | BinaryDouble
+                | Clob
+                | Blob
+                | Timestamp
+                | TimestampTz
+                | IntervalDs
+                | Boolean
+        )
     }
 
     pub fn is_lob(self) -> bool {
@@ -99,7 +116,8 @@ pub enum Value {
     Interval(Interval),
     Lob(Lob),
     /// Only as a parameter: a place that the statement fills, of a type and with the most
-    /// bytes it may have. For `RETURNING ... INTO`, and for blocks.
+    /// bytes it may have. For `RETURNING ... INTO`, and for the `OUT` parameters of blocks. One
+    /// that is `IN OUT` needs two parameters.
     Out(OracleType, u32),
 }
 
@@ -111,6 +129,9 @@ pub struct Declared {
 }
 
 impl Declared {
+    /// NULL is a text unless something else is known.
+    pub const NULL: Declared = Declared { ty: OracleType::Varchar, size: 32 };
+
     /// Whether values of `other` can be sent after declaring this.
     pub fn covers(self, other: Declared) -> bool {
         self.ty == other.ty && self.size >= other.size
@@ -194,8 +215,9 @@ fn fixed_size(ty: OracleType) -> Option<u32> {
     })
 }
 
-/// Finds one declaration for the values of a parameter in every row of a batch.
-pub fn declare(rows: &[Vec<Value>], index: usize) -> Result<Declared> {
+/// Finds one declaration for the values of a parameter in every row of a batch. `None` if all of
+/// them are NULL and don't say of what type.
+pub fn declare(rows: &[Vec<Value>], index: usize) -> Result<Option<Declared>> {
     let mut declared: Option<Declared> = None;
     for value in rows.iter().filter_map(|row| row.get(index)?.declared()) {
         match &mut declared {
@@ -211,7 +233,7 @@ pub fn declare(rows: &[Vec<Value>], index: usize) -> Result<Declared> {
             }
         }
     }
-    Ok(declared.unwrap_or(Declared { ty: OracleType::Varchar, size: 32 }))
+    Ok(declared)
 }
 
 macro_rules! from {

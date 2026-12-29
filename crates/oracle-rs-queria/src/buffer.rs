@@ -81,7 +81,7 @@ impl Input {
             return Err(Error::Protocol(format!("a number can't have {bytes} bytes")));
         }
         let number = self.take(bytes)?.iter().fold(0, |sum, b| (sum << 8) | i64::from(*b));
-        Ok(if length & 0x80 == 0 { number } else { -number })
+        Ok(if length & 0x80 == 0 { number } else { number.wrapping_neg() })
     }
 
     pub fn number(&mut self) -> Result<u64> {

@@ -40,11 +40,17 @@ pub enum Asked {
     Nothing,
     /// The names and values for logging in.
     LogIn,
-    Rows,
-    /// Places to fill, and whether a statement fills each once for every row it changed.
-    Outputs {
+    /// Rows, but not more than this.
+    Rows {
+        most: u32,
+    },
+    /// The rows that a statement changed, of which it puts something into each place.
+    Returned(Vec<ColumnInfo>),
+    /// What a block puts into its places. `filled` has the number of each parameter, in the order
+    /// that the block has them, and whether it is one of them.
+    Filled {
         places: Vec<ColumnInfo>,
-        returning: bool,
+        filled: Vec<(usize, bool)>,
     },
     Lob {
         operation: Operation,
@@ -142,7 +148,10 @@ impl Response for Reply {
 
 impl Reply {
     pub fn new(caps: Capabilities, asked: Asked, columns: Arc<[ColumnInfo]>) -> Self {
-        let places = if let Asked::Outputs { places, .. } = &asked { places.len() } else { 0 };
+        let places = match &asked {
+            Asked::Returned(places) | Asked::Filled { places, .. } => places.len(),
+            _ => 0,
+        };
         Reply {
             caps,
             asked,
@@ -231,7 +240,7 @@ impl Reply {
         match &self.asked {
             Asked::LogIn => {
                 let count = input.size()?;
-                let mut pairs = Vec::with_capacity(count);
+                let mut pairs = Vec::new();
                 for _ in 0..count {
                     let (name, value) = (input.sized_text()?, input.sized_text()?);
                     pairs.push((name, value, input.number()? as u32));
@@ -260,24 +269,27 @@ impl Reply {
     fn io_vector(&mut self, input: &mut Input) -> Result<()> {
         input.skip(1)?;
         let count = input.size()?;
-        let count = count + input.size()? * 256;
+        let count = input.size()?.saturating_mul(256).saturating_add(count);
         input.skip_numbers(2)?;
         for _ in 0..2 {
             let length = input.size()?;
             input.skip(length)?;
         }
-        const INPUT: u8 = 32;
         let directions = input.take(count)?;
-        if !matches!(self.asked, Asked::Outputs { returning: true, .. }) {
-            // The places are among the parameters in this order.
-            let filled = directions.iter().filter(|direction| **direction != INPUT).count();
-            if filled != self.outputs.len() {
-                let message = format!(
-                    "the statement fills {filled} of its parameters, not {}",
-                    self.outputs.len()
-                );
-                return Err(Error::Data(message));
-            }
+        let Asked::Filled { filled, .. } = &self.asked else { return Ok(()) };
+        if directions.len() != filled.len() {
+            return Err(Error::Protocol(format!("{count} parameters of {}", filled.len())));
+        }
+        const INPUT: u8 = 32;
+        const OUTPUT: u8 = 16;
+        for (direction, (number, filled)) in directions.iter().zip(filled) {
+            let problem = match (*direction, filled) {
+                (INPUT, false) | (OUTPUT, true) => continue,
+                (INPUT, true) => "is read by the block, but a `Value::Out` has no value",
+                (OUTPUT, false) => "is filled by the block, which needs a `Value::Out`",
+                _ => "is IN OUT for the block, which needs two parameters: one for each way",
+            };
+            return Err(Error::Data(format!("parameter {number} {problem}")));
         }
         Ok(())
     }
@@ -308,7 +320,7 @@ impl Reply {
     fn row(&mut self, input: &mut Input) -> Result<()> {
         let mut row = self.row.take().unwrap_or_default();
         let result = match self.asked {
-            Asked::Outputs { .. } => self.output_values(&mut row, input),
+            Asked::Returned(_) | Asked::Filled { .. } => self.output_values(&mut row, input),
             _ => self.column_values(&mut row, input),
         };
         if result.is_err() {
@@ -318,24 +330,25 @@ impl Reply {
     }
 
     fn column_values(&mut self, row: &mut PartialRow, input: &mut Input) -> Result<()> {
+        let most = if let Asked::Rows { most } = self.asked { most } else { 0 };
+        if self.rows.len() >= most as usize {
+            return Err(Error::Protocol(format!("more than {most} rows")));
+        }
         let columns = Arc::clone(&self.columns);
         while let Some(column) = columns.get(row.values.len()) {
             let index = row.values.len();
             let bit =
                 |bits: &Vec<u8>| bits.get(index / 8).is_none_or(|b| b >> (index % 8) & 1 == 1);
             let value = if self.changed.as_ref().is_none_or(bit) {
-                let value = match row.value.take() {
-                    Some(value) => value,
-                    None => self.value(column, true, input)?,
-                };
-                if matches!(column.oracle_type, OracleType::Long | OracleType::LongRaw)
-                    && let Err(e) = input.skip_numbers(2)
-                {
-                    // Its indicator and a code are still missing.
-                    row.value = Some(value);
-                    return Err(e);
+                if row.value.is_none() {
+                    row.value = Some(self.value(column, true, input)?);
+                    input.mark();
                 }
-                value
+                if matches!(column.oracle_type, OracleType::Long | OracleType::LongRaw) {
+                    // Its indicator and a code.
+                    input.skip_numbers(2)?;
+                }
+                row.value.take().unwrap_or(Value::Null)
             } else {
                 let before = self.rows.last().or(self.before.as_ref());
                 let before = before.and_then(|row| row.values.get(index));
@@ -352,8 +365,11 @@ impl Reply {
     }
 
     fn output_values(&mut self, row: &mut PartialRow, input: &mut Input) -> Result<()> {
-        let Asked::Outputs { places, returning } = &self.asked else { return Ok(()) };
-        let (places, returning) = (places.clone(), *returning);
+        let (places, returning) = match &self.asked {
+            Asked::Returned(places) => (places.clone(), true),
+            Asked::Filled { places, .. } => (places.clone(), false),
+            _ => return Ok(()),
+        };
         while let Some(place) = places.get(row.values.len()) {
             let place_index = row.values.len();
             let mut left = match row.left {
@@ -364,25 +380,20 @@ impl Reply {
             row.left = Some(left);
             input.mark();
             while left > 0 {
-                let value = match row.value.take() {
-                    Some(value) => value,
-                    None => self.value(place, false, input)?,
-                };
-                match input.signed() {
-                    Err(e) => {
-                        row.value = Some(value);
-                        return Err(e);
-                    }
-                    Ok(0) => {}
-                    // A Boolean says like this that it is NULL.
-                    Ok(..0) => {}
-                    Ok(size) => {
-                        let message =
-                            format!("a value of {size} bytes doesn't fit in {} bytes", place.size);
-                        return Err(Error::Data(message));
-                    }
+                if row.value.is_none() {
+                    row.value = Some(self.value(place, false, input)?);
+                    input.mark();
                 }
+                let size = input.signed()?;
                 input.mark();
+                let value = row.value.take().unwrap_or(Value::Null);
+                if size > 0 {
+                    let most = place.size;
+                    let message = format!("a value of {size} bytes doesn't fit in {most} bytes");
+                    return Err(Error::Data(message));
+                }
+                // This is how a Boolean says that it is NULL.
+                let value = if size < 0 { Value::Null } else { value };
                 self.outputs[place_index].push(value);
                 left -= 1;
                 row.left = Some(left);
@@ -401,7 +412,7 @@ impl Reply {
         if ty.is_lob() {
             return self.lob_value(column, input);
         }
-        if column.size == 0 && !matches!(ty, Long | LongRaw | Urowid) {
+        if column.size == 0 && !matches!(ty, Long | LongRaw) {
             return Ok(Value::Null);
         }
         if ty == Rowid && fetches {
@@ -605,7 +616,7 @@ fn describe(input: &mut Input, caps: &Capabilities) -> Result<Vec<ColumnInfo>> {
     if count > 0 {
         input.skip(1)?;
     }
-    let mut columns = Vec::with_capacity(count);
+    let mut columns = Vec::new();
     for _ in 0..count {
         columns.push(column(input, caps)?);
     }
@@ -661,6 +672,8 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
             102 => "REF CURSOR".to_owned(),
             114 => "BFILE".to_owned(),
             127 => "VECTOR".to_owned(),
+            // Also the `ROWID` of a table that is organized as an index.
+            208 => "UROWID".to_owned(),
             other => format!("number {other}"),
         };
         let message = format!(
@@ -674,12 +687,11 @@ fn column(input: &mut Input, caps: &Capabilities) -> Result<ColumnInfo> {
 fn decode(column: &ColumnInfo, bytes: &[u8], caps: &Capabilities) -> Result<Value> {
     use OracleType::{
         BinaryDouble, BinaryFloat, BinaryInteger, Blob, Boolean, Char, Clob, Date, IntervalDs,
-        IntervalYm, Json, Long, LongRaw, Raw, Rowid, Timestamp, TimestampLtz, TimestampTz, Urowid,
-        Varchar,
+        IntervalYm, Json, Long, LongRaw, Raw, Rowid, Timestamp, TimestampLtz, TimestampTz, Varchar,
     };
 
     Ok(match column.oracle_type {
-        Varchar | Char | Long | Urowid | Rowid | Clob => {
+        Varchar | Char | Long | Rowid | Clob => {
             if column.national && caps.national_utf16 {
                 return utf16(bytes).map(Value::String);
             }

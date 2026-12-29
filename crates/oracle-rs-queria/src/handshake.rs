@@ -1,5 +1,8 @@
 //! Connecting and logging in.
 
+use std::time::Duration;
+
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 
 use crate::buffer::{Input, Output, text};
@@ -21,6 +24,9 @@ const NEWEST: u16 = 319;
 async fn open(config: &Config, host: &str, port: u16) -> Result<Wire> {
     let stream = TcpStream::connect((host, port)).await?;
     stream.set_nodelay(true)?;
+    // A server that vanished while it worked on something would be waited for without end.
+    let alive = TcpKeepalive::new().with_time(Duration::from_secs(60));
+    SockRef::from(&stream).set_tcp_keepalive(&alive)?;
     encrypt(config, stream).await
 }
 
@@ -73,28 +79,10 @@ async fn find(config: &Config) -> Result<Wire> {
         let mut input = Input::new(payload);
         match kind {
             packet::ACCEPT => {
-                let version = input.u16()?;
-                if version < OLDEST {
-                    let message = "the server is older than Oracle 12.1".to_owned();
-                    return Err(Error::Refused { code: None, message });
-                }
-                input.skip(12)?;
-                if input.u8()? & 0x10 != 0 {
-                    let message = "the server insists on Oracle's own encryption, which this \
-                                   driver doesn't have; TLS works";
-                    return Err(Error::Refused { code: Some(12660), message: message.to_owned() });
-                }
-                input.skip(9)?;
-                wire.accepted(true, input.u32()? as usize);
+                wire.accepted(true, accepted(&mut input)?);
                 return Ok(wire);
             }
-            packet::REFUSE => {
-                input.skip(2)?;
-                let length = input.u16()?;
-                let message = String::from_utf8_lossy(input.take(length.into())?).into_owned();
-                let code = value_of(&message, "ERR").and_then(|code| code.parse().ok());
-                return Err(Error::Refused { code, message: explain(code, message) });
-            }
+            packet::REFUSE => return Err(refused(&mut input)?),
             packet::REDIRECT => {
                 let length = usize::from(input.u16()?);
                 if input.left() < length {
@@ -116,6 +104,32 @@ async fn find(config: &Config) -> Result<Wire> {
         }
     }
     Err(Error::Protocol("too many redirects".to_owned()))
+}
+
+/// Reads how large packets may be, if this driver can go on.
+pub fn accepted(input: &mut Input) -> Result<usize> {
+    let version = input.u16()?;
+    if version < OLDEST {
+        let message = "the server is older than Oracle 12.1".to_owned();
+        return Err(Error::Refused { code: None, message });
+    }
+    input.skip(12)?;
+    if input.u8()? & 0x10 != 0 {
+        let message = "the server insists on Oracle's own encryption, which this driver doesn't \
+                       have; TLS works";
+        return Err(Error::Refused { code: Some(12660), message: message.to_owned() });
+    }
+    input.skip(9)?;
+    Ok(input.u32()? as usize)
+}
+
+/// Reads why the server refused the connection.
+pub fn refused(input: &mut Input) -> Result<Error> {
+    input.skip(2)?;
+    let length = input.u16()?;
+    let message = String::from_utf8_lossy(input.take(length.into())?).into_owned();
+    let code = value_of(&message, "ERR").and_then(|code| code.parse().ok());
+    Ok(Error::Refused { code, message: explain(code, message) })
 }
 
 async fn ask(mut wire: Wire, config: &Config, descriptor: &str) -> Result<(Wire, Packet)> {
@@ -161,6 +175,41 @@ fn explain(code: Option<u32>, message: String) -> String {
     format!("{what}: ORA-{:05}", code.unwrap_or_default())
 }
 
+/// Reads what the server says about itself.
+pub fn protocol(input: &mut Input) -> Result<Capabilities> {
+    if input.u8()? != message::PROTOCOL {
+        return Err(Error::Protocol("no answer about the protocol".to_owned()));
+    }
+    input.skip(2)?;
+    while input.u8()? != 0 {
+        // Its name for the system it runs on.
+    }
+    input.skip(3)?;
+    let count = input.u16_le()?;
+    input.skip(usize::from(count) * 5)?;
+    let length = input.u16()?;
+    let sets = input.take(length.into())?;
+    let at = |i: usize| sets.get(i).copied().unwrap_or_default();
+    let place = 6 + usize::from(at(5)) + usize::from(at(6)) + 3;
+    let national = u16::from_be_bytes([at(place), at(place + 1)]);
+    let compile_time = input.bytes()?.unwrap_or_default();
+    input.bytes()?;
+    Ok(Capabilities::new(&compile_time, national))
+}
+
+/// Reads which types the server knows, which says nothing new.
+pub fn data_types(input: &mut Input) -> Result<()> {
+    if input.u8()? != message::DATA_TYPES {
+        return Err(Error::Protocol("no answer about data types".to_owned()));
+    }
+    while input.u16()? != 0 {
+        if input.u16()? != 0 {
+            input.skip(4)?;
+        }
+    }
+    Ok(())
+}
+
 /// Agrees on what both sides can do.
 async fn negotiate(wire: &mut Wire) -> Result<Capabilities> {
     let mut out = Output::default();
@@ -170,24 +219,7 @@ async fn negotiate(wire: &mut Wire) -> Result<Capabilities> {
     wire.send(&out.0).await?;
     let mut found = None;
     wire.receive(&mut |input: &mut Input| -> Result<()> {
-        if input.u8()? != message::PROTOCOL {
-            return Err(Error::Protocol("no answer about the protocol".to_owned()));
-        }
-        input.skip(2)?;
-        while input.u8()? != 0 {
-            // Its name for the system it runs on.
-        }
-        input.skip(3)?;
-        let count = input.u16_le()?;
-        input.skip(usize::from(count) * 5)?;
-        let length = input.u16()?;
-        let sets = input.take(length.into())?;
-        let at = |i: usize| sets.get(i).copied().unwrap_or_default();
-        let place = 6 + usize::from(at(5)) + usize::from(at(6)) + 3;
-        let national = u16::from_be_bytes([at(place), at(place + 1)]);
-        let compile_time = input.bytes()?.unwrap_or_default();
-        input.bytes()?;
-        found = Some(Capabilities::new(&compile_time, national));
+        found = Some(protocol(input)?);
         Ok(())
     })
     .await?;
@@ -203,18 +235,7 @@ async fn negotiate(wire: &mut Wire) -> Result<Capabilities> {
     out.bytes(&Capabilities::RUN_TIME);
     types::write(&mut out);
     wire.send(&out.0).await?;
-    wire.receive(&mut |input: &mut Input| -> Result<()> {
-        if input.u8()? != message::DATA_TYPES {
-            return Err(Error::Protocol("no answer about data types".to_owned()));
-        }
-        while input.u16()? != 0 {
-            if input.u16()? != 0 {
-                input.skip(4)?;
-            }
-        }
-        Ok(())
-    })
-    .await?;
+    wire.receive(&mut data_types).await?;
     Ok(caps)
 }
 
@@ -316,10 +337,9 @@ async fn log_in(wire: &mut Wire, caps: Capabilities, config: &Config) -> Result<
         pairs.push(("AUTH_ALTER_SESSION", &session, 1));
     }
     let last = log_in_step(wire, caps, function::LOG_IN, &user, &pairs).await?;
-    match last.iter().find(|(name, ..)| name == "AUTH_SVR_RESPONSE") {
-        Some((_, response, _)) => answer.check(response),
-        None => Ok(()),
-    }
+    let response = last.iter().find(|(name, ..)| name == "AUTH_SVR_RESPONSE");
+    // Without it, this may be anybody who wants to be told what the program saves.
+    answer.check(response.map_or("", |(_, response, _)| response))
 }
 
 pub async fn connect(config: &Config) -> Result<(Wire, Capabilities)> {
@@ -330,4 +350,47 @@ pub async fn connect(config: &Config) -> Result<(Wire, Capabilities)> {
         Ok((wire, caps))
     };
     tokio::time::timeout(config.connect_timeout, work).await.map_err(|_| Error::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Answers the two messages of a login with these names and values.
+    async fn answer(listener: TcpListener, answers: [Vec<(&'static str, String, u32)>; 2]) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut wire = Wire::new(Box::new(stream));
+        for pairs in answers {
+            wire.receive_packet().await.unwrap();
+            let mut out = Output::default();
+            out.u8(message::PARAMETER);
+            out.size(pairs.len());
+            pairs.iter().for_each(|(name, value, flag)| out.pair(name, value, *flag));
+            out.u8(message::STATUS);
+            out.zeros(2);
+            wire.send(&out.0).await.unwrap();
+        }
+    }
+
+    /// Whoever answers has to know the password too.
+    #[tokio::test]
+    async fn servers_that_prove_nothing() {
+        let config = Config::new("127.0.0.1", 1, "x", "scott", "tiger");
+        for proof in [None, Some(String::new()), Some("00".repeat(48)), Some("nothing".into())] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let first = vec![
+                ("AUTH_SESSKEY", "5A".repeat(48), 0),
+                ("AUTH_VFR_DATA", "00112233445566778899".to_owned(), 0x1b25),
+            ];
+            let last = proof.clone().map(|proof| ("AUTH_SVR_RESPONSE", proof, 0));
+            let server = tokio::spawn(answer(listener, [first, last.into_iter().collect()]));
+            let mut wire = Wire::new(Box::new(stream));
+            let result = log_in(&mut wire, Capabilities::new(&[], 0), &config).await;
+            assert!(matches!(result, Err(Error::Authentication(_))), "{proof:?}: {result:?}");
+            server.await.unwrap();
+        }
+    }
 }

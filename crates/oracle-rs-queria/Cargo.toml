@@ -5,11 +5,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 homepage.workspace = true
 repository.workspace = true
 keywords = ["oracle", "database", "driver", "async", "tns"]
 categories = ["database", "asynchronous"]
-include = ["src/**", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**", "README.md", "NOTICE", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "oracle_rs"
@@ -29,6 +30,7 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 sha1 = "0.10"
 sha2 = "0.10"
+socket2 = "0.6"
 tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 webpki-roots = { version = "1", optional = true }

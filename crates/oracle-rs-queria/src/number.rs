@@ -165,7 +165,7 @@ impl FromStr for Number {
             [] => 0,
             [_, number @ ..] => {
                 let number = std::str::from_utf8(number).ok().and_then(|n| n.parse().ok());
-                number.filter(|n: &i32| n.abs() < 1000).ok_or_else(bad)?
+                number.filter(|n: &i32| n.unsigned_abs() < 1000).ok_or_else(bad)?
             }
         };
         let mut digits = Vec::with_capacity(mantissa.len());
@@ -286,7 +286,9 @@ mod tests {
     #[test]
     fn what_no_number_can_hold() {
         let long = format!("1.{}1", "0".repeat(45));
-        for text in ["", "-", ".", "1.2.3", "abc", "1e", "1e200", "NaN", " 1", &long] {
+        for text in
+            ["", "-", ".", "1.2.3", "abc", "1e", "1e200", "1e-2147483648", "NaN", " 1", &long]
+        {
             assert!(text.parse::<Number>().is_err(), "{text}");
         }
         for bytes in [&[][..], &[0], &[255, 101], &[193, 0], &[193, 200], &[62, 1, 102]] {
