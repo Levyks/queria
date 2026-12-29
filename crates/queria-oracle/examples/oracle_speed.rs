@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use queria_oracle::oracle_rs::Value as OracleValue;
+use queria_oracle::oracle_thin::Value as OracleValue;
 use queria_oracle::prelude::*;
 
 #[table("queria_speed", cols = Speeds)]
@@ -40,8 +40,8 @@ async fn main() -> Result<()> {
 
     let client = db.client().await?;
     let text = "SELECT id, model FROM queria_speed WHERE id = :1 FETCH NEXT 1 ROWS ONLY";
-    time("oracle-rs, one connection", || async {
-        let result = client.query(text, &[1_i64.into()]).await.expect("it is there");
+    time("oracle-thin, one connection", || async {
+        let result = client.execute(text, &[1_i64.into()]).await.expect("it is there");
         let row = result.rows.into_iter().next().expect("it is there").into_values();
         let _: (Option<i64>, String) = match &row[..] {
             [id, OracleValue::String(model)] => (id.as_i64(), model.clone()),
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     })
     .await;
     let rows: Vec<_> = (2..1002_i64).map(|id| vec![id.into(), "z".into()]).collect();
-    time("oracle-rs, insert 1000 rows", || async {
+    time("oracle-thin, insert 1000 rows", || async {
         let text = "INSERT INTO queria_speed (id, model) VALUES (:1, :2)";
         client.execute_batch(text, &rows).await.expect("it works");
         client.rollback().await.expect("it works");

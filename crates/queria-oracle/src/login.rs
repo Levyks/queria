@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use oracle_rs::{Config, Connection, Error};
+use oracle_thin::{Config, Connection, Error};
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -57,7 +57,7 @@ impl Logins {
                     let running = Running(Arc::clone(self));
                     let config = config.clone();
                     tokio::spawn(async move {
-                        let result = Connection::connect_with_config(config).await;
+                        let result = Connection::connect_with(config).await;
                         running.0.lock().done.push_back((Instant::now(), result));
                     });
                 }

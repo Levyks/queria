@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
-use oracle_rs::{Config, Connection, ServiceMethod};
+use oracle_thin::{Config, Connection, ServiceMethod};
 use percent_encoding::percent_decode_str;
 use queria::{Error, Result, Statement};
 
@@ -95,8 +95,8 @@ pub struct Manager {
 
 impl Manager {
     /// A connection that doesn't count for the pool.
-    pub async fn separate(&self) -> Result<Connection, oracle_rs::Error> {
-        Connection::connect_with_config(self.config.clone()).await
+    pub async fn separate(&self) -> Result<Connection, oracle_thin::Error> {
+        Connection::connect_with(self.config.clone()).await
     }
 
     pub fn expect_change(&self) {
@@ -163,7 +163,7 @@ fn parse(url: &str) -> Result<(Config, usize)> {
     let mut config = config.credentials(decode(user)?, decode(password)?);
     let mut most = 20;
     #[cfg(feature = "tls")]
-    let mut tls: Option<oracle_rs::TlsConfig> = None;
+    let mut tls: Option<oracle_thin::TlsConfig> = None;
     for option in options.split('&').filter(|option| !option.is_empty()) {
         let (name, value) = option.split_once('=').unwrap_or((option, ""));
         let value = decode(value)?;
@@ -184,12 +184,12 @@ fn parse(url: &str) -> Result<(Config, usize)> {
             #[cfg(feature = "tls")]
             ("tls", "true") => {
                 if tls.is_none() {
-                    tls = Some(oracle_rs::TlsConfig::new().map_err(Error::other)?);
+                    tls = Some(oracle_thin::TlsConfig::new().map_err(Error::other)?);
                 }
             }
             #[cfg(feature = "tls")]
             ("tls_certificates", path) => {
-                tls = Some(oracle_rs::TlsConfig::from_pem_file(path).map_err(Error::other)?);
+                tls = Some(oracle_thin::TlsConfig::from_pem_file(path).map_err(Error::other)?);
             }
             ("tls", "false") => {}
             #[cfg(not(feature = "tls"))]
@@ -246,10 +246,17 @@ pub async fn close(pool: &Pool) {
 
 impl managed::Manager for Manager {
     type Type = Server;
-    type Error = oracle_rs::Error;
+    type Error = oracle_thin::Error;
 
-    async fn create(&self) -> Result<Server, oracle_rs::Error> {
+    async fn create(&self) -> Result<Server, oracle_thin::Error> {
         let connection = self.logins.connection(&self.config).await?;
+        let [version, release, ..] = connection.server_version();
+        // `FETCH FIRST` and `JSON_TABLE` are among what comes with it.
+        if version < 12 {
+            let message =
+                format!("Queria needs Oracle 12.1 or newer, and this is {version}.{release}");
+            return Err(oracle_thin::Error::Config(message));
+        }
         Ok(Server { connection, before: None, places: Arc::clone(&self.places) })
     }
 
@@ -269,15 +276,15 @@ impl managed::Manager for Manager {
 
 impl Server {
     /// Remembers what a block could change, as Oracle doesn't tell what it was afterwards.
-    pub async fn expect_changes(&mut self) -> Result<(), oracle_rs::Error> {
+    pub async fn expect_changes(&mut self) -> Result<(), oracle_thin::Error> {
         if self.before.is_none() {
             self.before = Some(self.look().await?);
         }
         Ok(())
     }
 
-    async fn look(&self) -> Result<Vec<Setting>, oracle_rs::Error> {
-        let mut result = self.connection.query(LOOK, &[]).await?;
+    async fn look(&self) -> Result<Vec<Setting>, oracle_thin::Error> {
+        let mut result = self.connection.execute(LOOK, &[]).await?;
         let mut settings = Vec::new();
         loop {
             settings.extend(result.rows.iter().map(|row| {
@@ -287,13 +294,13 @@ impl Server {
             if !result.has_more_rows {
                 return Ok(settings);
             }
-            result = self.connection.fetch_more(&result, 1000).await?;
+            result = self.connection.fetch_more(&result, result.next_fetch()).await?;
         }
     }
 
     /// Undoes what a block changed. Fails if something is left, which must not reach the next
     /// user.
-    async fn restore(&self, before: &[Setting]) -> Result<(), oracle_rs::Error> {
+    async fn restore(&self, before: &[Setting]) -> Result<(), oracle_thin::Error> {
         // This can't be seen, and every package starts over when it is used next.
         let sql = "BEGIN
                        EXECUTE IMMEDIATE 'ALTER SESSION SET ISOLATION_LEVEL = READ COMMITTED';
@@ -306,7 +313,7 @@ impl Server {
         }
         let lasts = |s: &&Setting| ![LANGUAGE, SESSION, APPLICATION].contains(&&*s.kind);
         if !now.iter().filter(lasts).eq(before.iter().filter(lasts)) {
-            return Err(oracle_rs::Error::Closed);
+            return Err(oracle_thin::Error::Closed);
         }
         // The language and the territory decide about the others, so they come first.
         for kind in [LANGUAGE, SESSION] {
@@ -335,18 +342,18 @@ impl Server {
         let values = before.iter().filter(|s| s.kind == APPLICATION);
         let values: Vec<_> = values.map(|s| s.value.as_str().into()).collect();
         self.connection.execute(sql, &values).await?;
-        if self.look().await? == before { Ok(()) } else { Err(oracle_rs::Error::Closed) }
+        if self.look().await? == before { Ok(()) } else { Err(oracle_thin::Error::Closed) }
     }
 
     /// Makes the connection like a new one: without a call that goes on or a transaction, and if a block ran, with the
     /// settings and packages from before.
-    async fn clean(&mut self, effect: Effect) -> Result<(), oracle_rs::Error> {
+    async fn clean(&mut self, effect: Effect) -> Result<(), oracle_thin::Error> {
         /// How long a server may take to stop a call that was cancelled. While it waits for a lock
         /// it doesn't listen, and then closing the connection is all that is left.
         const PATIENCE: Duration = Duration::from_secs(2);
         if self.connection.is_closed() {
             let recovers = tokio::time::timeout(PATIENCE, self.connection.recover()).await;
-            recovers.map_err(|_| oracle_rs::Error::Timeout)??;
+            recovers.map_err(|_| oracle_thin::Error::Timeout)??;
         }
         self.connection.rollback().await?;
         if effect > Effect::Nothing

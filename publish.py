@@ -25,7 +25,6 @@ CRATES = [
     "queria-postgres",
     "queria-sqlite",
     "queria-sqlserver",
-    "oracle-rs-queria",
     "queria-oracle",
     "queria-cli",
 ]

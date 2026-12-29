@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use deadpool::managed::{Object, PoolError};
-use oracle_rs::{Config, QueryResult, Value as Wire};
+use oracle_thin::{Config, QueryResult, Value as Wire};
 use queria::transaction::{self, Begin, BoxFuture, Savepoint};
 use queria::{Cells, Done, Error, ErrorKind, Reader, Result, Statement, Task, Writer};
 
@@ -145,7 +145,7 @@ impl Db {
     }
 
     /// A connection that doesn't count for the pool.
-    pub(crate) async fn separate(&self) -> Result<oracle_rs::Connection> {
+    pub(crate) async fn separate(&self) -> Result<oracle_thin::Connection> {
         self.pool.manager().separate().await.map_err(error)
     }
 }
@@ -163,8 +163,8 @@ pub type WriteTx = transaction::WriteTx<Connection>;
 pub struct Client(Connection);
 
 impl std::ops::Deref for Client {
-    type Target = oracle_rs::Connection;
-    fn deref(&self) -> &oracle_rs::Connection {
+    type Target = oracle_thin::Connection;
+    fn deref(&self) -> &oracle_thin::Connection {
         &self.0.server.as_ref().expect("it is there until dropped").connection
     }
 }
@@ -359,7 +359,7 @@ impl Connection {
             row.extend(statement.into.iter().copied().map(output));
         }
         let serializable = self.special && self.reads.is_none();
-        let failed = |task: &mut _, e: oracle_rs::Error| {
+        let failed = |task: &mut _, e: oracle_thin::Error| {
             let exists = e.code() == Some(EXISTS);
             let mut error = error(e);
             // A row that another transaction added after this one started is in the way, but can't
@@ -422,11 +422,7 @@ impl Connection {
             if !result.has_more_rows {
                 return Ok(done);
             }
-            // Rows for each trip, after the first ones. Large results need fewer trips, but all of
-            // a trip has to fit in memory.
-            let has_lob = result.columns.iter().any(|column| column.oracle_type.is_lob());
-            let rows = if has_lob { 100 } else { 1000 };
-            let next = self.server().connection.fetch_more(&result, rows).await;
+            let next = self.server().connection.fetch_more(&result, result.next_fetch()).await;
             result = next.map_err(|e| failed(task, e))?;
         }
     }
@@ -436,7 +432,7 @@ impl Connection {
         &mut self,
         statement: &Statement,
         rows: &mut [Vec<Wire>],
-    ) -> Result<QueryResult, oracle_rs::Error> {
+    ) -> Result<QueryResult, oracle_thin::Error> {
         let has_long = rows.iter().flatten().any(is_long);
         let grows = rows[0].iter().any(|value| longer_output(value).is_some());
         let server = self.server.as_ref().expect("it is there until dropped");
@@ -482,7 +478,7 @@ fn is_long(value: &Wire) -> bool {
 
 /// Whether the reason is a value that [`is_long`]. Directly in an `INSERT` or an
 /// `UPDATE` any length works, except for several of them and for JSON. Elsewhere only a LOB does.
-fn needs_lob(e: &oracle_rs::Error) -> bool {
+fn needs_lob(e: &oracle_thin::Error) -> bool {
     matches!(e.code(), Some(1460 | 1461 | 22_835 | 24_816 | 40_441))
 }
 
@@ -497,9 +493,9 @@ const LOST_LOB: u32 = 22_922;
 
 /// Whether a value was too long for the place that `RETURNING` puts it in. For several rows,
 /// Oracle calls that an internal error and tells the reason in the next line.
-fn doesnt_fit(e: &oracle_rs::Error) -> bool {
+fn doesnt_fit(e: &oracle_thin::Error) -> bool {
     const CODES: [u32; 3] = [22_835, 40_478, 64_203];
-    let oracle_rs::Error::Oracle(e) = e else { return false };
+    let oracle_thin::Error::Oracle(e) = e else { return false };
     CODES.iter().any(|code| e.code == *code || e.message.contains(&format!("ORA-{code}")))
 }
 
@@ -507,7 +503,7 @@ fn doesnt_fit(e: &oracle_rs::Error) -> bool {
 struct Call<'a> {
     /// What earlier ones found out.
     places: &'a Places,
-    connection: &'a oracle_rs::Connection,
+    connection: &'a oracle_thin::Connection,
     statement: &'a Statement,
     /// It runs for several lists of values, so some may have worked before one that didn't.
     several: bool,
@@ -516,7 +512,7 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
-    async fn may_start_over(&self) -> Result<(), oracle_rs::Error> {
+    async fn may_start_over(&self) -> Result<(), oracle_thin::Error> {
         if self.several && self.open {
             self.connection.execute("SAVEPOINT queria_again", &[]).await?;
         }
@@ -524,7 +520,7 @@ impl Call<'_> {
     }
 
     /// Undoes what the last try did.
-    async fn start_over(&self) -> Result<(), oracle_rs::Error> {
+    async fn start_over(&self) -> Result<(), oracle_thin::Error> {
         match (self.several, self.open) {
             // A single statement that fails does nothing.
             (false, _) => Ok(()),
@@ -541,7 +537,7 @@ impl Call<'_> {
         &self,
         rows: &mut [Vec<Wire>],
         lobs: bool,
-    ) -> Result<QueryResult, oracle_rs::Error> {
+    ) -> Result<QueryResult, oracle_thin::Error> {
         let mut result = self.attempt(rows, lobs).await;
         for place in 0..rows[0].len() {
             if !matches!(&result, Err(e) if doesnt_fit(e)) {
@@ -572,7 +568,7 @@ impl Call<'_> {
         &self,
         rows: &[Vec<Wire>],
         lobs: bool,
-    ) -> Result<QueryResult, oracle_rs::Error> {
+    ) -> Result<QueryResult, oracle_thin::Error> {
         let mut all = self.attempt(&rows[..1], lobs).await?;
         for row in &rows[1..] {
             let next = self.attempt(std::slice::from_ref(row), lobs).await?;
@@ -590,7 +586,7 @@ impl Call<'_> {
         &self,
         rows: &[Vec<Wire>],
         lobs: bool,
-    ) -> Result<QueryResult, oracle_rs::Error> {
+    ) -> Result<QueryResult, oracle_thin::Error> {
         if !lobs {
             return run(self.connection, self.statement, rows).await;
         }
@@ -618,10 +614,10 @@ impl Call<'_> {
 
 /// Runs a statement for each list of values. An upsert goes on after losing a race.
 async fn run(
-    connection: &oracle_rs::Connection,
+    connection: &oracle_thin::Connection,
     statement: &Statement,
     rows: &[Vec<Wire>],
-) -> Result<QueryResult, oracle_rs::Error> {
+) -> Result<QueryResult, oracle_thin::Error> {
     let merges = statement.starts_with("MERGE");
     let (mut start, mut affected, mut lost) = (0, 0, 0);
     loop {
@@ -632,7 +628,7 @@ async fn run(
             }
             // Another transaction inserted the same row after this one looked for it. The next
             // time it is found, unless it is about another unique key.
-            Err(oracle_rs::Error::Oracle(e)) if merges && e.code == EXISTS && lost < 3 => {
+            Err(oracle_thin::Error::Oracle(e)) if merges && e.code == EXISTS && lost < 3 => {
                 lost = if e.worked > 0 { 1 } else { lost + 1 };
                 start += e.worked;
                 affected += e.rows_affected;

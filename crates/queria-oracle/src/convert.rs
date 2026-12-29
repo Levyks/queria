@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use oracle_rs::{DateTime, Interval, Number, OracleType, Value as Wire};
+use oracle_thin::{DateTime, Interval, Number, OracleType, Value as Wire};
 use queria::{Constraint, DatabaseError, Error, ErrorKind, Kind, Result, Value, calendar};
 
 use crate::dialect::unfolded;
@@ -21,7 +21,7 @@ pub fn to_oracle(value: Value) -> Result<Wire> {
         Value::UInt(v) => Wire::Number(v.into()),
         Value::Float(v) => float(v),
         Value::Decimal(v) => Wire::Number(
-            v.parse().map_err(|e: oracle_rs::Error| Error::Unsupported(e.to_string()))?,
+            v.parse().map_err(|e: oracle_thin::Error| Error::Unsupported(e.to_string()))?,
         ),
         // An empty one is NULL for Oracle, which is refused earlier where it isn't the same.
         Value::Text(v) => Wire::String(v),
@@ -231,17 +231,17 @@ pub fn convert(value: Value, kind: Kind, nullable: bool) -> Value {
     }
 }
 
-pub fn error(e: oracle_rs::Error) -> Error {
+pub fn error(e: oracle_thin::Error) -> Error {
     let kind = match &e {
-        oracle_rs::Error::Oracle(e) => kind(e.code, &e.message),
+        oracle_thin::Error::Oracle(e) => kind(e.code, &e.message),
         _ => ErrorKind::Other,
     };
     Error::Database(DatabaseError { kind, message: e.to_string(), source: Some(Box::new(e)) })
 }
 
 /// An error of `COMMIT`. If the connection broke, the server may have done it.
-pub fn commit_error(e: oracle_rs::Error) -> Error {
-    let answered = matches!(e, oracle_rs::Error::Oracle(_));
+pub fn commit_error(e: oracle_thin::Error) -> Error {
+    let answered = matches!(e, oracle_thin::Error::Oracle(_));
     match error(e) {
         Error::Database(mut e) if !answered => {
             e.kind = ErrorKind::OutcomeUnknown;

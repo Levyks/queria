@@ -105,7 +105,7 @@ and 0.48 ms with `mysql_async` on one connection that had prepared it already.
 ```sh
 docker run -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres
 export QUERIA_POSTGRES_URL=postgres://postgres@127.0.0.1/postgres
-cargo test --workspace --exclude queria-sqlserver --exclude queria-oracle --exclude oracle-rs-queria \
+cargo test --workspace --exclude queria-sqlserver --exclude queria-oracle \
     --features queria-cli/mysql,queria-cli/postgres,queria-cli/sqlite
 ```
 
@@ -123,5 +123,4 @@ The tests also compile the samples in this file and in `docs`, and compare the S
 | `queria-macros` | `#[table]`, `#[queries]`, `row!`, `insert!`, `set!` and the rest |
 | `queria-mysql-dialect` | What TrixDB and MySQL share: functions, running migrations, reading a schema |
 | `queria-sqlite`, `queria-trixdb`, `queria-postgres`, `queria-mysql`, `queria-sqlserver`, `queria-oracle` | The adapters that apps use |
-| `oracle-rs-queria` | The driver of `queria-oracle`, made from [`oracle-rs`](https://github.com/stiang/oracle-rs) |
 | `queria-cli` | `queria generate` and `queria check` |

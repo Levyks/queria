@@ -21,13 +21,13 @@ decimal = ["queria/decimal"]
 # `Json<T>` and `serde_json::Value` for columns of JSON.
 json = ["queria/json"]
 # Encrypted connections, which Oracle calls TCPS. The server's certificate is always checked.
-tls = ["oracle-rs-queria/tls"]
+tls = ["oracle-thin/tls"]
 
 [dependencies]
 queria = { workspace = true, features = ["async"] }
 deadpool = { version = "0.13", default-features = false, features = ["managed"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-oracle-rs-queria.workspace = true
+oracle-thin.workspace = true
 percent-encoding = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 

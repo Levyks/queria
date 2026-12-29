@@ -39,7 +39,7 @@ mod test;
 
 pub use db::{Client, Db, ReadTx, WriteTx};
 pub use dialect::Oracle;
-pub use oracle_rs::{self, Config};
+pub use oracle_thin::{self, Config};
 #[cfg(feature = "json")]
 pub use queria::Json;
 pub use queria::{

@@ -306,7 +306,10 @@ async fn blocks_leave_nothing() {
     some.close().await.unwrap();
     db.clone().close().await.unwrap();
     for change in [format!("DROP CONTEXT {context}"), format!("DROP ROLE {role}")] {
-        sql(change).execute(&admin).await.unwrap();
+        // Other tests make and drop users at the same time, which can be a deadlock.
+        while let Err(e) = sql(change.clone()).execute(&admin).await {
+            assert!(e.to_string().starts_with("ORA-00060"), "{e}");
+        }
     }
     admin.close().await.unwrap();
     server.end().await;

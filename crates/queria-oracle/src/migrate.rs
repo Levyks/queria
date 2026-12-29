@@ -1,4 +1,4 @@
-use oracle_rs::{Connection, StatementKind, Value};
+use oracle_thin::{Connection, StatementKind, Value};
 use queria::migrate::{Applied, needed, sorted};
 use queria::{Error, Migration, Result, Statement};
 
@@ -81,7 +81,7 @@ impl History {
                            WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
                                AND table_name = 'QUERIA_MIGRATIONS')
                    FROM dual";
-        let result = connection.query(sql, &[]).await.map_err(error)?;
+        let result = connection.execute(sql, &[]).await.map_err(error)?;
         let row = &result.rows[0];
         let owner = row[0].as_str().unwrap_or_default().replace('"', "\"\"");
         let table = format!("\"{owner}\".QUERIA_MIGRATIONS");
@@ -93,7 +93,7 @@ impl History {
             "SELECT version, name, checksum, finished FROM {} ORDER BY version",
             self.table
         );
-        let mut result = connection.query(&sql, &[]).await.map_err(error)?;
+        let mut result = connection.execute(&sql, &[]).await.map_err(error)?;
         let mut applied = Vec::new();
         loop {
             applied.extend(result.rows.iter().map(|row| Applied {
@@ -105,7 +105,7 @@ impl History {
             if !result.has_more_rows {
                 return Ok(applied);
             }
-            result = connection.fetch_more(&result, 1000).await.map_err(error)?;
+            result = connection.fetch_more(&result, result.next_fetch()).await.map_err(error)?;
         }
     }
 
@@ -230,9 +230,9 @@ impl History {
 }
 
 /// Where a statement went wrong.
-fn explain(part: &Part<'_>, e: oracle_rs::Error) -> String {
+fn explain(part: &Part<'_>, e: oracle_thin::Error) -> String {
     let position = match &e {
-        oracle_rs::Error::Oracle(e) => e.position.unwrap_or_default(),
+        oracle_thin::Error::Oracle(e) => e.position.unwrap_or_default(),
         _ => 0,
     };
     let before = part.sql.as_bytes().get(..position).unwrap_or_default();
@@ -246,7 +246,7 @@ async fn compilation_errors(connection: &Connection, part: &Part<'_>) -> Result<
                WHERE attribute = 'ERROR' AND name = :1
                ORDER BY sequence FETCH NEXT 1 ROWS ONLY";
     let name = [created(part.sql).into()];
-    let result = connection.query(sql, &name).await.map_err(error)?;
+    let result = connection.execute(sql, &name).await.map_err(error)?;
     let message = match result.rows.first() {
         Some(row) => {
             let line = row[0].as_i64().and_then(|line| usize::try_from(line).ok()).unwrap_or(1);

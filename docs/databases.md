@@ -44,4 +44,4 @@ After something like `SET` or `PRAGMA`, or a call that was cancelled midway, a c
 
 For what Queria doesn't cover, you can use the driver itself: `db.with_connection(…)` on SQLite, `db.session()` on TrixDB, `db.pool()` on MySQL, and `db.client()` on the others.
 
-Each adapter gives you its driver too, in the version that fits: `queria_sqlite::rusqlite`, `queria_trixdb::trixdb`, `queria_postgres::tokio_postgres`, `queria_mysql::mysql_async`, `queria_sqlserver::tiberius` and `queria_oracle::oracle_rs`. You only add the driver to your own `Cargo.toml` to turn on one of its features.
+Each adapter gives you its driver too, in the version that fits: `queria_sqlite::rusqlite`, `queria_trixdb::trixdb`, `queria_postgres::tokio_postgres`, `queria_mysql::mysql_async`, `queria_sqlserver::tiberius` and `queria_oracle::oracle_thin`. You only add the driver to your own `Cargo.toml` to turn on one of its features.

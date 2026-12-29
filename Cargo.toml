@@ -12,7 +12,7 @@ homepage = "https://levyks.github.io/queria/"
 repository = "https://github.com/Levyks/queria"
 
 [workspace.dependencies]
-oracle-rs-queria = { version = "0.3.0", path = "crates/oracle-rs-queria", default-features = false }
+oracle-thin = { version = "0.1.0", default-features = false }
 queria = { version = "0.3.0", path = "crates/queria" }
 queria-macros = { version = "0.3.0", path = "crates/queria-macros" }
 queria-mysql = { version = "0.3.0", path = "crates/queria-mysql" }
