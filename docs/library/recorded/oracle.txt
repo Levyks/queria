@@ -1,0 +1,16 @@
+== search
+SELECT t1."ID", t1."TITLE", t1."AUTHOR_ID", t1."YEAR", t1."COPIES" FROM "BOOKS" t1 WHERE (t1."YEAR" >= :1 OR t1."YEAR" IS NULL) AND t1."TITLE" LIKE :2 ESCAPE '\' AND NOT (EXISTS (SELECT 1 FROM "LOANS" t2 WHERE t2."BOOK_ID" = t1."ID" AND t2."STATE" = :3)) ORDER BY t1."TITLE" FETCH NEXT :4 ROWS ONLY
+-- Int(1900), Text("%Sea%"), Text("out"), Int(20)
+== shelf
+SELECT t1."TITLE", t2."NAME", (SELECT COUNT(*) FROM "LOANS" t3 WHERE t3."BOOK_ID" = t1."ID" AND t3."STATE" = :1) FROM "BOOKS" t1 LEFT JOIN "AUTHORS" t2 ON t2."ID" = t1."AUTHOR_ID" WHERE t2."COUNTRY" = :2
+-- Text("out"), Text("Brazil")
+== busy
+SELECT t1."READER", COUNT(*), MIN(t1."DUE") FROM "LOANS" t1 WHERE t1."STATE" = :1 GROUP BY t1."READER" HAVING COUNT(*) >= :2
+-- Text("out"), Int(2)
+== arrivals
+INSERT INTO "BOOKS" ("TITLE", "AUTHOR_ID", "COPIES") VALUES (:1, :2, :3)
+-- Text("Emma"), Int(3), Int(2)
+-- and once more with other values
+== renew
+UPDATE "LOANS" t1 SET "DUE" = t1."DUE" + CAST(:1 AS NUMBER), "RENEWALS" = t1."RENEWALS" + :2 WHERE t1."READER" = :3 AND t1."STATE" = :4
+-- Int(14), Int(1), Text("Ana"), Text("out")

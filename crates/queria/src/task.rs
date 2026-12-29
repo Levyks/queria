@@ -17,6 +17,9 @@ pub struct Statement {
     pub repeat: Vec<Vec<Value>>,
     /// The rows it returns, for a database with [`Returned::Output`](crate::Returned::Output).
     pub output: Option<Output>,
+    /// The types of the parameters after `params`, which the statement fills. Their values are
+    /// passed on as rows. For a database with [`Returned::Into`](crate::Returned::Into).
+    pub into: Vec<Kind>,
 }
 
 /// The list after `OUTPUT`.
@@ -32,7 +35,8 @@ pub struct Output {
 
 impl Statement {
     pub fn new(sql: String, params: Vec<Value>) -> Self {
-        Statement { sql, params, kinds: Vec::new(), repeat: Vec::new(), output: None }
+        let (kinds, repeat, into) = (Vec::new(), Vec::new(), Vec::new());
+        Statement { sql, params, kinds, repeat, output: None, into }
     }
 
     /// Whether it reads or changes rows. Others, such as `CREATE` and `SET`, can't always

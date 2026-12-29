@@ -19,9 +19,9 @@ queria generate    writes the file
 queria check       fails if the file isn't up to date, for CI
 
 For TrixDB, MySQL and SQLite, the migrations run inside this program (on TrixDB for MySQL), and
-for Postgres and SQL Server on a container. To choose another database:
+for Postgres, SQL Server and Oracle on a container. To choose another database:
   --docker <image>     on a new container, such as mysql:8.4, removed afterwards
-  --server <url>       on a new database of a server, dropped afterwards
+  --server <url>       on a new database of a server, dropped afterwards; for Oracle, a new user
   --database <url>     doesn't run them, but reads a database as it is; the file of an SQLite one
 
   --config <file>      instead of queria.toml, where everything is optional:
@@ -41,6 +41,7 @@ fn usual_image(engine: Engine) -> Option<&'static str> {
     match engine {
         Engine::Postgres => Some("postgres:18"),
         Engine::SqlServer => Some("mcr.microsoft.com/mssql/server:2022-latest"),
+        Engine::Oracle => Some("gvenzl/oracle-free:23-slim-faststart"),
         Engine::TrixDb | Engine::MySql | Engine::Sqlite => None,
     }
 }

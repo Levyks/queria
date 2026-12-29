@@ -26,12 +26,15 @@ mysql = ["dep:queria-mysql", "dep:tokio"]
 postgres = ["dep:queria-postgres", "dep:tokio"]
 # The same for SQL Server.
 sqlserver = ["dep:queria-sqlserver", "dep:tokio"]
+# The same for Oracle.
+oracle = ["dep:queria-oracle", "dep:tokio"]
 # Runs migrations on SQLite inside this program, or reads a file.
 sqlite = ["dep:queria-sqlite"]
 
 [dependencies]
 queria.workspace = true
 queria-mysql = { workspace = true, optional = true }
+queria-oracle = { workspace = true, optional = true }
 queria-postgres = { workspace = true, optional = true }
 queria-sqlite = { workspace = true, optional = true }
 queria-sqlserver = { workspace = true, optional = true }

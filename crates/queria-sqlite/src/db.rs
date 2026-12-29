@@ -309,7 +309,7 @@ fn once(
         };
         // Every column is there, as they come from the same statement.
         let mut values = (0..columns).map(|i| row.get_ref(i).map_or(Value::Null, from_sqlite));
-        if !task.row(&mut Cells::converting(&mut values, convert))? {
+        if !task.row(&mut Cells::converting(&mut values, |value, kind, _| convert(value, kind)))? {
             // What writes has to come to its end.
             while writes && rows.next().map_err(|e| task.failed(error(e)))?.is_some() {}
             break;

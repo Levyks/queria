@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::expr::{Comparable, Cond, Expr, IntoExpr, Operand};
 use crate::node::{Node, Tree};
-use crate::render::{Backend as _, Dialect};
+use crate::render::{Backend as _, Dialect, LIKE};
 use crate::value::{Kind, Number, SqlType, Temporal, Value};
 
 /// The functions every database has under some name. Each adapter supplies the SQL, which
@@ -69,6 +69,20 @@ impl Function {
         use Function::*;
         matches!(self, CountDistinct | CountWhere | Sum | Average | Min | Max)
     }
+
+    /// The type of its result, when the first argument has this one.
+    pub(crate) fn returns(self, kind: Kind) -> Kind {
+        use Function::*;
+        match self {
+            Lower | Upper | Trim | TrimStart | TrimEnd | Replace | Substring | ToText => Kind::Text,
+            Contains | StartsWith | EndsWith | IsDistinctFrom | IsTrue => Kind::Bool,
+            CharCount | ToInteger | Year | Month | Day | Hour | Minute | Second | SecondsSince
+            | CountDistinct | CountWhere => Kind::Int,
+            ToFloat | Divide | Average => Kind::Float,
+            Concat | Abs | Round | Floor | Ceil | Remainder | StartOfDay | StartOfMonth
+            | StartOfYear | AddSeconds | AddDays | AddMonths | Coalesce | Sum | Min | Max => kind,
+        }
+    }
 }
 
 type Mapped<O, U> = Expr<<<O as Operand>::Type as SqlType>::Map<U>, <O as Operand>::Backend>;
@@ -117,7 +131,7 @@ fn search<O: Operand>(
     let like = dialect.searches_with_like()
         && (function != Function::EndsWith || dialect.like_minds_spaces());
     match pattern(dialect, &text, before, after).filter(|_| like) {
-        Some(pattern) => Expr::of(Node::Compare(" LIKE ", operand.to_tree(), pattern)),
+        Some(pattern) => Expr::of(Node::Compare(LIKE, operand.to_tree(), pattern)),
         None => call2(function, operand, text),
     }
 }

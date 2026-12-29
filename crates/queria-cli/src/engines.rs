@@ -4,6 +4,7 @@
     feature = "trixdb",
     feature = "mysql",
     feature = "postgres",
+    feature = "oracle",
     feature = "sqlite",
     feature = "sqlserver"
 ))]
@@ -17,6 +18,7 @@ use crate::config::{Engine, SqlFile};
     feature = "trixdb",
     feature = "mysql",
     feature = "postgres",
+    feature = "oracle",
     feature = "sqlite",
     feature = "sqlserver"
 ))]
@@ -78,6 +80,8 @@ pub fn docker(engine: Engine, files: &[SqlFile], image: &str) -> Result<Schema, 
         Engine::Postgres => remote::docker::<queria_postgres::Db>(files, image),
         #[cfg(feature = "sqlserver")]
         Engine::SqlServer => remote::docker::<queria_sqlserver::Db>(files, image),
+        #[cfg(feature = "oracle")]
+        Engine::Oracle => remote::docker::<queria_oracle::Db>(files, image),
         _ => unsupported(engine, (files, image)),
     }
 }
@@ -91,6 +95,8 @@ pub fn server(engine: Engine, files: &[SqlFile], url: &str) -> Result<Schema, Er
         Engine::Postgres => remote::server::<queria_postgres::Db>(files, url),
         #[cfg(feature = "sqlserver")]
         Engine::SqlServer => remote::server::<queria_sqlserver::Db>(files, url),
+        #[cfg(feature = "oracle")]
+        Engine::Oracle => remote::server::<queria_oracle::Db>(files, url),
         _ => unsupported(engine, (files, url)),
     }
 }
@@ -104,6 +110,8 @@ pub fn read(engine: Engine, url: &str) -> Result<Schema, Error> {
         Engine::Postgres => remote::read::<queria_postgres::Db>(url),
         #[cfg(feature = "sqlserver")]
         Engine::SqlServer => remote::read::<queria_sqlserver::Db>(url),
+        #[cfg(feature = "oracle")]
+        Engine::Oracle => remote::read::<queria_oracle::Db>(url),
         #[cfg(feature = "sqlite")]
         Engine::Sqlite => {
             let path = url.strip_prefix("sqlite:").unwrap_or(url);
@@ -124,6 +132,7 @@ fn unsupported<T>(engine: Engine, _: T) -> Result<Schema, Error> {
         Engine::MySql => "mysql",
         Engine::Postgres => "postgres",
         Engine::SqlServer => "sqlserver",
+        Engine::Oracle => "oracle",
         #[cfg(feature = "sqlite")]
         Engine::Sqlite => {
             return Err("SQLite runs inside this program; leave the option out".into());
@@ -134,7 +143,7 @@ fn unsupported<T>(engine: Engine, _: T) -> Result<Schema, Error> {
     Err(format!("this needs another build: cargo install queria-cli --features {feature}").into())
 }
 
-#[cfg(any(feature = "mysql", feature = "postgres", feature = "sqlserver"))]
+#[cfg(any(feature = "mysql", feature = "postgres", feature = "oracle", feature = "sqlserver"))]
 mod remote {
     use std::time::{Duration, Instant};
 
@@ -146,11 +155,16 @@ mod remote {
         /// Where the server in a container listens.
         const PORT: &'static str;
 
+        /// A query that works on any version.
+        const QUERY: &'static str = "SELECT 1";
+        /// What a container writes when it can be connected to. Without this, trying tells.
+        const READY: Option<&'static str> = None;
+
         /// How to start a container and get in.
         fn access() -> Result<Access, Error>;
 
-        /// Makes an empty database on a server.
-        async fn create(url: &str, name: &str) -> queria::Result<()>;
+        /// Makes an empty database on a server and connects to it.
+        async fn create(url: &str, name: &str) -> Result<Self, Error>;
         async fn drop(url: &str, name: &str) -> queria::Result<()>;
 
         fn connect(url: &str) -> queria::Result<Self>;
@@ -164,8 +178,8 @@ mod remote {
         /// Variables for the container.
         environment: Vec<String>,
         user: String,
-        /// What follows the address in the URL.
-        options: &'static str,
+        /// What follows the address in the URL, which can depend on the image.
+        paths: &'static [&'static str],
     }
 
     macro_rules! server {
@@ -202,10 +216,12 @@ mod remote {
         const PORT: &'static str = "3306";
         fn access() -> Result<Access, Error> {
             let environment = vec!["MYSQL_ALLOW_EMPTY_PASSWORD=yes".to_owned()];
-            Ok(Access { environment, user: "root".to_owned(), options: "" })
+            Ok(Access { environment, user: "root".to_owned(), paths: &[""] })
         }
-        async fn create(url: &str, name: &str) -> queria::Result<()> {
-            execute::<Self>(url, format!("CREATE DATABASE {name}")).await
+        async fn create(url: &str, name: &str) -> Result<Self, Error> {
+            let own = with_database(url, name)?;
+            execute::<Self>(url, format!("CREATE DATABASE {name}")).await?;
+            Ok(Self::connect(&own)?)
         }
         async fn drop(url: &str, name: &str) -> queria::Result<()> {
             execute::<Self>(url, format!("DROP DATABASE {name}")).await
@@ -217,10 +233,12 @@ mod remote {
         const PORT: &'static str = "5432";
         fn access() -> Result<Access, Error> {
             let environment = vec!["POSTGRES_HOST_AUTH_METHOD=trust".to_owned()];
-            Ok(Access { environment, user: "postgres".to_owned(), options: "/postgres" })
+            Ok(Access { environment, user: "postgres".to_owned(), paths: &["/postgres"] })
         }
-        async fn create(url: &str, name: &str) -> queria::Result<()> {
-            execute::<Self>(url, format!("CREATE DATABASE {name}")).await
+        async fn create(url: &str, name: &str) -> Result<Self, Error> {
+            let own = with_database(url, name)?;
+            execute::<Self>(url, format!("CREATE DATABASE {name}")).await?;
+            Ok(Self::connect(&own)?)
         }
         async fn drop(url: &str, name: &str) -> queria::Result<()> {
             // Connections take a moment to close.
@@ -248,14 +266,40 @@ mod remote {
                 "MSSQL_PID=Developer".to_owned(),
                 format!("MSSQL_SA_PASSWORD={password}"),
             ];
-            let options = "?trust_server_certificate=true";
-            Ok(Access { environment, user: format!("sa:{password}"), options })
+            let paths = &["?trust_server_certificate=true"];
+            Ok(Access { environment, user: format!("sa:{password}"), paths })
         }
-        async fn create(url: &str, name: &str) -> queria::Result<()> {
-            queria_sqlserver::__private::create_database(url, name).await
+        async fn create(url: &str, name: &str) -> Result<Self, Error> {
+            let own = with_database(url, name)?;
+            queria_sqlserver::__private::create_database(url, name).await?;
+            Ok(Self::connect(&own)?)
         }
         async fn drop(url: &str, name: &str) -> queria::Result<()> {
             queria_sqlserver::__private::drop_database(url, name).await
+        }
+    });
+
+    #[cfg(feature = "oracle")]
+    server!(queria_oracle {
+        const NAME: &'static str = "oracle";
+        const PORT: &'static str = "1521";
+        const QUERY: &'static str = "SELECT 1 FROM dual";
+        // Trying to log in while it sets the password would lock the account.
+        const READY: Option<&'static str> = Some("DATABASE IS READY TO USE");
+        fn access() -> Result<Access, Error> {
+            // The second is for the images of Oracle itself.
+            let environment =
+                vec!["ORACLE_PASSWORD=queria".to_owned(), "ORACLE_PWD=queria".to_owned()];
+            // The free editions, since version 23 and before.
+            let paths = &["/FREEPDB1", "/XEPDB1"];
+            Ok(Access { environment, user: "system:queria".to_owned(), paths })
+        }
+        /// A user, which in Oracle has tables of its own.
+        async fn create(url: &str, name: &str) -> Result<Self, Error> {
+            Ok(queria_oracle::__private::create_user(url, name).await?.0)
+        }
+        async fn drop(url: &str, name: &str) -> queria::Result<()> {
+            queria_oracle::__private::drop_user(url, name).await
         }
     });
 
@@ -269,38 +313,43 @@ mod remote {
         Ok(schema)
     }
 
+    /// Runs the migrations on a new container, which is gone afterwards.
     pub fn docker<S: Server>(files: &[SqlFile], image: &str) -> Result<Schema, Error> {
-        let Access { environment, user, options } = S::access()?;
+        let Access { environment, user, paths } = S::access()?;
         let container = Container::start::<S>(image, &environment)?;
-        let port = container.port(S::PORT)?;
-        let url = format!("{}://{user}@127.0.0.1:{port}{options}", S::NAME);
-        run(async {
-            let db = S::connect(&url)?;
-            let start = Instant::now();
-            // The server refuses connections until it is ready.
-            while let Err(error) = db.execute("SELECT 1".to_owned()).await {
-                if start.elapsed() > Duration::from_secs(120) {
-                    let message = format!("{image} didn't start within two minutes: {error}");
-                    return Err(message.into());
-                }
-                container.check_running(S::NAME)?;
-                tokio::time::sleep(Duration::from_millis(250)).await;
+        let start = Instant::now();
+        let wait = || {
+            if start.elapsed() > Duration::from_secs(600) {
+                return Err(format!("{image} didn't start within ten minutes").into());
             }
-            Ok(())
-        })?;
-        server::<S>(files, &url)
+            std::thread::sleep(Duration::from_millis(250));
+            container.check_running(S::NAME)
+        };
+        while S::READY.is_some_and(|text| !container.wrote(text)) {
+            wait()?;
+        }
+        let port = container.port(S::PORT)?;
+        let url = |path: &&str| format!("{}://{user}@127.0.0.1:{port}{path}", S::NAME);
+        for url in paths.iter().map(url).cycle() {
+            // The server refuses connections until it is ready.
+            match run(async { Ok(S::connect(&url)?.execute(S::QUERY.to_owned()).await) })? {
+                Ok(()) => return server::<S>(files, &url),
+                Err(error) => wait().map_err(|e: Error| format!("{e}: {error}"))?,
+            }
+        }
+        unreachable!("it goes round")
         // Returning removes the container.
     }
 
+    /// Runs the migrations on a new database of a server, which is dropped afterwards.
     pub fn server<S: Server>(files: &[SqlFile], url: &str) -> Result<Schema, Error> {
         let name = format!("queria_generate_{}", std::process::id());
-        let own = with_database(url, &name)?;
-        run(async { Ok(S::create(url, &name).await?) })?;
-        let schema = run(async { result(S::connect(&own)?, files).await });
+        let own = run(S::create(url, &name))?;
+        let schema = run(result(own, files));
         // Also after a mistake in a migration, and after Ctrl+C.
         let dropped = run(async { Ok(S::drop(url, &name).await?) });
         let schema = schema?;
-        dropped.map_err(|e| format!("can't drop the database {name}: {e}"))?;
+        dropped.map_err(|e| format!("can't drop {name}: {e}"))?;
         Ok(schema)
     }
 
@@ -314,6 +363,7 @@ mod remote {
     }
 
     /// The same server, with another database.
+    #[cfg(any(feature = "mysql", feature = "postgres", feature = "sqlserver"))]
     fn with_database(url: &str, name: &str) -> Result<String, Error> {
         let (address, options) = match url.split_once('?') {
             Some((address, options)) => (address, format!("?{options}")),
@@ -354,6 +404,14 @@ mod remote {
             port.map(str::to_owned).ok_or_else(|| "docker gave the container no port".into())
         }
 
+        /// Whether it wrote a text, on either of its outputs.
+        fn wrote(&self, text: &str) -> bool {
+            let logs = std::process::Command::new("docker").args(["logs", &self.0]).output();
+            logs.is_ok_and(|logs| {
+                [logs.stdout, logs.stderr].iter().any(|o| String::from_utf8_lossy(o).contains(text))
+            })
+        }
+
         fn check_running(&self, name: &str) -> Result<(), Error> {
             match docker_command(&["inspect", "--format={{.State.Running}}", &self.0]) {
                 Ok(running) if running == "true" => Ok(()),
@@ -382,6 +440,7 @@ mod remote {
         }
     }
 
+    #[cfg(any(feature = "mysql", feature = "postgres", feature = "sqlserver"))]
     #[test]
     fn databases() {
         let url = |url: &str| with_database(url, "x").unwrap();

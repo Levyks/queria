@@ -246,28 +246,21 @@ impl Node {
         }
     }
 
-    /// What it is, where the tree tells.
+    /// The type of its value, as far as the tree tells.
     pub fn kind(&self) -> Option<Kind> {
-        use Function::*;
         match self {
             Node::Column(source, name) => {
                 source.table.columns.iter().find(|c| c.name == *name).map(|c| c.kind)
             }
             Node::Param(_, kind) => Some(*kind),
-            Node::Bool(_) => Some(Kind::Bool),
-            Node::Math(_, a, b) => a.kind().or_else(|| b.kind()),
             Node::CountRows => Some(Kind::Int),
-            Node::Function(function, kind, _) => match function {
-                ToText => Some(Kind::Text),
-                ToFloat | Divide | Average => Some(Kind::Float),
-                CharCount | ToInteger | Year | Month | Day | Hour | Minute | Second
-                | SecondsSince | CountDistinct | CountWhere => Some(Kind::Int),
-                Contains | StartsWith | EndsWith | IsDistinctFrom | IsTrue => Some(Kind::Bool),
-                _ => Some(*kind),
-            },
-            Node::Case(branches, _) => branches.first().and_then(|(_, then)| then.kind()),
-            node if node.is_condition() => Some(Kind::Bool),
-            _ => None,
+            Node::Math(_, a, b) => a.kind().or_else(|| b.kind()),
+            Node::Case(branches, _) => branches.first()?.1.kind(),
+            Node::Scalar(query) => query.columns.first()?.kind(),
+            Node::Function(function, kind, _) => Some(function.returns(*kind)),
+            Node::Template(_, _, false) => None,
+            Node::Bool(_) => Some(Kind::Bool),
+            node => node.is_condition().then_some(Kind::Bool),
         }
     }
 

@@ -1,0 +1,365 @@
+//! Making connections, and keeping them for the next user.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use deadpool::managed::{self, Metrics, Object, RecycleError, RecycleResult};
+use oracle_rs::{Config, Connection, ServiceMethod};
+use percent_encoding::percent_decode_str;
+use queria::{Error, Result, Statement};
+
+use crate::login::Logins;
+
+/// Statements that each connection keeps ready. Servers allow 300 at once by default, and the
+/// ones that a procedure opens count too.
+const STATEMENTS: usize = 100;
+
+/// What dates, numbers and comparisons depend on, whatever the server and the computer say. In
+/// UTC, a value without a time zone is the same in a column that has one.
+const SETTINGS: [(&str, &str); 7] = [
+    ("TIME_ZONE", "+00:00"),
+    ("NLS_NUMERIC_CHARACTERS", ".,"),
+    ("NLS_DATE_FORMAT", "YYYY-MM-DD HH24:MI:SS"),
+    ("NLS_TIMESTAMP_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF"),
+    ("NLS_TIMESTAMP_TZ_FORMAT", "YYYY-MM-DD HH24:MI:SS.FF TZH:TZM"),
+    ("NLS_COMP", "BINARY"),
+    ("NLS_SORT", "BINARY"),
+];
+
+pub type Pool = managed::Pool<Manager>;
+
+/// A connection that stays open between its users.
+pub struct Server {
+    pub connection: Connection,
+    /// The schema whose tables need no name in front, once somebody may change it.
+    schema: Option<String>,
+    pub places: Arc<Places>,
+}
+
+/// Which parameters of statements have to be LOBs, as what `RETURNING` put there was too long
+/// for anything else before.
+#[derive(Default)]
+pub struct Places(Mutex<HashMap<String, Vec<usize>>>);
+
+impl Places {
+    pub fn of(&self, sql: &str) -> Vec<usize> {
+        self.lock().get(sql).cloned().unwrap_or_default()
+    }
+
+    pub fn learn(&self, sql: &str, place: usize) {
+        self.lock().entry(sql.to_owned()).or_default().push(place);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<usize>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub struct Manager {
+    config: Config,
+    /// When tables may have changed last.
+    changed: Mutex<Option<Instant>>,
+    places: Arc<Places>,
+    logins: Arc<Logins>,
+}
+
+impl Manager {
+    /// A connection that doesn't count for the pool.
+    pub async fn separate(&self) -> Result<Connection, oracle_rs::Error> {
+        Connection::connect_with_config(self.config.clone()).await
+    }
+
+    pub fn expect_change(&self) {
+        *self.changed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Whether `READ ONLY` may not see a table yet: Oracle only knows about when something
+    /// happened, to a few seconds.
+    pub fn changed_lately(&self) -> bool {
+        const UNSURE: Duration = Duration::from_secs(5);
+        let changed = *self.changed.lock().unwrap_or_else(PoisonError::into_inner);
+        changed.is_some_and(|changed| changed.elapsed() < UNSURE)
+    }
+}
+
+/// What a statement may do to the rest of the connection.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Effect {
+    Nothing,
+    /// A block or a procedure, which can set variables of packages and change the settings above.
+    Packages,
+    /// Something that can't be undone, or that nobody can look up.
+    Unknown,
+}
+
+pub fn effect(statement: &Statement) -> Effect {
+    if statement.is_about_rows() {
+        return Effect::Nothing;
+    }
+    let says = |words: &[&str]| {
+        let sql = statement.sql.to_ascii_lowercase();
+        words.iter().any(|word| sql.contains(word))
+    };
+    let block = ["BEGIN", "DECLARE", "CALL"].iter().any(|word| statement.starts_with(word))
+        || statement.sql.trim_start().starts_with("<<");
+    if statement.starts_with("SET")
+        || (statement.starts_with("ALTER") && says(&["session"]))
+        || (statement.starts_with("CREATE") && says(&["private temporary"]))
+        || (block && says(&["session", "dbms_lock", "temporary", "set role"]))
+    {
+        Effect::Unknown
+    } else if block {
+        Effect::Packages
+    } else {
+        Effect::Nothing
+    }
+}
+
+/// Reads `oracle://user:password@host:1521/service?pool_max=20`.
+fn parse(url: &str) -> Result<(Config, usize)> {
+    let bad = |why: &str| Error::Unsupported(format!("the URL of the database {why}"));
+    let rest = url.strip_prefix("oracle://");
+    let rest = rest.ok_or_else(|| bad("isn't like oracle://user:password@host:1521/service"))?;
+    let (rest, options) = rest.split_once('?').unwrap_or((rest, ""));
+    let (login, address) = rest.rsplit_once('@').ok_or_else(|| bad("needs a user"))?;
+    let (user, password) = login.split_once(':').unwrap_or((login, ""));
+    let decode = |text: &str| {
+        let text = percent_decode_str(text).decode_utf8();
+        text.map(String::from).map_err(|_| bad("has a part that isn't UTF-8 text"))
+    };
+    let (host, service) = address.split_once('/').ok_or_else(|| bad("needs a service"))?;
+    let address = format!("{host}/{}", decode(service)?);
+    let config: Config = address.parse().map_err(|_| bad("needs a host and a service"))?;
+    let mut config = config.credentials(decode(user)?, decode(password)?);
+    let mut most = 20;
+    #[cfg(feature = "tls")]
+    let mut tls: Option<oracle_rs::TlsConfig> = None;
+    for option in options.split('&').filter(|option| !option.is_empty()) {
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        let value = decode(value)?;
+        match (name, &*value) {
+            ("pool_max", _) => {
+                most = value.parse().ok().filter(|most| *most > 0).ok_or_else(|| {
+                    Error::Unsupported(format!("`pool_max={value}` needs a number above zero"))
+                })?;
+            }
+            ("connect_timeout", _) => {
+                let seconds = value.parse().map_err(|_| {
+                    Error::Unsupported(format!("`connect_timeout={value}` needs seconds"))
+                })?;
+                config = config.connect_timeout(Duration::from_secs(seconds));
+            }
+            // The older name for a database.
+            ("sid", _) => config.service = ServiceMethod::Sid(value),
+            #[cfg(feature = "tls")]
+            ("tls", "true") => {
+                if tls.is_none() {
+                    tls = Some(oracle_rs::TlsConfig::new().map_err(Error::other)?);
+                }
+            }
+            #[cfg(feature = "tls")]
+            ("tls_certificates", path) => {
+                tls = Some(oracle_rs::TlsConfig::from_pem_file(path).map_err(Error::other)?);
+            }
+            ("tls", "false") => {}
+            #[cfg(not(feature = "tls"))]
+            ("tls" | "tls_certificates", _) => {
+                return Err(Error::Unsupported(format!("`{name}` needs the feature `tls`")));
+            }
+            _ => return Err(Error::Unsupported(format!("`{option}` isn't an option"))),
+        }
+    }
+    #[cfg(feature = "tls")]
+    if let Some(tls) = tls {
+        config = config.tls(tls);
+    }
+    Ok((config, most))
+}
+
+/// A pool for a URL. It connects when first used.
+pub fn pool(url: &str) -> Result<Pool> {
+    let (config, most) = parse(url)?;
+    Ok(pool_with(config, most))
+}
+
+/// A pool for another user of the same server.
+pub fn sibling(url: &str, user: &str, password: &str) -> Result<Pool> {
+    let (config, most) = parse(url)?;
+    Ok(pool_with(config.credentials(user, password), most))
+}
+
+pub fn pool_with(config: Config, most: usize) -> Pool {
+    let settings = SETTINGS.iter();
+    let config = settings.fold(config, |config, (name, value)| config.session(*name, *value));
+    let config = config.inline_lobs(true).statement_cache_size(STATEMENTS);
+    let pool = Pool::builder(Manager {
+        config,
+        changed: Mutex::new(None),
+        places: Arc::default(),
+        logins: Arc::default(),
+    })
+    .max_size(most.max(1))
+    // The latest one has the statements that are in use, and the others can rest.
+    .queue_mode(managed::QueueMode::Lifo);
+    pool.build().expect("only timeouts need a runtime")
+}
+
+/// Closes the connections that nobody uses, so that the server knows at once.
+pub async fn close(pool: &Pool) {
+    let unused = pool.retain(|_, _| false).removed;
+    pool.close();
+    let connections = unused.into_iter().map(|server| server.connection);
+    for connection in connections.chain(pool.manager().logins.unused()) {
+        let _ = connection.close().await;
+    }
+}
+
+impl managed::Manager for Manager {
+    type Type = Server;
+    type Error = oracle_rs::Error;
+
+    async fn create(&self) -> Result<Server, oracle_rs::Error> {
+        let connection = self.logins.connection(&self.config).await?;
+        Ok(Server { connection, schema: None, places: Arc::clone(&self.places) })
+    }
+
+    async fn recycle(&self, server: &mut Server, metrics: &Metrics) -> RecycleResult<Self::Error> {
+        /// After this, a firewall or an administrator may have ended the connection without
+        /// anybody telling.
+        const REST: Duration = Duration::from_secs(60);
+        if server.connection.is_closed() {
+            return Err(RecycleError::message("the server closed the connection"));
+        }
+        if metrics.last_used() > REST {
+            server.connection.ping().await?;
+        }
+        Ok(())
+    }
+}
+
+impl Server {
+    /// Remembers what a block could change, as Oracle doesn't tell what it was afterwards.
+    pub async fn expect_changes(&mut self) -> Result<(), oracle_rs::Error> {
+        if self.schema.is_none() {
+            let sql = "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual";
+            let result = self.connection.query(sql, &[]).await?;
+            let schema = result.rows.first().and_then(|row| row[0].as_str());
+            self.schema = Some(schema.unwrap_or_default().to_owned());
+        }
+        Ok(())
+    }
+
+    /// Makes the connection like a new one: without a call that goes on or a transaction, and if a block ran, with the
+    /// settings and packages from before.
+    async fn clean(&mut self, effect: Effect) -> Result<(), oracle_rs::Error> {
+        /// How long a server may take to stop a call that was cancelled. While it waits for a lock
+        /// it doesn't listen, and then closing the connection is all that is left.
+        const PATIENCE: Duration = Duration::from_secs(2);
+        if self.connection.is_closed() {
+            let recovers = tokio::time::timeout(PATIENCE, self.connection.recover()).await;
+            recovers.map_err(|_| oracle_rs::Error::Timeout)??;
+        }
+        self.connection.rollback().await?;
+        if effect > Effect::Nothing {
+            let mut sql = "ALTER SESSION SET".to_owned();
+            for (name, value) in SETTINGS {
+                sql.push_str(&format!(" {name} = '{value}'"));
+            }
+            if let Some(schema) = &self.schema {
+                sql.push_str(&format!(" CURRENT_SCHEMA = \"{schema}\""));
+            }
+            self.connection.execute(&sql, &[]).await?;
+            // Every package starts over when it is used next.
+            let sql = "BEGIN DBMS_SESSION.MODIFY_PACKAGE_STATE(DBMS_SESSION.REINITIALIZE); END;";
+            self.connection.execute(sql, &[]).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A connection that doesn't go back to the pool if the cleaning ends in any unusual way,
+/// such as a panic because the runtime has no timers, or the end of the runtime.
+struct Unclean(Option<Object<Manager>>);
+
+impl Drop for Unclean {
+    fn drop(&mut self) {
+        if let Some(server) = self.0.take() {
+            drop(Object::take(server));
+        }
+    }
+}
+
+/// Gives a connection back after cleaning it, without anyone waiting for that.
+pub fn clean_later(server: Object<Manager>, effect: Effect) {
+    // From here on, as the runtime may end before it gets to this. Closing it undoes
+    // everything too.
+    let mut server = Unclean(Some(server));
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            let Some(inner) = &mut server.0 else { return };
+            let cleaned = inner.clean(effect).await;
+            if let Some(server) = server.0.take()
+                && cleaned.is_err()
+            {
+                stop(server);
+            }
+        });
+    }
+}
+
+/// Stops what a connection is doing and closes it.
+pub fn stop(server: Object<Manager>) {
+    let connection = Object::take(server).connection;
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(connection.abort());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        let ok = |url: &str| parse(url).unwrap();
+        let (config, most) = ok("oracle://me:p%40ss@db:1522/orders");
+        assert_eq!((config.host.as_str(), config.port, most), ("db", 1522, 20));
+        assert_eq!(config.username, "me");
+        assert_eq!(config.service, ServiceMethod::ServiceName("orders".to_owned()));
+        let (config, most) = ok("oracle://me@db/x?pool_max=5&sid=XE&connect_timeout=3");
+        assert_eq!((config.port, most), (1521, 5));
+        assert_eq!(config.service, ServiceMethod::Sid("XE".to_owned()));
+        for bad in [
+            "postgres://me@db/x",
+            "oracle://db/x",
+            "oracle://me@db",
+            "oracle://me@db/x?pool_max=0",
+            "oracle://me@db/x?colour=red",
+            "oracle://me@db/x?tls_certificates=/nowhere.pem",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(pool("oracle://me@db/x?pool_max=3").unwrap().status().max_size, 3);
+    }
+
+    #[test]
+    fn effects() {
+        let effect = |sql: &str| effect(&Statement::new(sql.to_owned(), Vec::new()));
+        for sql in ["SELECT 1 FROM dual", "CREATE TABLE a (b NUMBER)", "LOCK TABLE a IN SHARE MODE"]
+        {
+            assert_eq!(effect(sql), Effect::Nothing, "{sql}");
+        }
+        for sql in ["BEGIN a.b(:1); END;", "call a.b()", "<<again>> BEGIN NULL; END;"] {
+            assert_eq!(effect(sql), Effect::Packages, "{sql}");
+        }
+        for sql in [
+            "ALTER SESSION SET NLS_SORT = 'GERMAN'",
+            "SET ROLE x",
+            "BEGIN dbms_session.set_role('x'); END;",
+            "CREATE PRIVATE TEMPORARY TABLE ora$ptt_a (b NUMBER)",
+        ] {
+            assert_eq!(effect(sql), Effect::Unknown, "{sql}");
+        }
+    }
+}

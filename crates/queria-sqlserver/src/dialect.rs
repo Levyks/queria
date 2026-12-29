@@ -97,7 +97,7 @@ impl Dialect for SqlServer {
         }
     }
 
-    fn lists_are_arrays(&self, length: usize) -> bool {
+    fn lists_are_arrays(&self, length: usize, _: Kind) -> bool {
         length > PARAMETERS
     }
 

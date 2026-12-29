@@ -6,7 +6,7 @@ use crate::expr::{Assign, Col};
 use crate::node::{Cell, Node, Source, Tree};
 use crate::query::Query;
 use crate::render::{
-    Backend, Conflict, ConflictTarget, Dialect, Renderer, Returning, any_computed,
+    Backend, Conflict, ConflictTarget, Dialect, EMPTY, Renderer, Returning, any_computed, is_empty,
 };
 use crate::select::{Cells, Decode, Select};
 use crate::table::{Table, TableInfo};
@@ -312,6 +312,13 @@ fn statements(
     conflict: Option<&Conflict<'_>>,
     returning: Option<(Source, &[Tree])>,
 ) -> VecDeque<Result<Statement>> {
+    let empty = |cell: &Cell| match cell {
+        Cell::Value(value, _) => is_empty(value),
+        Cell::Computed(_) => false,
+    };
+    if !dialect.keeps_empty_text() && rows.iter().flatten().any(empty) {
+        return [Err(Error::Unsupported(EMPTY.to_owned()))].into();
+    }
     let computed = any_computed(&rows);
     let most = match dialect.max_params() / columns.len().max(1) {
         _ if dialect.rows_are_arrays() && !computed => usize::MAX,

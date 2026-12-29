@@ -137,16 +137,12 @@ pub struct ManySelected<T, B> {
 
 impl<T: Send + 'static, B: Backend> ManySelected<T, B> {
     /// The query for the rows of several parents.
+    fn kind(&self) -> crate::Kind {
+        self.child.kind().unwrap_or(crate::Kind::Text)
+    }
+
     fn statement(&self, keys: &[Value]) -> Result<Statement> {
-        let kind = match &*self.child {
-            Node::Column(source, name) => source
-                .table
-                .columns
-                .iter()
-                .find(|c| c.name == *name)
-                .map_or(crate::Kind::Text, |c| c.kind),
-            _ => crate::Kind::Text,
-        };
+        let kind = self.kind();
         let list = keys.iter().map(|k| Arc::new(Node::Param(k.clone(), kind))).collect();
         let mut body = self.query.body.clone();
         body.filters.insert(0, Arc::new(Node::InList(self.child.clone(), list)));
@@ -291,7 +287,8 @@ where
         }
         self.parent_decoder = None;
         let left = self.keys.len() - self.sent;
-        let now = if B::DIALECT.lists_are_arrays(left) { left } else { left.min(KEYS) };
+        let together = B::DIALECT.lists_are_arrays(left, self.children.kind());
+        let now = if together { left } else { left.min(KEYS) };
         let keys = &self.keys[self.sent..self.sent + now];
         if keys.is_empty() {
             return Ok(None);

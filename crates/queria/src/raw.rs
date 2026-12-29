@@ -144,7 +144,7 @@ impl RawRow {
                 message: format!("the query returns {} columns", self.values.len()),
             });
         };
-        let value = (self.convert)(std::mem::replace(value, Value::Null), T::KIND);
+        let value = (self.convert)(std::mem::replace(value, Value::Null), T::KIND, T::NULLABLE);
         T::from_value(value).map_err(|e| Error::Decode { column: column(), message: e.0 })
     }
 }
